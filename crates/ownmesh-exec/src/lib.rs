@@ -4133,7 +4133,7 @@ mod tests {
         let cmd = build_command(&req).expect("RawShell build_command");
         assert_eq!(cmd.as_std().get_program(), std::ffi::OsStr::new("/bin/sh"));
 
-        req.env.insert("NODE_OPTIONS".into(), "--require=/tmp/x".into());
+        req.env = HashMap::from([("NODE_OPTIONS".into(), "--require=/tmp/x".into())]);
         let err = build_command(&req).expect_err("denied env must fail build_command");
         assert!(
             matches!(err, ExecError::Spawn(ref msg) if msg.contains("NODE_OPTIONS")),

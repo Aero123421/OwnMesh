@@ -1048,13 +1048,10 @@ class InstallerAdversarialTests(unittest.TestCase):
                 newline="\n",
             )
             (package / "ownmesh").chmod(0o755)
-            # `/proc/<pid>/exe` names the mapped ELF image, so the daemon
-            # fixture must be a real binary rather than a shell script (whose
-            # link would point at the interpreter instead of the install dir).
-            sleep_binary = shutil.which("sleep")
-            if sleep_binary is None:
-                self.skipTest("no sleep binary to use as an ELF daemon fixture")
-            shutil.copyfile(sleep_binary, package / "ownmeshd")
+            # `/proc/<pid>/exe` must name the installed ELF image, not a
+            # script interpreter. Copy Python itself: Ubuntu 26.04's multicall
+            # `sleep` exits when the copied executable is named `ownmeshd`.
+            shutil.copyfile(sys.executable, package / "ownmeshd")
             (package / "ownmeshd").chmod(0o755)
             pub, _sec = _pack(package, assets, asset_name, windows=False)
 
@@ -1078,7 +1075,7 @@ class InstallerAdversarialTests(unittest.TestCase):
             # Start the installed daemon, then replace its executable so the
             # kernel marks the still-mapped inode as deleted.
             daemon = subprocess.Popen(
-                [str(install / "ownmeshd"), "120"],
+                [str(install / "ownmeshd"), "-I", "-S", "-c", "import time; time.sleep(120)"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -1095,9 +1092,10 @@ class InstallerAdversarialTests(unittest.TestCase):
                 replacement.chmod(0o755)
                 os.replace(replacement, install / "ownmeshd")
 
-                self.assertTrue(
-                    os.readlink(link).endswith(" (deleted)"),
-                    "fixture did not reproduce the stale-inode state",
+                self.assertEqual(
+                    os.readlink(link),
+                    f"{install.resolve() / 'ownmeshd'} (deleted)",
+                    "fixture did not reproduce the stale-inode state at the install path",
                 )
 
                 trace.write_text("", encoding="utf-8")
@@ -1110,6 +1108,7 @@ class InstallerAdversarialTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertIsNone(daemon.poll(), "daemon fixture exited during the installer run")
             finally:
                 daemon.kill()
                 daemon.wait(timeout=10)

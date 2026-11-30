@@ -1146,9 +1146,11 @@ pub fn operation_forbids_grant_lift(facts: &OperationFacts) -> bool {
     if facts.capability.trim() == CAPABILITY_COMMAND_RUN_UNSANDBOXED {
         return true;
     }
-    if facts.tags.iter().any(|tag| {
-        tag == TAG_WRITES_EXECUTION_TRAP || tag == TAG_WRITES_SENSITIVE_LOCATION
-    }) {
+    if facts
+        .tags
+        .iter()
+        .any(|tag| tag == TAG_WRITES_EXECUTION_TRAP || tag == TAG_WRITES_SENSITIVE_LOCATION)
+    {
         return true;
     }
     facts.capability.trim() == "filesystem.write"
@@ -2696,15 +2698,13 @@ mod tests {
             unsandboxed_v.reason
         );
         assert!(facts_bounded_tool(&unsandboxed).is_none());
-        assert!(
-            temporary_grant_from_facts(
-                "g-unsandboxed".into(),
-                "user-1".into(),
-                9_999_999_999,
-                &unsandboxed,
-            )
-            .is_err()
-        );
+        assert!(temporary_grant_from_facts(
+            "g-unsandboxed".into(),
+            "user-1".into(),
+            9_999_999_999,
+            &unsandboxed,
+        )
+        .is_err());
     }
 
     #[test]

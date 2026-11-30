@@ -901,13 +901,8 @@ pub(super) fn build_prepared_command(
     #[cfg(target_os = "linux")]
     let (mut command, descriptors) = match prepared.image {
         PreparedImage::Descriptor(image) => {
-            let command = linux_descriptor_command(
-                &image,
-                None,
-                &prepared.approved_argv0,
-                &args,
-                &req.env,
-            )?;
+            let command =
+                linux_descriptor_command(&image, None, &prepared.approved_argv0, &args, &req.env)?;
             (command, vec![image])
         }
         PreparedImage::Script {
