@@ -73,13 +73,46 @@ curl http://127.0.0.1:8787/health
 | `AUDIT_MAX_PER_TENANT` | optional, default `50000` | Hard admission cap for retained audit rows per tenant. Values above 1,000,000 are clamped; invalid values use 50,000. At the cap, the audit append fails closed instead of growing D1 indefinitely. |
 | `MCP_MAX_TIMEOUT_MS` | optional, default `300000` | Synchronous `timeout_ms` clamp for `command_run` / `command_shell`. Invalid values fail closed to `300000`. Hard ceiling is `3600000` (1 hour). Detached commands (`detach: true`) ignore this clamp and use a 24-hour correlation TTL instead of the five-minute dispatch expiry. |
 | `SESSION_SECRET` | **required** | Signs owner sessions and internal Worker→DO contexts. `owner:init` creates it if absent. **Do not commit secrets.** |
+| `WEBAUTHN_RP_ID` | optional | WebAuthn RP ID for owner passkeys. Must be the issuer host or a parent domain of it (for example `example.com` for `ownmesh.example.com`); any other value is ignored and the issuer host is used. Sign-in offers only passkeys registered for the current RP ID. |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | optional | Web Push for approval notifications. Set all three as secrets: the base64url uncompressed P-256 public key, the base64url 32-byte private scalar, and a `mailto:` or `https:` contact. Without all three, push stays off and the settings page says so. |
 
 `owner:init` sends values directly to Wrangler over stdin and prints only the
 one-time bootstrap code. Open `/login`, enter it once, and register a passkey;
-subsequent sign-ins do not accept the bootstrap code. If all passkeys are lost,
-run `pnpm run owner:init -- --reset-passkey`. Recovery rotates the browser-session
-secret, revokes the owner's OAuth tokens, advances the credential generation,
-and removes only the owner passkey records before issuing a new bootstrap code.
+subsequent sign-ins do not accept the bootstrap code.
+
+Owner sessions are D1 rows (`owner_sessions`); the cookie only names one, so
+sign-out, passkey removal, recovery, and **Sign out everywhere** end sessions on
+the server immediately. `/settings/passkeys` lists passkeys and sessions and,
+after a fresh passkey check, adds (up to 16), renames, or removes passkeys (the
+last passkey for the current RP ID cannot be removed) and creates one-time
+recovery codes. D1 stores only an HMAC of each code, keyed by `SESSION_SECRET`.
+`/recover` redeems one code to register a new passkey and ends every other
+session.
+
+If every passkey and recovery code is lost, run
+`pnpm run owner:init -- --reset-passkey`. The reset keeps `SESSION_SECRET` (it
+also signs Durable Object traffic), deletes the owner's passkeys, sessions, and
+recovery codes, revokes the owner's OAuth tokens and pending approval authority
+(credential generation, revocation epoch, and session epoch all advance), and
+issues a new bootstrap code. Passkeys registered before migration
+`0024_owner_passkey_lifecycle` carry no RP ID and are not offered at sign-in;
+reset or use a recovery code after upgrading.
+
+To enable approval notifications, generate a VAPID key pair once, for example
+with Node.js:
+
+```bash
+node -e 'crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign"]).then(async k=>{const j=await crypto.subtle.exportKey("jwk",k.privateKey);const p=Buffer.from(await crypto.subtle.exportKey("raw",k.publicKey)).toString("base64url");console.log("VAPID_PUBLIC_KEY="+p+"\nVAPID_PRIVATE_KEY="+j.d)})'
+pnpm exec wrangler secret put VAPID_PUBLIC_KEY
+pnpm exec wrangler secret put VAPID_PRIVATE_KEY
+pnpm exec wrangler secret put VAPID_SUBJECT   # e.g. mailto:you@example.com
+```
+
+Then open `/settings/passkeys` on each phone or computer and choose **Enable
+notifications** (on iPhone and iPad, add OwnMesh to the Home Screen first). A
+notification names no command, path, or AI text and cannot approve anything; it
+opens `/approve?operation_id=…`, where an owner session sees the review page and
+approving still needs a fresh passkey assertion.
 
 ### Cloudflare Access email OTP
 

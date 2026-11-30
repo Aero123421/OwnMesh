@@ -66,7 +66,7 @@ test("refresh rotation reuse detection remains enforced", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: first.refresh_token,
       }),
     }),
@@ -80,7 +80,7 @@ test("refresh rotation reuse detection remains enforced", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: tokenSet1.refresh_token,
       }),
     }),
@@ -93,7 +93,7 @@ test("refresh rotation reuse detection remains enforced", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: first.refresh_token,
       }),
     }),

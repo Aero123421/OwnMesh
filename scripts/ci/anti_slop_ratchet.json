@@ -67,16 +67,15 @@
     "packages/control-plane/src/device-room-persistence.test.ts": 3028,
     "packages/control-plane/src/device-room.ts": 4858,
     "packages/control-plane/src/e3-action-binding.test.ts": 2013,
-    "packages/control-plane/src/index.ts": 1208,
+    "packages/control-plane/src/index.ts": 1174,
     "packages/control-plane/src/mcp-authoritative.test.ts": 1911,
     "packages/control-plane/src/mcp.test.ts": 2934,
-    "packages/control-plane/src/mcp.ts": 9358,
-    "packages/control-plane/src/oauth.test.ts": 1303,
-    "packages/control-plane/src/oauth.ts": 2014,
-    "packages/control-plane/src/owner-auth.ts": 1181,
+    "packages/control-plane/src/mcp.ts": 9242,
+    "packages/control-plane/src/oauth.test.ts": 1301,
+    "packages/control-plane/src/oauth.ts": 1858,
     "packages/control-plane/src/production-path.test.ts": 1985,
-    "packages/control-plane/src/store.ts": 6838,
+    "packages/control-plane/src/store.ts": 6612,
     "packages/control-plane/src/transfer-room.ts": 712,
-    "packages/control-plane/src/util.ts": 769
+    "packages/control-plane/src/util.ts": 746
   }
 }

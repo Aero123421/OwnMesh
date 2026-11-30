@@ -13,14 +13,9 @@
 import type { ControlPlaneStore } from "./store.ts";
 import { classifyD1Error, isRetryableStorageError, storageUnavailableReason } from "./d1-errors.ts";
 import { retryAfterSecondsForReset, utcResetIso, type BudgetState } from "./quota-guard.ts";
-import {
-  AUTH_PAGE_CSP,
-  authLocale,
-  authPage,
-  authText,
-  oauthConsentCsp,
-  type AuthLocale,
-} from "./auth-ui.ts";
+import { authLocale, authMessages, type AuthLocale } from "./auth-i18n.ts";
+import { consentFormOrigins, htmlPage } from "./auth-ui.ts";
+import { html } from "./html-safe.ts";
 import { chatGptOAuthClientId, chatGptOAuthPair } from "./owner-auth.ts";
 import {
   ACCESS_TOKEN_TTL_MS,
@@ -36,7 +31,6 @@ import {
   bearer,
   BodyTooLargeError,
   DuplicateFormFieldError,
-  html,
   json as jsonBase,
   nowIso,
   normalizeUserCode,
@@ -93,74 +87,15 @@ export function captureAuthorizeRequestReceipt(request: Request): void {
   authorizeRequestReceipts.set(request, Date.now());
 }
 
-const SUPPORTED_SCOPES = new Set([
-  "ownmesh.read", "ownmesh.write", "ownmesh.exec", "ownmesh.session", "ownmesh.device", "offline_access",
+const SUPPORTED_SCOPES = new Set([ // ownmesh.admin: requestable, never advertised (opt-in, #365)
+  "ownmesh.read", "ownmesh.write", "ownmesh.exec", "ownmesh.session", "ownmesh.device", "ownmesh.admin", "offline_access",
 ]);
 const DEFAULT_SCOPE = "ownmesh.read ownmesh.device";
-const SCOPE_COPY: Record<string, string> = {
-  "ownmesh.read": "Read device status and permitted workspace content.",
-  "ownmesh.write": "Create or modify content inside permitted workspaces.",
-  "ownmesh.exec": "Run commands allowed by the local device policy.",
-  "ownmesh.session": "Open and control permitted interactive sessions.",
-  "ownmesh.device": "Discover and address devices enrolled in this instance.",
-  // Issue #198: consent is shared by all OAuth clients; never name a single
-  // product in the reusable scope copy.
-  offline_access: "Keep this client connected using rotating refresh tokens.",
-};
-function scopeDescription(locale: AuthLocale, value: string): string {
-  const fallback = authText(locale, {
-    en: "Access requested by this OAuth client.",
-    ja: "この OAuth クライアントが要求するアクセスです。",
-    zh: "此 OAuth 客户端请求的访问权限。",
-    ru: "Доступ, запрошенный этим OAuth-клиентом.",
-  });
-  const en = SCOPE_COPY[value];
-  if (!en) return fallback;
-  const translated: Record<string, { ja: string; zh: string; ru: string }> = {
-    "ownmesh.read": {
-      ja: "許可されたワークスペースの内容とデバイス状態を読み取ります。",
-      zh: "读取设备状态和已允许工作区的内容。",
-      ru: "Чтение состояния устройств и разрешённого содержимого рабочих областей.",
-    },
-    "ownmesh.write": {
-      ja: "許可されたワークスペース内で内容を作成・変更します。",
-      zh: "在已允许的工作区内创建或修改内容。",
-      ru: "Создание и изменение данных в разрешённых рабочих областях.",
-    },
-    "ownmesh.exec": {
-      ja: "ローカルデバイスポリシーが許可したコマンドを実行します。",
-      zh: "运行本地设备策略允许的命令。",
-      ru: "Запуск команд, разрешённых локальной политикой устройства.",
-    },
-    "ownmesh.session": {
-      ja: "許可された対話セッションを開いて操作します。",
-      zh: "打开并控制允许的交互式会话。",
-      ru: "Открытие и управление разрешёнными интерактивными сеансами.",
-    },
-    "ownmesh.device": {
-      ja: "この環境に登録されたデバイスを検出して指定します。",
-      zh: "发现并寻址此实例中已注册的设备。",
-      ru: "Обнаружение и выбор устройств, зарегистрированных в этом экземпляре.",
-    },
-    offline_access: {
-      ja: "ローテーションする更新トークンで接続を維持します。",
-      zh: "使用轮换刷新令牌保持连接。",
-      ru: "Поддержание подключения с ротацией токенов обновления.",
-    },
-  };
-  const copy = translated[value];
-  return authText(locale, {
-    en,
-    ja: copy?.ja || fallback,
-    zh: copy?.zh || fallback,
-    ru: copy?.ru || fallback,
-  });
-}
-
-function scopeRows(scope: string, locale: AuthLocale = "en-US"): string {
-  return scope.split(/\s+/).filter(Boolean).map((value) =>
-    `<div class="scope"><span class="scope-mark" aria-hidden="true"></span><span><strong>${escapeHtml(value)}</strong><small>${escapeHtml(scopeDescription(locale, value))}</small></span></div>`
-  ).join("");
+/** One consent row per requested scope, described from the locale's catalog. */
+function scopeList(locale: AuthLocale, scope: string) {
+  const copy: Record<string, string> = authMessages(locale).scopes;
+  return html`<ul class="scope-list">${scope.split(/\s+/).filter(Boolean).map((value) =>
+    html`<li><strong>${value}</strong><span>${Object.hasOwn(copy, value) ? copy[value] : copy.unknown}</span></li>`)}</ul>`;
 }
 function validScope(scope: string): boolean {
   const values = scope.split(/\s+/).filter(Boolean);
@@ -1047,7 +982,7 @@ async function handleAuthorizeWithStore(
   // Issue #198: the consent screen is shared by every OAuth client. Only the
   // narrow ChatGPT stateless path keeps ChatGPT wording; all other clients get
   // generic copy naming the validated client. Dynamic values stay escaped and
-  // bounded via consentDisplayName + escapeHtml at render time.
+  // bounded via consentDisplayName and escaped by the html template.
   const displayName = consentDisplayName(client.client_name, clientId);
   const provenance = consentClientProvenance(clientId, redirect);
   const isChatGpt = provenance === "chatgpt";
@@ -1067,93 +1002,25 @@ async function handleAuthorizeWithStore(
     }
     return clientId.slice(0, 128);
   })();
-  const provenanceLabel = provenance === "chatgpt"
-    ? "ChatGPT stateless"
-    : provenance === "cimd"
-      ? "CIMD"
-      : "registered";
-  const loopbackWarning = isLoopbackRedirectUri(redirect)
-    ? `<p class="note">${escapeHtml(authText(locale, {
-      en: "Loopback redirect: verify the host and port belong to the app you started locally. A different local process could be listening on a nearby port.",
-      ja: "ループバックリダイレクト: ホストとポートが自分が起動したアプリのものであることを確認してください。近傍ポートで別プロセスが待ち受けている可能性があります。",
-      zh: "回环重定向：请确认主机和端口属于您在本地启动的应用。附近端口可能有其他本地进程在监听。",
-      ru: "Петлевой редирект: убедитесь, что хост и порт принадлежат запущенному вами приложению. На соседнем порту может слушать другой процесс.",
-    }))}</p>`
-    : "";
-
-  const page = authPage({
+  const t = authMessages(locale).consent;
+  const verified = provenance !== "registered";
+  const body = html`<div class="origin-card"><p class="label">${t.returnsTo}</p><p class="origin">${redirectHost}</p>
+${verified ? html`<p class="badge">${t.verified}</p><p class="hint">${isChatGpt ? t.verifiedChatGpt : t.verifiedCimd}</p>` : html`<p class="hint">${t.unverified}</p>`}</div>
+${isLoopbackRedirectUri(redirect) ? html`<p class="alert">${t.loopback}</p>` : ""}
+<dl class="meta"><dt>${t.clientName}</dt><dd>${displayName}</dd><dt>${t.clientId}</dt><dd><code>${clientIdHost}</code></dd><dt>${t.registration}</dt><dd>${t.provenance[provenance]}</dd><dt>${t.protocol}</dt><dd>OAuth 2.1 / PKCE S256</dd></dl>
+<h2>${t.scopesHeading}</h2>${scopeList(locale, scope)}
+<p class="note">${t.policyNote}</p>
+<form method="post" action="/oauth/authorize"><input type="hidden" name="transaction_id" value="${transactionId}"><input type="hidden" name="csrf_token" value="${csrf}"><div class="actions"><button class="primary" name="decision" value="approve" type="submit">${t.authorize}</button><button class="danger" name="decision" value="deny" type="submit">${t.deny}</button></div></form>`;
+  return htmlPage({
     locale,
-    title: authText(locale, isChatGpt
-      ? {
-        en: "Authorize ChatGPT — OwnMesh",
-        ja: "ChatGPT を認証 — OwnMesh",
-        zh: "授权 ChatGPT — OwnMesh",
-        ru: "Авторизация ChatGPT — OwnMesh",
-      }
-      : {
-        en: `Authorize ${displayName} — OwnMesh`,
-        ja: `${displayName} を認証 — OwnMesh`,
-        zh: `授权 ${displayName} — OwnMesh`,
-        ru: `Авторизация ${displayName} — OwnMesh`,
-      }),
-    eyebrow: authText(locale, {
-      en: "OAuth authorization",
-      ja: "OAuth 認証",
-      zh: "OAuth 授权",
-      ru: "Авторизация OAuth",
-    }),
-    heading: authText(locale, {
-      en: `Connect ${displayName}`,
-      ja: `${displayName} を接続`,
-      zh: `连接 ${displayName}`,
-      ru: `Подключить ${displayName}`,
-    }),
-    intro: authText(locale, isChatGpt
-      ? {
-        en: "Review the capabilities ChatGPT is requesting from this self-hosted OwnMesh instance.",
-        ja: "ChatGPT がこのセルフホスト OwnMesh に要求している権限を確認してください。",
-        zh: "请检查 ChatGPT 向此自托管 OwnMesh 实例请求的权限。",
-        ru: "Проверьте права, которые ChatGPT запрашивает у этого экземпляра OwnMesh.",
-      }
-      : {
-        en: `Review the capabilities ${displayName} is requesting from this self-hosted OwnMesh instance.`,
-        ja: `${displayName} がこのセルフホスト OwnMesh に要求している権限を確認してください。`,
-        zh: `请检查 ${displayName} 向此自托管 OwnMesh 实例请求的权限。`,
-        ru: `Проверьте права, которые ${displayName} запрашивает у этого экземпляра OwnMesh.`,
-      }),
-    body: `<dl class="meta"><dt>${authText(locale, { en: "Client", ja: "クライアント", zh: "客户端", ru: "Клиент" })}</dt><dd>${escapeHtml(displayName)}</dd><dt>${authText(locale, { en: "Client ID", ja: "クライアントID", zh: "客户端 ID", ru: "ID клиента" })}</dt><dd><code>${escapeHtml(clientIdHost)}</code></dd><dt>${authText(locale, { en: "Returns to", ja: "戻り先", zh: "返回到", ru: "Возврат" })}</dt><dd><code>${escapeHtml(redirectHost)}</code></dd><dt>${authText(locale, { en: "Registration", ja: "登録", zh: "注册", ru: "Регистрация" })}</dt><dd>${escapeHtml(provenanceLabel)}</dd><dt>${authText(locale, { en: "Protocol", ja: "プロトコル", zh: "协议", ru: "Протокол" })}</dt><dd>OAuth 2.1 / PKCE S256</dd></dl>${loopbackWarning}<div class="scope-list">${scopeRows(scope, locale)}</div><p class="note">${escapeHtml(authText(locale, isChatGpt
-      ? {
-        en: "Your device policy remains the final authority. ChatGPT cannot bypass local workspace, command, or approval rules.",
-        ja: "最終権限は常にデバイス側のポリシーです。ChatGPT はローカルのワークスペース、コマンド、承認ルールを迂回できません。",
-        zh: "设备策略始终拥有最终权限。ChatGPT 无法绕过本地工作区、命令或审批规则。",
-        ru: "Политика устройства остаётся окончательным источником прав. ChatGPT не может обойти локальные правила рабочих областей, команд или подтверждений.",
-      }
-      : {
-        en: `Your device policy remains the final authority. ${displayName} cannot bypass local workspace, command, or approval rules.`,
-        ja: `最終権限は常にデバイス側のポリシーです。${displayName} はローカルのワークスペース、コマンド、承認ルールを迂回できません。`,
-        zh: `设备策略始终拥有最终权限。${displayName} 无法绕过本地工作区、命令或审批规则。`,
-        ru: `Политика устройства остаётся окончательным источником прав. ${displayName} не может обойти локальные правила рабочих областей, команд или подтверждений.`,
-      }))}</p><form method="post" action="/oauth/authorize"><input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="csrf_token" value="${escapeHtml(csrf)}"><div class="actions"><button class="primary" name="decision" value="approve" type="submit">${authText(locale, { en: "Authorize connection", ja: "接続を許可", zh: "授权连接", ru: "Разрешить подключение" })}</button><button class="danger" name="decision" value="deny" type="submit">${authText(locale, { en: "Deny", ja: "拒否", zh: "拒绝", ru: "Отклонить" })}</button></div></form>`,
-    footer: authText(locale, {
-      en: "One-time consent / 5 minute expiry",
-      ja: "一度限りの同意 / 5分で期限切れ",
-      zh: "一次性同意 / 5 分钟后过期",
-      ru: "Одноразовое согласие / срок 5 минут",
-    }),
+    title: t.title(isChatGpt ? "ChatGPT" : displayName),
+    eyebrow: t.eyebrow,
+    heading: t.heading,
+    intro: t.intro,
+    body,
+    footer: t.footer,
+    formOrigins: consentFormOrigins(redirect),
   });
-  return html(page, {
-    status: 200,
-    noStore: true,
-    headers: { "content-security-policy": oauthConsentCsp(redirect) },
-  });
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 export async function handleToken(
@@ -1280,7 +1147,8 @@ async function handleTokenWithStore(
 
   if (grant === "refresh_token") {
     const rt = body.refresh_token;
-    if (!rt) return json({ error: "invalid_request" }, { status: 400 });
+    // OAuth 2.1 §4.3.1: a public client names itself, and the token must be its own (#327).
+    if (!rt || !body.client_id) return json({ error: "invalid_request" }, { status: 400 });
     // Issue #195: refresh preserves the original audience and rejects attempts
     // to switch it. An explicit resource must equal the bound one; omitting it
     // keeps the original (compat for rotation without audience switch).
@@ -1292,7 +1160,7 @@ async function handleTokenWithStore(
       }
       expectedResource = normalized;
     }
-    const result = await store.rotateRefresh(rt, expectedResource);
+    const result = await store.rotateRefresh(rt, expectedResource, body.client_id);
     if (!result.ok) {
       return json(
         {
@@ -1541,6 +1409,16 @@ export async function handleDeviceVerification(
   return handleDeviceVerificationWithStore(req, store, security, opts);
 }
 
+/** RFC 8628 code entry; re-rendered with an alert after a malformed or unknown code. */
+function deviceCodeEntryPage(locale: AuthLocale, invalid: boolean): Response {
+  const t = authMessages(locale).device;
+  const body = html`${invalid ? html`<p class="alert" role="alert">${t.codeInvalid}</p>` : ""}<form class="stack" method="get" action="/oauth/device"><div><label for="user_code">${t.codeLabel}</label><input id="user_code" name="user_code" class="mono" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="32" required></div><button class="primary wide" type="submit">${t.continue}</button></form>`;
+  return htmlPage(
+    { locale, title: t.entryTitle, eyebrow: t.eyebrow, heading: t.entryHeading, intro: t.entryIntro, body, footer: t.entryFooter },
+    { status: invalid ? 400 : 200 },
+  );
+}
+
 async function handleDeviceVerificationWithStore(
   req: Request,
   store: ControlPlaneStore,
@@ -1564,31 +1442,12 @@ async function handleDeviceVerificationWithStore(
   if (req.method === "GET") {
     const url = new URL(req.url);
     const rawUserCode = url.searchParams.get("user_code") || "";
-    if (!rawUserCode.trim()) {
-      return html(authPage({
-        locale,
-        title: authText(locale, { en: "Device sign in — OwnMesh", ja: "デバイスのサインイン — OwnMesh", zh: "设备登录 — OwnMesh", ru: "Вход устройства — OwnMesh" }),
-        eyebrow: authText(locale, { en: "Device authorization", ja: "デバイス認証", zh: "设备授权", ru: "Авторизация устройства" }),
-        heading: authText(locale, { en: "Enter the code from your terminal", ja: "端末に表示されたコードを入力", zh: "输入终端中显示的代码", ru: "Введите код из терминала" }),
-        intro: authText(locale, { en: "Use this page when OwnMesh is running on a server without a local browser.", ja: "ローカルブラウザのないサーバーで OwnMesh を使うときの認証ページです。", zh: "当 OwnMesh 运行在没有本地浏览器的服务器上时，请使用此页面。", ru: "Используйте эту страницу, когда OwnMesh работает на сервере без локального браузера." }),
-        body: `<form class="stack" method="get" action="/oauth/device"><div><label for="user_code">${authText(locale, { en: "One-time device code", ja: "一度限りのデバイスコード", zh: "一次性设备代码", ru: "Одноразовый код устройства" })}</label><input id="user_code" name="user_code" autocomplete="one-time-code" required autofocus></div><button class="primary wide" type="submit">${authText(locale, { en: "Continue", ja: "続ける", zh: "继续", ru: "Продолжить" })}</button></form>`,
-        footer: authText(locale, { en: "RFC 8628 device flow", ja: "RFC 8628 デバイスフロー", zh: "RFC 8628 设备流程", ru: "Поток устройства RFC 8628" }),
-      }), {
-        noStore: true,
-        headers: { "content-security-policy": AUTH_PAGE_CSP },
-      });
-    }
     const userCode = normalizeUserCode(rawUserCode);
-    if (!userCode) {
-      return json(
-        { error: "invalid_request", error_description: "malformed device code" },
-        { status: 400 },
-      );
-    }
+    if (!userCode) return deviceCodeEntryPage(locale, rawUserCode.trim() !== "");
     const dc = await store.getDeviceCodeByUserCode(userCode);
     const client = dc ? await store.getClient(dc.client_id) : null;
     if (!dc || !client || client.tenant_id !== principal.tenant_id || dc.status !== "pending" || Date.now() > dc.expires_at) {
-      return json({ error: "invalid_request", error_description: "unknown or expired code" }, { status: 400 });
+      return deviceCodeEntryPage(locale, true);
     }
     const transactionId = randomId("dvt_");
     const csrf = randomToken("csrf_");
@@ -1602,19 +1461,12 @@ async function handleDeviceVerificationWithStore(
       principal_id: principal.id, client_id: dc.client_id, scope: dc.scope,
       expires_at: Math.min(dc.expires_at, Date.now() + 5 * 60 * 1000), consumed: false,
     });
-    const page = authPage({
-      locale,
-      title: authText(locale, { en: "Authorize device — OwnMesh", ja: "デバイスを認証 — OwnMesh", zh: "授权设备 — OwnMesh", ru: "Авторизация устройства — OwnMesh" }),
-      eyebrow: authText(locale, { en: "Device authorization", ja: "デバイス認証", zh: "设备授权", ru: "Авторизация устройства" }),
-      heading: authText(locale, { en: `Authorize ${client.client_name || dc.client_id}`, ja: `${client.client_name || dc.client_id} を認証`, zh: `授权 ${client.client_name || dc.client_id}`, ru: `Разрешить ${client.client_name || dc.client_id}` }),
-      intro: authText(locale, { en: "Confirm the terminal or headless server that requested this one-time code.", ja: "この一度限りのコードを要求した端末またはヘッドレスサーバーを確認してください。", zh: "请确认请求此一次性代码的终端或无界面服务器。", ru: "Подтвердите терминал или сервер без интерфейса, запросивший этот одноразовый код." }),
-      body: `<dl class="meta"><dt>${authText(locale, { en: "Client", ja: "クライアント", zh: "客户端", ru: "Клиент" })}</dt><dd>${escapeHtml(client.client_name || dc.client_id)}</dd><dt>${authText(locale, { en: "User code", ja: "ユーザーコード", zh: "用户代码", ru: "Код пользователя" })}</dt><dd><code>${escapeHtml(userCode)}</code></dd><dt>${authText(locale, { en: "Expires", ja: "有効期限", zh: "过期时间", ru: "Истекает" })}</dt><dd>${escapeHtml(new Date(dc.expires_at).toISOString())}</dd></dl><div class="scope-list">${scopeRows(dc.scope, locale)}</div><form method="post" action="/oauth/device"><input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="csrf_token" value="${escapeHtml(csrf)}"><div class="actions"><button class="primary" name="decision" value="approve" type="submit">${authText(locale, { en: "Authorize device", ja: "デバイスを許可", zh: "授权设备", ru: "Разрешить устройство" })}</button><button class="danger" name="decision" value="deny" type="submit">${authText(locale, { en: "Deny", ja: "拒否", zh: "拒绝", ru: "Отклонить" })}</button></div></form>`,
-      footer: authText(locale, { en: "One-time device authorization", ja: "一度限りのデバイス認証", zh: "一次性设备授权", ru: "Одноразовая авторизация устройства" }),
-    });
-    return html(page, {
-      noStore: true,
-      headers: { "content-security-policy": AUTH_PAGE_CSP },
-    });
+    const t = authMessages(locale).device;
+    const clientName = client.client_name || dc.client_id;
+    const body = html`<dl class="meta"><dt>${t.client}</dt><dd>${clientName}</dd><dt>${t.userCode}</dt><dd><code>${userCode}</code></dd><dt>${t.expires}</dt><dd>${new Date(dc.expires_at).toISOString()}</dd></dl>
+${scopeList(locale, dc.scope)}
+<form method="post" action="/oauth/device"><input type="hidden" name="transaction_id" value="${transactionId}"><input type="hidden" name="csrf_token" value="${csrf}"><div class="actions"><button class="primary" name="decision" value="approve" type="submit">${t.authorize}</button><button class="danger" name="decision" value="deny" type="submit">${t.deny}</button></div></form>`;
+    return htmlPage({ locale, title: t.reviewTitle, eyebrow: t.eyebrow, heading: t.reviewHeading, intro: t.reviewIntro, body, footer: t.reviewFooter });
   }
   if (req.method === "POST") {
     const parsedBody = await readOAuthBody(req);
@@ -1631,23 +1483,15 @@ async function handleDeviceVerificationWithStore(
     );
     if (!tx) return json({ error: "invalid_request", error_description: "invalid, expired, or used transaction" }, { status: 400 });
     const approved = body.decision === "approve";
-    return html(authPage({
+    const t = authMessages(locale);
+    return htmlPage({
       locale,
-      title: approved
-        ? authText(locale, { en: "Device authorized — OwnMesh", ja: "デバイスを許可しました — OwnMesh", zh: "设备已授权 — OwnMesh", ru: "Устройство разрешено — OwnMesh" })
-        : authText(locale, { en: "Device denied — OwnMesh", ja: "デバイスを拒否しました — OwnMesh", zh: "设备已拒绝 — OwnMesh", ru: "Устройство отклонено — OwnMesh" }),
-      eyebrow: authText(locale, { en: "Device authorization", ja: "デバイス認証", zh: "设备授权", ru: "Авторизация устройства" }),
-      heading: approved
-        ? authText(locale, { en: "Device authorized", ja: "デバイスを許可しました", zh: "设备已授权", ru: "Устройство разрешено" })
-        : authText(locale, { en: "Device denied", ja: "デバイスを拒否しました", zh: "设备已拒绝", ru: "Устройство отклонено" }),
-      intro: approved
-        ? authText(locale, { en: "Return to the terminal. It can now complete the token exchange.", ja: "端末に戻ってください。トークン交換を完了できます。", zh: "请返回终端。现在可以完成令牌交换。", ru: "Вернитесь в терминал. Теперь он может завершить обмен токенов." })
-        : authText(locale, { en: "Return to the terminal. The request was denied and no token will be issued.", ja: "端末に戻ってください。この要求は拒否され、トークンは発行されません。", zh: "请返回终端。请求已被拒绝，不会颁发令牌。", ru: "Вернитесь в терминал. Запрос отклонён, токен выдан не будет." }),
-      body: `<p class="note">${authText(locale, { en: "This one-time decision has been consumed and cannot be replayed.", ja: "この一度限りの判断は消費済みで、再利用できません。", zh: "此一次性决定已使用，无法重放。", ru: "Это одноразовое решение уже использовано и не может быть повторено." })}</p>`,
-      footer: authText(locale, { en: "You can close this tab", ja: "このタブを閉じられます", zh: "可以关闭此标签页", ru: "Эту вкладку можно закрыть" }),
-    }), {
-      noStore: true,
-      headers: { "content-security-policy": AUTH_PAGE_CSP },
+      title: approved ? t.device.approvedTitle : t.device.deniedTitle,
+      eyebrow: t.device.eyebrow,
+      heading: approved ? t.device.approvedHeading : t.device.deniedHeading,
+      intro: approved ? t.device.approvedIntro : t.device.deniedIntro,
+      body: html`<p class="note">${t.device.consumed}</p>`,
+      footer: t.common.closeTab,
     });
   }
   return json({ error: "method_not_allowed" }, { status: 405 });
@@ -1860,6 +1704,7 @@ export async function handleDevices(
       public_key: encodeDevicePublicKey(body.public_key, device),
     };
     await store.putDevice(toStore);
+    await store.bindDeviceTokenFamily(deviceId, rec.refresh_family); // #374: this CLI credential lives on the device
     // Every daemon creates a device-local `ws_default`. Register its id under
     // this exact device at enrollment time so pre-ready and legacy Agents do
     // not inherit another device's same-named custody row. The root never
@@ -1896,7 +1741,6 @@ export async function handleDevices(
       summary: `enroll ${device.name}`,
       created_at: created,
     });
-    // Short-lived enrollment token: issue scoped token.
     const enr = await store.issueTokens(
       rec.client_id,
       rec.principal,

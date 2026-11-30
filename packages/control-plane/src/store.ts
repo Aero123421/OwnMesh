@@ -6,6 +6,9 @@
  * Test path: node:sqlite applying the same migrations/ SQL.
  */
 
+import { MemoryNotificationTargetStore, SqlNotificationTargetStore, type NotificationTargetStore } from "./notification-targets.ts";
+import { MemorySessionTaintStore, SqlSessionTaintStore, type SessionTaintStore } from "./mcp-v2-security.ts";
+import { probeSchemaReadiness, uniformReadinessChecks, type SchemaReadiness } from "./schema-readiness.ts";
 import {
   nowIso,
   randomId,
@@ -30,6 +33,8 @@ import {
   type D1TelemetrySnapshot,
 } from "./d1-telemetry.ts";
 import { classifyD1Error, type D1ErrorCategory } from "./d1-errors.ts";
+import { MemoryOwnerStore, type OwnerAuthStore } from "./owner-store.ts";
+import { SqlOwnerStore } from "./owner-store-sql.ts";
 
 export type { WorkspaceOperableGate } from "./workspace-activation.ts";
 
@@ -318,29 +323,6 @@ export type PrincipalRecord = {
   revocation_epoch: number;
   /** Bounded cause of the most recent revocation-epoch advance, if any. */
   revocation_reason?: PrincipalRevocationReason | null;
-  created_at: string;
-};
-
-export type OwnerPasskeyRecord = {
-  credential_id: string;
-  principal_id: string;
-  webauthn_user_id: string;
-  public_key: Uint8Array;
-  counter: number;
-  transports: string[];
-  device_type: "singleDevice" | "multiDevice";
-  backed_up: boolean;
-  created_at: string;
-  last_used_at?: string;
-};
-
-export type OwnerAuthChallenge = {
-  id: string;
-  kind: "register" | "authenticate";
-  challenge: string;
-  webauthn_user_id?: string;
-  return_to: string;
-  expires_at: number;
   created_at: string;
 };
 
@@ -874,21 +856,12 @@ export interface ControlPlaneStore {
   putClient(client: OAuthClientRecord): Promise<void>;
   getClient(clientId: string): Promise<OAuthClientRecord | null>;
 
-  listOwnerPasskeys(): Promise<OwnerPasskeyRecord[]>;
-  getOwnerPasskey(credentialId: string): Promise<OwnerPasskeyRecord | null>;
-  putInitialOwnerPasskey(passkey: OwnerPasskeyRecord): Promise<boolean>;
-  updateOwnerPasskeyUsage(
-    credentialId: string,
-    expectedCounter: number,
-    nextCounter: number,
-    deviceType: "singleDevice" | "multiDevice",
-    backedUp: boolean,
-  ): Promise<boolean>;
-  putOwnerAuthChallenge(challenge: OwnerAuthChallenge): Promise<boolean>;
-  takeOwnerAuthChallenge(
-    id: string,
-    kind: OwnerAuthChallenge["kind"],
-  ): Promise<OwnerAuthChallenge | null>;
+  /** Built-in owner passkeys, challenges, sessions, recovery codes, push subscriptions. */
+  readonly owner: OwnerAuthStore;
+  /** #389 outbound approval webhook targets (encrypted at rest). */
+  readonly notifications: NotificationTargetStore;
+  /** #368 INV-3 durable MCP v2 session taint. */
+  readonly sessionTaint: SessionTaintStore;
 
   ensurePrincipal(
     id: string,
@@ -924,7 +897,8 @@ export interface ControlPlaneStore {
     resource?: string,
   ): Promise<TokenRecord>;
   getAccess(token: string): Promise<TokenRecord | null>;
-  rotateRefresh(refreshToken: string, expectedResource?: string): Promise<
+  /** `expectedClientId` must equal the token's client; a mismatch never rotates. */
+  rotateRefresh(refreshToken: string, expectedResource?: string, expectedClientId?: string): Promise<
     | { ok: true; token: TokenRecord }
     | { ok: false; error: "invalid_grant" | "reuse"; description?: string }
   >;
@@ -992,6 +966,8 @@ export interface ControlPlaneStore {
     },
   ): Promise<DeviceRecord | null>;
   revokeDevice(id: string, principalId: string): Promise<boolean>;
+  /** #374: record the refresh family whose bearer enrolled this device (revoked on containment). */
+  bindDeviceTokenFamily(deviceId: string, refreshFamily: string): Promise<void>;
   activateDeviceWithChallenge(deviceId: string, challengeId: string): Promise<boolean>;
   activateDeviceAndIssueCredential(deviceId: string, challengeId: string, ttlMs?: number): Promise<{ token: string; expires_at: number } | null>;
   issueDeviceCredential(device: DeviceRecord, ttlMs?: number): Promise<{ token: string; expires_at: number }>;
@@ -1024,6 +1000,8 @@ export interface ControlPlaneStore {
    */
   putMcpOperation(op: McpOperationRecord): Promise<void>;
   getMcpOperation(operationId: string): Promise<McpOperationRecord | null>;
+  /** #338: one read for many ids (missing ids are simply absent from the result). */
+  getMcpOperationsByIds(operationIds: string[]): Promise<McpOperationRecord[]>;
   getMcpOperationByCorrelation(correlationId: string): Promise<McpOperationRecord | null>;
   /** Bounded newest-first lookup with all ownership facts fixed by the caller. */
   listMcpOperations(opts: {
@@ -1290,331 +1268,7 @@ export interface ControlPlaneStore {
   schemaReadiness(): Promise<SchemaReadiness>;
 }
 
-/** Cheap structural readiness of required tables/columns/indexes (0002–0020). */
-export type SchemaReadiness = {
-  schema_ready: boolean;
-  checks: {
-    /** 0002 OAuth/device enrollment + migration ledger */
-    oauth_auth_codes: boolean;
-    device_codes: boolean;
-    used_refresh_tokens: boolean;
-    enrollment_challenges: boolean;
-    schema_migrations: boolean;
-    /** 0003 lifecycle state + 0015 display-only labels */
-    devices_status: boolean;
-    revoked_refresh_families: boolean;
-    device_credentials: boolean;
-    device_verification_transactions: boolean;
-    /** 0004 authorize consent transactions */
-    authorize_transactions: boolean;
-    /** 0005 MCP ops + 0006 claimed_at + 0007 claim ownership + 0008 action binding */
-    mcp_operations: boolean;
-    /** 0019 constant-cost MCP operation admission and retention lease */
-    mcp_operation_tenant_counters: boolean;
-    /** 0020 bounded audit retention and constant-cost admission */
-    audit_event_tenant_counters: boolean;
-    mcp_approval_transactions: boolean;
-    mcp_approval_outbox: boolean;
-    /** 0012 server-owned principal OAuth credential generation */
-    principals_credential_generation: boolean;
-    /** 0018 revocation epoch separated from routine refresh issuance (#162) */
-    principals_revocation_epoch: boolean;
-    /** 0013 built-in owner passkeys + one-time WebAuthn challenges */
-    owner_passkeys: boolean;
-    owner_auth_challenges: boolean;
-    /** 0014 independent rolling refresh-token inactivity deadline */
-    oauth_tokens_refresh_lifetime: boolean;
-    /** 0017 authorization-code redemption receipt binding */
-    oauth_tokens_auth_code_redemption: boolean;
-    /** 0016 device-scoped workspace custody (workspace ids are device-local) */
-    device_workspaces: boolean;
-    device_workspace_members: boolean;
-    /** 0022 write probe + operation-store cutover (Issue #224 plan F) */
-    quota_probe: boolean;
-    operation_store_cutover: boolean;
-  };
-};
-
-/** Objects probed by schemaReadiness (table → required columns + indexes). */
-const SCHEMA_READINESS_OBJECTS: Record<
-  keyof SchemaReadiness["checks"],
-  { table: string; columns: string[]; indexes?: string[] }
-> = {
-  device_workspaces: {
-    table: "device_workspaces",
-    columns: [
-      "workspace_id",
-      "tenant_id",
-      "device_id",
-      "owner_principal_id",
-      "version",
-      "local_generation",
-      "active",
-      "created_at",
-      "updated_at",
-    ],
-    indexes: ["idx_device_workspaces_tenant_device", "idx_device_workspaces_owner"],
-  },
-  device_workspace_members: {
-    table: "device_workspace_members",
-    columns: ["device_id", "workspace_id", "principal_id", "created_at"],
-    indexes: ["idx_device_workspace_members_principal"],
-  },
-  oauth_tokens_refresh_lifetime: {
-    table: "oauth_tokens",
-    columns: ["refresh_expires_at", "resource"],
-  },
-  oauth_tokens_auth_code_redemption: {
-    table: "oauth_tokens",
-    columns: ["auth_code_hash", "resource"],
-    indexes: ["idx_oauth_tokens_auth_code_hash"],
-  },
-  oauth_auth_codes: {
-    table: "oauth_auth_codes",
-    columns: [
-      "code_hash",
-      "client_id",
-      "principal_id",
-      "redirect_uri",
-      "scope",
-      "code_challenge",
-      "code_challenge_method",
-      "expires_at",
-      "used",
-      "created_at",
-      "resource",
-    ],
-    indexes: ["idx_auth_codes_client"],
-  },
-  device_codes: {
-    table: "device_codes",
-    columns: [
-      "device_code_hash",
-      "user_code",
-      "client_id",
-      "scope",
-      "verification_uri",
-      "interval_sec",
-      "expires_at",
-      "status",
-      "principal_id",
-      "last_polled_at",
-      "created_at",
-      "resource",
-    ],
-    indexes: ["idx_device_codes_user"],
-  },
-  used_refresh_tokens: {
-    table: "used_refresh_tokens",
-    columns: ["refresh_token_hash", "refresh_family", "used_at"],
-    indexes: ["idx_used_refresh_family"],
-  },
-  enrollment_challenges: {
-    table: "enrollment_challenges",
-    columns: [
-      "id",
-      "device_id",
-      "nonce",
-      "message",
-      "expires_at",
-      "consumed",
-      "created_at",
-    ],
-    indexes: ["idx_enroll_device"],
-  },
-  schema_migrations: {
-    table: "schema_migrations",
-    columns: ["id", "applied_at"],
-  },
-  devices_status: { table: "devices", columns: ["status", "labels_json"] },
-  revoked_refresh_families: {
-    table: "revoked_refresh_families",
-    columns: ["refresh_family", "detected_at"],
-  },
-  device_credentials: {
-    table: "device_credentials",
-    columns: [
-      "credential_hash",
-      "device_id",
-      "tenant_id",
-      "principal_id",
-      "role",
-      "expires_at",
-      "revoked",
-      "created_at",
-    ],
-    indexes: ["idx_device_credentials_device"],
-  },
-  device_verification_transactions: {
-    table: "device_verification_transactions",
-    columns: [
-      "id",
-      "csrf_hash",
-      "user_code",
-      "principal_id",
-      "client_id",
-      "scope",
-      "expires_at",
-      "consumed",
-      "created_at",
-    ],
-    indexes: ["idx_device_verification_user"],
-  },
-  authorize_transactions: {
-    table: "authorize_transactions",
-    columns: [
-      "id",
-      "csrf_hash",
-      "principal_id",
-      "tenant_id",
-      "client_id",
-      "redirect_uri",
-      "scope",
-      "state",
-      "code_challenge",
-      "code_challenge_method",
-      "expires_at",
-      "consumed",
-      "created_at",
-      "resource",
-    ],
-    indexes: ["idx_authorize_tx_principal", "idx_authorize_tx_expires"],
-  },
-  mcp_operations: {
-    table: "mcp_operations",
-    columns: [
-      "operation_id",
-      "tenant_id",
-      "principal_id",
-      "device_id",
-      "tool",
-      "status",
-      "summary",
-      "data_json",
-      "truncated",
-      "next_cursor",
-      "approval_required",
-      "approval_url",
-      "approval_id",
-      "session_id",
-      "warnings_json",
-      "correlation_id",
-      "payload_hash",
-      "idempotency_key",
-      "workspace_id",
-      "expires_at",
-      "claim_version",
-      "action_json",
-      "created_at",
-      "updated_at",
-    ],
-    indexes: [
-      "idx_mcp_ops_principal_tenant",
-      "idx_mcp_ops_device",
-      "idx_mcp_ops_correlation",
-      // Issue #224 (0022): idx_mcp_ops_updated, idx_mcp_ops_idempotency, and
-      // idx_mcp_ops_payload_hash were dropped as proven-redundant hot writes.
-      "uq_mcp_ops_idempotency",
-      "uq_mcp_ops_idempotency_no_device",
-      "idx_mcp_ops_tombstone_expiry",
-      "idx_mcp_ops_terminal_keyless_expiry",
-      "idx_mcp_ops_terminal_keyed_expiry",
-    ],
-  },
-  mcp_operation_tenant_counters: {
-    table: "mcp_operation_tenant_counters",
-    columns: ["tenant_id", "operation_count", "maintenance_after"],
-  },
-  audit_event_tenant_counters: {
-    table: "audit_event_tenant_counters",
-    columns: ["tenant_id", "event_count", "maintenance_after"],
-  },
-  mcp_approval_transactions: {
-    table: "mcp_approval_transactions",
-    columns: [
-      "id",
-      "csrf_hash",
-      "operation_id",
-      "principal_id",
-      "tenant_id",
-      "device_id",
-      "expires_at",
-      "consumed",
-      "decision",
-      "created_at",
-    ],
-    indexes: ["idx_mcp_apr_op", "idx_mcp_apr_principal", "idx_mcp_apr_expires"],
-  },
-  mcp_approval_outbox: {
-    table: "mcp_approval_outbox",
-    columns: [
-      "id",
-      "operation_id",
-      "principal_id",
-      "tenant_id",
-      "device_id",
-      "decision",
-      "correlation_id",
-      "delivery_status",
-      "attempts",
-      "last_error",
-      "created_at",
-      "delivered_at",
-      "claimed_at",
-      "claim_token",
-      "claim_version",
-    ],
-    // Issue #224 (0022): idx_mcp_outbox_op dropped; operation_id UNIQUE covers it.
-    indexes: ["idx_mcp_outbox_status"],
-  },
-  principals_credential_generation: {
-    table: "principals",
-    columns: ["id", "credential_generation"],
-  },
-  principals_revocation_epoch: {
-    table: "principals",
-    columns: ["id", "revocation_epoch", "revocation_reason"],
-  },
-  owner_passkeys: {
-    table: "owner_passkeys",
-    columns: [
-      "credential_id",
-      "principal_id",
-      "webauthn_user_id",
-      "public_key",
-      "counter",
-      "transports_json",
-      "device_type",
-      "backed_up",
-      "created_at",
-      "last_used_at",
-    ],
-    indexes: ["idx_owner_passkeys_principal"],
-  },
-  owner_auth_challenges: {
-    table: "owner_auth_challenges",
-    columns: [
-      "id",
-      "kind",
-      "challenge",
-      "webauthn_user_id",
-      "return_to",
-      "expires_at",
-      "created_at",
-    ],
-    indexes: ["idx_owner_auth_challenges_expiry"],
-  },
-  /** 0022 write-probe row for quota-aware readiness (Issue #224 P4). */
-  quota_probe: {
-    table: "quota_probe",
-    columns: ["id", "checked_at"],
-  },
-  /** 0022 per-tenant DeviceRoom operation-store cutover cursor (Issue #224 P2). */
-  operation_store_cutover: {
-    table: "operation_store_cutover",
-    columns: ["tenant_id", "cutover_at"],
-  },
-};
+export type { SchemaReadiness };
 
 const DEFAULT_TENANT = "ten_default";
 
@@ -1628,8 +1282,9 @@ export class MemoryStore implements ControlPlaneStore {
   private readonly auditRetentionMs: number;
   private readonly auditLimit: number;
   clients = new Map<string, OAuthClientRecord>();
-  ownerPasskeys = new Map<string, OwnerPasskeyRecord>();
-  ownerAuthChallenges = new Map<string, OwnerAuthChallenge>();
+  readonly owner = new MemoryOwnerStore();
+  readonly notifications = new MemoryNotificationTargetStore();
+  readonly sessionTaint = new MemorySessionTaintStore();
   principals = new Map<string, PrincipalRecord>();
   tokensByAccess = new Map<string, TokenRecord>();
   accessByRefresh = new Map<string, string>();
@@ -1724,69 +1379,6 @@ export class MemoryStore implements ControlPlaneStore {
   }
   async getClient(clientId: string): Promise<OAuthClientRecord | null> {
     return this.clients.get(clientId) || null;
-  }
-
-  async listOwnerPasskeys(): Promise<OwnerPasskeyRecord[]> {
-    return [...this.ownerPasskeys.values()].map((passkey) => ({
-      ...passkey,
-      public_key: passkey.public_key.slice(),
-      transports: [...passkey.transports],
-    }));
-  }
-
-  async getOwnerPasskey(credentialId: string): Promise<OwnerPasskeyRecord | null> {
-    const passkey = this.ownerPasskeys.get(credentialId);
-    return passkey
-      ? { ...passkey, public_key: passkey.public_key.slice(), transports: [...passkey.transports] }
-      : null;
-  }
-
-  async putInitialOwnerPasskey(passkey: OwnerPasskeyRecord): Promise<boolean> {
-    if (this.ownerPasskeys.size !== 0 || this.ownerPasskeys.has(passkey.credential_id)) return false;
-    this.ownerPasskeys.set(passkey.credential_id, {
-      ...passkey,
-      public_key: passkey.public_key.slice(),
-      transports: [...passkey.transports],
-    });
-    return true;
-  }
-
-  async updateOwnerPasskeyUsage(
-    credentialId: string,
-    expectedCounter: number,
-    nextCounter: number,
-    deviceType: "singleDevice" | "multiDevice",
-    backedUp: boolean,
-  ): Promise<boolean> {
-    const passkey = this.ownerPasskeys.get(credentialId);
-    if (!passkey || passkey.counter !== expectedCounter) return false;
-    passkey.counter = nextCounter;
-    passkey.device_type = deviceType;
-    passkey.backed_up = backedUp;
-    passkey.last_used_at = nowIso();
-    return true;
-  }
-
-  async putOwnerAuthChallenge(challenge: OwnerAuthChallenge): Promise<boolean> {
-    const now = Date.now();
-    for (const [id, item] of this.ownerAuthChallenges) {
-      if (item.expires_at <= now) this.ownerAuthChallenges.delete(id);
-    }
-    const existing = this.ownerAuthChallenges.get(challenge.id);
-    if (existing && existing.expires_at > now) return false;
-    if (this.ownerAuthChallenges.size >= 64) return false;
-    this.ownerAuthChallenges.set(challenge.id, { ...challenge });
-    return true;
-  }
-
-  async takeOwnerAuthChallenge(
-    id: string,
-    kind: OwnerAuthChallenge["kind"],
-  ): Promise<OwnerAuthChallenge | null> {
-    const challenge = this.ownerAuthChallenges.get(id);
-    if (!challenge || challenge.kind !== kind || challenge.expires_at <= Date.now()) return null;
-    this.ownerAuthChallenges.delete(id);
-    return { ...challenge };
   }
 
   async ensurePrincipal(
@@ -1939,7 +1531,7 @@ export class MemoryStore implements ControlPlaneStore {
     return rec;
   }
 
-  async rotateRefresh(refreshToken: string, expectedResource?: string): Promise<
+  async rotateRefresh(refreshToken: string, expectedResource?: string, expectedClientId?: string): Promise<
     | { ok: true; token: TokenRecord }
     | { ok: false; error: "invalid_grant" | "reuse"; description?: string }
   > {
@@ -1961,6 +1553,10 @@ export class MemoryStore implements ControlPlaneStore {
 
     // Expired refresh is always invalid_grant (reuse detection is in-window only).
     if (prior && now > prior.refresh_expires_at) {
+      return { ok: false, error: "invalid_grant" };
+    }
+    // #327: a refresh token redeems only for its own client, before any receipt or rotation.
+    if (expectedClientId !== undefined && prior?.client_id !== expectedClientId) {
       return { ok: false, error: "invalid_grant" };
     }
 
@@ -2273,6 +1869,13 @@ export class MemoryStore implements ControlPlaneStore {
     for (const rec of this.deviceCredentials.values()) if (rec.device_id === id) rec.revoked = true;
     return true;
   }
+  /** Memory twin of device_token_bindings (containment itself is D1-only). */
+  deviceTokenFamilies = new Map<string, Set<string>>();
+  async bindDeviceTokenFamily(deviceId: string, refreshFamily: string): Promise<void> {
+    const families = this.deviceTokenFamilies.get(deviceId) ?? new Set<string>();
+    families.add(refreshFamily);
+    this.deviceTokenFamilies.set(deviceId, families);
+  }
   async activateDeviceWithChallenge(deviceId: string, challengeId: string): Promise<boolean> {
     const d = this.devices.get(deviceId);
     const ch = this.challenges.get(challengeId);
@@ -2470,6 +2073,10 @@ export class MemoryStore implements ControlPlaneStore {
   async getMcpOperation(operationId: string): Promise<McpOperationRecord | null> {
     const op = this.mcpOperations.get(operationId);
     return op ? { ...op, data: { ...op.data }, warnings: [...op.warnings] } : null;
+  }
+  async getMcpOperationsByIds(operationIds: string[]): Promise<McpOperationRecord[]> {
+    const found = await Promise.all([...new Set(operationIds)].map((id) => this.getMcpOperation(id)));
+    return found.filter((op): op is McpOperationRecord => op !== null);
   }
   async getMcpOperationByCorrelation(correlationId: string): Promise<McpOperationRecord | null> {
     for (const op of this.mcpOperations.values()) {
@@ -3221,6 +2828,7 @@ export class MemoryStore implements ControlPlaneStore {
         stats.receiptsCleaned += 1;
       }
     }
+    await this.owner.sweep(now);
     return stats;
   }
 
@@ -3237,11 +2845,8 @@ export class MemoryStore implements ControlPlaneStore {
   }
 
   async schemaReadiness(): Promise<SchemaReadiness> {
-    // In-memory store always carries the full logical 0002–0020 schema.
-    const checks = Object.fromEntries(
-      Object.keys(SCHEMA_READINESS_OBJECTS).map((k) => [k, true]),
-    ) as SchemaReadiness["checks"];
-    return { schema_ready: true, checks };
+    // In-memory store always carries the full logical schema.
+    return { schema_ready: true, checks: uniformReadinessChecks(true) };
   }
 }
 
@@ -3269,6 +2874,9 @@ export interface SqlStatement {
 
 export class SqlStore implements ControlPlaneStore {
   readonly kind: "d1" | "sqlite";
+  readonly owner: SqlOwnerStore;
+  readonly notifications: SqlNotificationTargetStore;
+  readonly sessionTaint: SqlSessionTaintStore;
   private db: SqlDatabase;
   private readonly mcpOpsLimit: number;
   private readonly auditRetentionMs: number;
@@ -3279,6 +2887,9 @@ export class SqlStore implements ControlPlaneStore {
   constructor(db: SqlDatabase, kind: "d1" | "sqlite" = "d1", opts?: McpOpsStoreOptions) {
     this.db = db;
     this.kind = kind;
+    this.owner = new SqlOwnerStore(db);
+    this.notifications = new SqlNotificationTargetStore(db);
+    this.sessionTaint = new SqlSessionTaintStore(db);
     this.mcpOpsLimit = parseMcpOpsMaxPerTenant(opts?.mcpOpsMaxPerTenant);
     this.auditRetentionMs = parseAuditRetentionDays(opts?.auditRetentionDays) * 24 * 60 * 60 * 1000;
     this.auditLimit = parseAuditMaxPerTenant(opts?.auditMaxPerTenant);
@@ -3487,174 +3098,6 @@ export class SqlStore implements ControlPlaneStore {
     return this.db.prepare(
       `SELECT id, tenant_id, kind, display_name, credential_generation, revocation_epoch, revocation_reason, created_at FROM principals WHERE id = ?`,
     ).bind(id).first<PrincipalRecord>();
-  }
-
-  private ownerPasskeyFromRow(row: {
-    credential_id: string;
-    principal_id: string;
-    webauthn_user_id: string;
-    public_key: ArrayBuffer | Uint8Array;
-    counter: number;
-    transports_json: string;
-    device_type: "singleDevice" | "multiDevice";
-    backed_up: number;
-    created_at: string;
-    last_used_at: string | null;
-  }): OwnerPasskeyRecord {
-    let transports: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(row.transports_json);
-      if (Array.isArray(parsed)) transports = parsed.filter((item): item is string => typeof item === "string");
-    } catch {
-      transports = [];
-    }
-    const publicKey = row.public_key instanceof Uint8Array
-      ? row.public_key.slice()
-      : new Uint8Array(row.public_key);
-    return {
-      credential_id: row.credential_id,
-      principal_id: row.principal_id,
-      webauthn_user_id: row.webauthn_user_id,
-      public_key: publicKey,
-      counter: row.counter,
-      transports,
-      device_type: row.device_type,
-      backed_up: Boolean(row.backed_up),
-      created_at: row.created_at,
-      last_used_at: row.last_used_at ?? undefined,
-    };
-  }
-
-  async listOwnerPasskeys(): Promise<OwnerPasskeyRecord[]> {
-    const result = await this.db.prepare(
-      `SELECT credential_id, principal_id, webauthn_user_id, public_key, counter,
-              transports_json, device_type, backed_up, created_at, last_used_at
-       FROM owner_passkeys ORDER BY created_at, credential_id LIMIT 8`,
-    ).all<{
-      credential_id: string; principal_id: string; webauthn_user_id: string;
-      public_key: ArrayBuffer | Uint8Array; counter: number; transports_json: string;
-      device_type: "singleDevice" | "multiDevice"; backed_up: number;
-      created_at: string; last_used_at: string | null;
-    }>();
-    return (result.results || []).map((row) => this.ownerPasskeyFromRow(row));
-  }
-
-  async getOwnerPasskey(credentialId: string): Promise<OwnerPasskeyRecord | null> {
-    const row = await this.db.prepare(
-      `SELECT credential_id, principal_id, webauthn_user_id, public_key, counter,
-              transports_json, device_type, backed_up, created_at, last_used_at
-       FROM owner_passkeys WHERE credential_id = ?`,
-    ).bind(credentialId).first<{
-      credential_id: string; principal_id: string; webauthn_user_id: string;
-      public_key: ArrayBuffer | Uint8Array; counter: number; transports_json: string;
-      device_type: "singleDevice" | "multiDevice"; backed_up: number;
-      created_at: string; last_used_at: string | null;
-    }>();
-    return row ? this.ownerPasskeyFromRow(row) : null;
-  }
-
-  async putInitialOwnerPasskey(passkey: OwnerPasskeyRecord): Promise<boolean> {
-    const publicKey = passkey.public_key.slice().buffer;
-    const inserted = await this.db.prepare(
-      `INSERT INTO owner_passkeys
-       (credential_id, principal_id, webauthn_user_id, public_key, counter,
-        transports_json, device_type, backed_up, created_at, last_used_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL
-       WHERE NOT EXISTS (SELECT 1 FROM owner_passkeys)
-       RETURNING credential_id`,
-    ).bind(
-      passkey.credential_id,
-      passkey.principal_id,
-      passkey.webauthn_user_id,
-      publicKey,
-      passkey.counter,
-      JSON.stringify(passkey.transports),
-      passkey.device_type,
-      passkey.backed_up ? 1 : 0,
-      passkey.created_at,
-    ).first<{ credential_id: string }>();
-    return inserted?.credential_id === passkey.credential_id;
-  }
-
-  async updateOwnerPasskeyUsage(
-    credentialId: string,
-    expectedCounter: number,
-    nextCounter: number,
-    deviceType: "singleDevice" | "multiDevice",
-    backedUp: boolean,
-  ): Promise<boolean> {
-    const updated = await this.db.prepare(
-      `UPDATE owner_passkeys
-       SET counter = ?, device_type = ?, backed_up = ?, last_used_at = ?
-       WHERE credential_id = ? AND counter = ?
-       RETURNING credential_id`,
-    ).bind(
-      nextCounter,
-      deviceType,
-      backedUp ? 1 : 0,
-      nowIso(),
-      credentialId,
-      expectedCounter,
-    ).first<{ credential_id: string }>();
-    return updated?.credential_id === credentialId;
-  }
-
-  async putOwnerAuthChallenge(challenge: OwnerAuthChallenge): Promise<boolean> {
-    const now = nowIso();
-    await this.db.prepare(`DELETE FROM owner_auth_challenges WHERE expires_at <= ?`).bind(now).run();
-    const inserted = await this.db.prepare(
-      `INSERT INTO owner_auth_challenges
-       (id, kind, challenge, webauthn_user_id, return_to, expires_at, created_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?
-       WHERE (SELECT COUNT(*) FROM owner_auth_challenges WHERE expires_at > ?) < 64
-       ON CONFLICT(id) DO UPDATE SET
-         kind = excluded.kind,
-         challenge = excluded.challenge,
-         webauthn_user_id = excluded.webauthn_user_id,
-         return_to = excluded.return_to,
-         expires_at = excluded.expires_at,
-         created_at = excluded.created_at
-       WHERE owner_auth_challenges.expires_at <= ?
-       RETURNING id`,
-    ).bind(
-      challenge.id,
-      challenge.kind,
-      challenge.challenge,
-      challenge.webauthn_user_id ?? null,
-      challenge.return_to,
-      nowIso(challenge.expires_at),
-      challenge.created_at,
-      now,
-      now,
-    ).first<{ id: string }>();
-    return inserted?.id === challenge.id;
-  }
-
-  async takeOwnerAuthChallenge(
-    id: string,
-    kind: OwnerAuthChallenge["kind"],
-  ): Promise<OwnerAuthChallenge | null> {
-    const row = await this.db.prepare(
-      `DELETE FROM owner_auth_challenges
-       WHERE id = ? AND kind = ? AND expires_at > ?
-       RETURNING challenge, webauthn_user_id, return_to, expires_at, created_at`,
-    ).bind(id, kind, nowIso()).first<{
-      challenge: string;
-      webauthn_user_id: string | null;
-      return_to: string;
-      expires_at: string;
-      created_at: string;
-    }>();
-    if (!row) return null;
-    return {
-      id,
-      kind,
-      challenge: row.challenge,
-      webauthn_user_id: row.webauthn_user_id ?? undefined,
-      return_to: row.return_to,
-      expires_at: Date.parse(row.expires_at),
-      created_at: row.created_at,
-    };
   }
 
   async advancePrincipalCredentialGeneration(id: string): Promise<number | null> {
@@ -3936,7 +3379,7 @@ export class SqlStore implements ControlPlaneStore {
     };
   }
 
-  async rotateRefresh(refreshToken: string, expectedResource?: string): Promise<
+  async rotateRefresh(refreshToken: string, expectedResource?: string, expectedClientId?: string): Promise<
     | { ok: true; token: TokenRecord }
     | { ok: false; error: "invalid_grant" | "reuse"; description?: string }
   > {
@@ -3975,6 +3418,10 @@ export class SqlStore implements ControlPlaneStore {
     }
     // Issue #195: refresh cannot switch audience.
     if (expectedResource !== undefined && row.resource !== null && row.resource !== undefined && expectedResource !== row.resource) {
+      return { ok: false, error: "invalid_grant" };
+    }
+    // #327: a refresh token redeems only for its own client, before any receipt or rotation.
+    if (expectedClientId !== undefined && row.client_id !== expectedClientId) {
       return { ok: false, error: "invalid_grant" };
     }
 
@@ -4852,6 +4299,12 @@ export class SqlStore implements ControlPlaneStore {
     return this.getDevice(id);
   }
 
+  async bindDeviceTokenFamily(deviceId: string, refreshFamily: string): Promise<void> {
+    await this.db.prepare(
+      `INSERT OR IGNORE INTO device_token_bindings (device_id, refresh_family, created_at) VALUES (?, ?, ?)`,
+    ).bind(deviceId, refreshFamily, nowIso()).run();
+  }
+
   async revokeDevice(id: string, principalId: string): Promise<boolean> {
     const d = await this.getDevice(id);
     if (!d || d.principal_id !== principalId) return false;
@@ -5295,6 +4748,16 @@ export class SqlStore implements ControlPlaneStore {
       .bind(operationId)
       .first<Record<string, unknown>>();
     return row ? rowToMcpOperation(row) : null;
+  }
+
+  async getMcpOperationsByIds(operationIds: string[]): Promise<McpOperationRecord[]> {
+    const ids = [...new Set(operationIds)];
+    if (ids.length === 0) return [];
+    const { results } = await this.db
+      .prepare(`SELECT * FROM mcp_operations WHERE operation_id IN (${ids.map(() => "?").join(", ")})`)
+      .bind(...ids)
+      .all<Record<string, unknown>>();
+    return results.map(rowToMcpOperation);
   }
 
   async getMcpOperationByCorrelation(correlationId: string): Promise<McpOperationRecord | null> {
@@ -6531,6 +5994,8 @@ export class SqlStore implements ControlPlaneStore {
         .bind(new Date(Date.now()).toISOString(), REFRESH_ROTATION_RECEIPT_CLEANUP_BATCH)
         .run();
       stats.receiptsCleaned = sqlChanges(receipts);
+      await this.owner.sweep(Date.now());
+      await this.sessionTaint.sweep(Date.now());
     } catch {
       // Bounded retry on the next sweep.
     }
@@ -6577,69 +6042,9 @@ export class SqlStore implements ControlPlaneStore {
       .run();
   }
 
-  /**
-   * Probe 0002–0022 tables, required columns (SELECT projections), and indexes
-   * (sqlite_master). Compatible with D1 (no PRAGMA dependency).
-   */
-  async schemaReadiness(): Promise<SchemaReadiness> {
-    const probeTable = async (
-      table: string,
-      columns: string[],
-    ): Promise<boolean> => {
-      try {
-        // Throws when the table is missing or any listed column is absent.
-        await this.db
-          .prepare(`SELECT ${columns.join(", ")} FROM ${table} LIMIT 1`)
-          .first();
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
-    const probeIndex = async (indexName: string): Promise<boolean> => {
-      try {
-        const row = await this.db
-          .prepare(
-            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1`,
-          )
-          .bind(indexName)
-          .first<{ ok: number }>();
-        return row != null;
-      } catch {
-        return false;
-      }
-    };
-
-    const checks = Object.fromEntries(
-      Object.keys(SCHEMA_READINESS_OBJECTS).map((k) => [k, false]),
-    ) as SchemaReadiness["checks"];
-
-    for (const [key, spec] of Object.entries(SCHEMA_READINESS_OBJECTS) as Array<
-      [
-        keyof SchemaReadiness["checks"],
-        { table: string; columns: string[]; indexes?: string[] },
-      ]
-    >) {
-      const tableOk = await probeTable(spec.table, spec.columns);
-      if (!tableOk) {
-        checks[key] = false;
-        continue;
-      }
-      let indexesOk = true;
-      for (const idx of spec.indexes ?? []) {
-        if (!(await probeIndex(idx))) {
-          indexesOk = false;
-          break;
-        }
-      }
-      checks[key] = indexesOk;
-    }
-
-    return {
-      schema_ready: Object.values(checks).every(Boolean),
-      checks,
-    };
+  /** Probe tables/columns/indexes in two round trips (#338); see schema-readiness.ts. */
+  schemaReadiness(): Promise<SchemaReadiness> {
+    return probeSchemaReadiness(this.db);
   }
 }
 

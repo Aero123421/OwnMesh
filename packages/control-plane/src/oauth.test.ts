@@ -24,7 +24,7 @@ test("refresh token reuse is detected and family revoked", async () => {
   __test.reset();
   const first = await __test.issueTokens("client", "user1", "ownmesh.read offline_access");
   const body1 = new URLSearchParams({
-    grant_type: "refresh_token",
+    grant_type: "refresh_token", client_id: "client",
     refresh_token: first.refresh_token,
   });
   const res1 = await __test.handleOAuthToken(
@@ -43,7 +43,7 @@ test("refresh token reuse is detected and family revoked", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: first.refresh_token,
       }),
     }),
@@ -59,7 +59,7 @@ test("refresh token reuse is detected and family revoked", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: rotated.refresh_token,
       }),
     }),
@@ -71,7 +71,7 @@ test("refresh token reuse is detected and family revoked", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: first.refresh_token,
       }),
     }),
@@ -1151,7 +1151,7 @@ test("Issue #195: resource binding is required and enforced end to end", async (
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client_res",
         refresh_token: tok.refresh_token!,
         resource: "https://cp.test/other",
       }),
@@ -1164,7 +1164,7 @@ test("Issue #195: resource binding is required and enforced end to end", async (
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client_res",
         refresh_token: tok.refresh_token!,
         resource: "https://cp.test/mcp",
       }),
