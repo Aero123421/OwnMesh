@@ -183,7 +183,11 @@
                 }
                 return
             } catch {
-                $win32Code = $_.Exception.HResult -band 0xffff
+                $ex = $_.Exception
+                if ($ex -is [System.Management.Automation.MethodInvocationException] -and $ex.InnerException) {
+                    $ex = $ex.InnerException
+                }
+                $win32Code = $ex.HResult -band 0xffff
                 $retryable = $win32Code -in @(32, 33, 183, 1175)
                 if (-not $retryable) { throw }
 
