@@ -1,4 +1,4 @@
-# OwnMesh portable installer (Windows x64).
+﻿# OwnMesh portable installer (Windows x64).
 #
 # Trust model (fail-closed):
 #   1. Verify SHA256SUMS.minisig with minisign against the pinned OwnMesh public key
@@ -556,6 +556,17 @@
         return $null
     }
 
+    # Semver token specifically reported by `ownmesh --version` (`ownmesh X.Y.Z`),
+    # ignoring foreign executables (e.g. Python) that print their own version.
+    function Get-OwnMeshVersionToken {
+        param([AllowNull()][string]$Text)
+        if (-not $Text) { return $null }
+        if ($Text -match '(?i)(?:^|\s)ownmesh\s+v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)(?:\s|$)') {
+            return $Matches[1]
+        }
+        return $null
+    }
+
     # -1 / 0 / 1 for semver $Left vs $Right (build metadata ignored; a
     # prerelease sorts before its release).
     function Compare-SemVer {
@@ -949,14 +960,29 @@
             $resolved[$bin] = $direct
         }
 
-        # Downgrade protection against the installed version (an unparseable or
-        # absent install is not a downgrade).
+        # Validate existing targets before executing any installed binary or
+        # stopping processes (refuse reparse points / non-files up front).
+        foreach ($bin in $RequiredBinaries) {
+            $current = Join-Path $InstallDir $bin
+            if (Test-Path -LiteralPath $current) {
+                if (-not (Test-Path -LiteralPath $current -PathType Leaf)) {
+                    throw "Refusing existing non-file at $current"
+                }
+                $currentItem = Get-Item -LiteralPath $current -Force
+                if (($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refusing existing reparse point at $current"
+                }
+            }
+        }
+
+        # Downgrade protection against the installed OwnMesh version (an
+        # unparseable, foreign, or absent install is not a downgrade).
         if (-not $candidateVersion) {
-            $candidateVersion = Get-SemVerToken (Get-ExecutableVersionText $resolved["ownmesh.exe"])
+            $candidateVersion = Get-OwnMeshVersionToken (Get-ExecutableVersionText $resolved["ownmesh.exe"])
         }
         $currentExe = Join-Path $InstallDir "ownmesh.exe"
         if ($candidateVersion -and (Test-Path -LiteralPath $currentExe -PathType Leaf)) {
-            $currentVersion = Get-SemVerToken (Get-ExecutableVersionText $currentExe)
+            $currentVersion = Get-OwnMeshVersionToken (Get-ExecutableVersionText $currentExe)
             if ($currentVersion -and (Compare-SemVer $candidateVersion $currentVersion) -lt 0) {
                 if ($env:OWNMESH_ALLOW_DOWNGRADE -notin @("1", "true", "TRUE", "yes", "YES")) {
                     throw "Refusing downgrade from $currentVersion to $candidateVersion (set OWNMESH_ALLOW_DOWNGRADE=1 to override)"
