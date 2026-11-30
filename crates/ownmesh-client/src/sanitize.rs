@@ -151,10 +151,14 @@ fn strip(raw: &str, keep_newlines: bool) -> String {
                 if (osc && ch == BEL) || ch == C1_ST {
                     skip = Skip::None;
                 } else if ch == ESC {
-                    if chars.peek() == Some(&'\\') {
+                    // `ESC \` is ST; any other `ESC` starts a new sequence
+                    // that interrupts the string and must be swallowed too.
+                    skip = if chars.peek() == Some(&'\\') {
                         chars.next();
-                    }
-                    skip = Skip::None;
+                        Skip::None
+                    } else {
+                        Skip::Escape
+                    };
                 }
                 continue;
             }
@@ -244,6 +248,14 @@ mod tests {
         assert_eq!(clipped, "あ…");
         assert_eq!(clip_utf8("abc", 2), "");
         assert_eq!(clip_utf8("abc", 3), "abc");
+    }
+
+    #[test]
+    fn escape_interrupting_a_string_starts_a_new_sequence() {
+        assert_eq!(line("a\u{1b}]0;x\u{1b}[31mb"), "ab");
+        assert_eq!(line("a\u{1b}Pq\u{1b}]52;c;AA\u{07}b"), "ab");
+        assert_eq!(line("a\u{1b}]0;x\u{1b}cb"), "ab");
+        assert_eq!(line("a\u{1b}]0;x\u{1b}\\b"), "ab");
     }
 
     #[test]

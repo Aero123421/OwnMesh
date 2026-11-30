@@ -18,6 +18,7 @@ mod logs_cmd;
 mod mcp;
 mod mcp_client;
 mod notify_cmd;
+mod notify_webhook;
 mod passkey_cmd;
 mod policy_cmd;
 mod privileged;

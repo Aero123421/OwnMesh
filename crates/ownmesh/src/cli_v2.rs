@@ -93,10 +93,10 @@ pub enum NotifyCmd {
     Add {
         /// Channel kind.
         kind: NotifyKindArg,
-        /// Target id for webpush/webhook (`[a-z0-9_-]`, default: the kind).
+        /// Target id for webpush/webhook (`[a-z0-9_-]`, not `desktop`; default: the kind).
         #[arg(long)]
         id: Option<String>,
-        /// Webhook endpoint (`https://` only; stored in the keychain, not config).
+        /// Webhook endpoint (`https://` to a public host; stored in the keychain, not config).
         #[arg(long, value_name = "URL")]
         url: Option<String>,
     },

@@ -35,7 +35,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TERMINAL_STATES: &[&str] = &["completed", "cancelled", "failed", "expired"];
 /// States after the destination preflight passed.
 const PAST_DESTINATION_PREFLIGHT: &[&str] = &["ready", "sending", "source_cleanup", "completed"];
-const CREDENTIAL_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure"];
+const CREDENTIAL_DIRS: &[&str] = &[
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".cargo",
+];
 
 /// A parsed `device:[ws_id/]path` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +507,8 @@ mod tests {
             "dev:proj/.ssh/config",
             "dev:keys/id_rsa",
             "dev:ws_x/.aws/credentials",
+            "dev:.cargo/config.toml",
+            "dev:proj/.CARGO/config.toml",
         ] {
             let err = parse_endpoint(bad).unwrap_err();
             assert_eq!(err.exit_code(), ExitCode::Authorization, "{bad:?}");

@@ -34,15 +34,22 @@ pub fn xml_escape(text: &str) -> String {
     out
 }
 
-/// True when `url` is safe as a protocol-activation launch target.
+/// True when `url` is safe as a protocol-activation launch target: https (or
+/// loopback http) with no userinfo and no fragment.
 fn launch_url_ok(url: &str) -> bool {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    Url::parse(url).is_ok_and(|parsed| match parsed.scheme() {
-        "https" => parsed.host_str().is_some(),
-        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")),
-        _ => false,
+    Url::parse(url).is_ok_and(|parsed| {
+        let host_ok = match parsed.scheme() {
+            "https" => parsed.host_str().is_some(),
+            "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")),
+            _ => false,
+        };
+        host_ok
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.fragment().is_none()
     })
 }
 
@@ -102,6 +109,12 @@ mod tests {
             "http://evil.test/approve",
             "https://cp.test/a\"b onload=\"x",
             "https://cp.test/\r\n",
+            "https://user@cp.test/approve",
+            "https://user:pw@cp.test/approve",
+            "https://:pw@cp.test/approve",
+            "http://user@127.0.0.1/approve",
+            "https://cp.test/approve#frag",
+            "https://cp.test/approve#",
         ] {
             let xml = toast_xml(&content("b", Some(bad)));
             assert!(!xml.contains("launch="), "kept {bad:?}: {xml}");

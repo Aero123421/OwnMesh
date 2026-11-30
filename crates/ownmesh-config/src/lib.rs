@@ -23,7 +23,7 @@ mod store;
 pub use error::{ConfigError, ConfigResult};
 pub use notify::{
     valid_notify_target_id, NotifyConfig, NotifyTargetConfig, NotifyTargetKind, MAX_NOTIFY_TARGETS,
-    NOTIFY_SECRET_REF_PREFIX,
+    NOTIFY_SECRET_REF_PREFIX, RESERVED_NOTIFY_TARGET_ID,
 };
 pub use paths::{install_path_overrides, path_overrides, OwnMeshPaths, PathOverrides};
 pub use schema::{

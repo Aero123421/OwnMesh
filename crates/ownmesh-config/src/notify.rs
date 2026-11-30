@@ -56,7 +56,7 @@ impl NotifyTargetKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotifyTargetConfig {
-    /// Local identifier (`[a-z0-9_-]{1,32}`).
+    /// Local identifier (`[a-z0-9_-]{1,32}`, never `desktop`).
     pub id: String,
     /// Delivery mechanism.
     pub kind: NotifyTargetKind,
@@ -73,10 +73,15 @@ impl NotifyTargetConfig {
     }
 }
 
-/// True for a usable target id.
+/// Target id reserved for the local desktop channel (`notify remove desktop`).
+pub const RESERVED_NOTIFY_TARGET_ID: &str = "desktop";
+
+/// True for a usable target id: `[a-z0-9_-]{1,32}` and not
+/// [`RESERVED_NOTIFY_TARGET_ID`] in any letter case.
 #[must_use]
 pub fn valid_notify_target_id(id: &str) -> bool {
-    (1..=32).contains(&id.len())
+    !id.eq_ignore_ascii_case(RESERVED_NOTIFY_TARGET_ID)
+        && (1..=32).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
@@ -99,7 +104,7 @@ impl NotifyConfig {
         for target in &self.targets {
             if !valid_notify_target_id(&target.id) {
                 return Err(invalid(format!(
-                    "notify.targets: invalid id `{}` (use [a-z0-9_-], 1-32 chars)",
+                    "notify.targets: invalid id `{}` (use [a-z0-9_-], 1-32 chars; `{RESERVED_NOTIFY_TARGET_ID}` is reserved)",
                     target.id
                 )));
             }
@@ -202,6 +207,27 @@ mod tests {
             ..NotifyConfig::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn desktop_id_is_reserved_in_any_case() {
+        for reserved in ["desktop", "Desktop", "DESKTOP"] {
+            assert!(!valid_notify_target_id(reserved), "{reserved}");
+            for kind in [NotifyTargetKind::Webhook, NotifyTargetKind::Webpush] {
+                let cfg = NotifyConfig {
+                    targets: vec![NotifyTargetConfig {
+                        id: reserved.into(),
+                        kind,
+                        secret_ref: Some(NotifyTargetConfig::secret_ref_for(reserved)),
+                    }],
+                    ..NotifyConfig::default()
+                };
+                let err = cfg.validate().unwrap_err().to_string();
+                assert!(err.contains("reserved"), "{reserved}: {err}");
+            }
+        }
+        assert!(valid_notify_target_id("desktop2"));
+        assert!(valid_notify_target_id("my-desktop"));
     }
 
     #[test]
