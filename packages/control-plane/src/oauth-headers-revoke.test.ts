@@ -14,7 +14,9 @@ import {
   handleToken,
 } from "./oauth.ts";
 import { DEFAULT_TENANT, MemoryStore } from "./store.ts";
-import { NO_STORE_CACHE_CONTROL, applyNoStore, html, json, sha256Hex } from "./util.ts";
+import { NO_STORE_CACHE_CONTROL, applyNoStore, json, sha256Hex } from "./util.ts";
+import { htmlPage } from "./auth-ui.ts";
+import { html as safeHtml } from "./html-safe.ts";
 
 function assertNoStore(res: Response, label: string): void {
   const cc = (res.headers.get("cache-control") || "").toLowerCase();
@@ -49,10 +51,10 @@ test("util json/html applyNoStore sets no-store, no-cache", () => {
   const res = json({ ok: true }, { noStore: true });
   assertNoStore(res, "json(noStore)");
 
-  const page = html("<!doctype html><title>test</title>", { noStore: true });
-  assertNoStore(page, "html(noStore)");
+  const page = htmlPage({ locale: "en-US", title: "test", heading: "test", body: safeHtml`` });
+  assertNoStore(page, "htmlPage");
   assert.equal(page.headers.get("referrer-policy"), "same-origin");
-  assert.match(page.headers.get("content-security-policy") || "", /img-src data:/);
+  assert.doesNotMatch(page.headers.get("content-security-policy") || "", /unsafe-inline|data:/);
 });
 
 test("sensitive OAuth endpoints set Cache-Control: no-store, no-cache", async () => {
@@ -88,7 +90,7 @@ test("sensitive OAuth endpoints set Cache-Control: no-store, no-cache", async ()
     new Request("https://cp.test/oauth/token", {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "missing" }),
+      body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: "missing" }),
     }),
     store,
   );
@@ -137,7 +139,7 @@ test("sensitive OAuth endpoints set Cache-Control: no-store, no-cache", async ()
   assert.equal(authz.status, 200);
   assert.match(authz.headers.get("content-type") || "", /text\/html/);
   assert.equal(authz.headers.get("referrer-policy"), "same-origin");
-  assert.match(await authz.clone().text(), /data:image\/svg\+xml;base64,/);
+  assert.match(await authz.clone().text(), /<link rel="stylesheet" href="\/assets\/auth\.[0-9a-f]{16}\.css">/);
   assertNoStore(authz, "authorize consent HTML");
 
   // device verification HTML (entry form)

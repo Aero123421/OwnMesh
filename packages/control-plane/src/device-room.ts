@@ -54,6 +54,7 @@ import {
   parseWorkspaceId,
 } from "./workspace-activation.ts";
 import { parseTransferPreflightResult, type TransferServerBinding } from "./transfer-orchestrator.ts";
+import { sendApprovalPush, vapidPublicKey, type PushEnv } from "./web-push.ts";
 
 export const PROTOCOL = "ownmesh.device/1.0";
 /** Independent operation payload contract (must match Rust/TS schema packages). */
@@ -2058,17 +2059,19 @@ export type OperationAuthorityEnv = {
  * Durable Object class — hibernation-friendly WebSocket device room.
  * Exported from the Worker module.
  */
+type DeviceRoomEnv = PushEnv & {
+  DB?: D1Database;
+  OAUTH_ISSUER?: string;
+  OWNMESH_ALLOWED_ORIGINS?: string;
+  SESSION_SECRET?: string;
+  OWNMESH_OPERATION_STORE?: string;
+  MCP_OPS_MAX_PER_TENANT?: string;
+  OPERATION_ROOM?: OperationAuthorityEnv["OPERATION_ROOM"];
+};
+
 export class DeviceRoom {
   state: DurableObjectState;
-  env: {
-    DB?: D1Database;
-    OAUTH_ISSUER?: string;
-    OWNMESH_ALLOWED_ORIGINS?: string;
-    SESSION_SECRET?: string;
-    OWNMESH_OPERATION_STORE?: string;
-    MCP_OPS_MAX_PER_TENANT?: string;
-    OPERATION_ROOM?: OperationAuthorityEnv["OPERATION_ROOM"];
-  };
+  env: DeviceRoomEnv;
   router: DeviceRoomRouter;
   /** ws -> session_id */
   wsSessions = new Map<WebSocket, string>();
@@ -2083,15 +2086,7 @@ export class DeviceRoom {
    */
   private storageBroken = false;
 
-  constructor(state: DurableObjectState, env: {
-    DB?: D1Database;
-    OAUTH_ISSUER?: string;
-    OWNMESH_ALLOWED_ORIGINS?: string;
-    SESSION_SECRET?: string;
-    OWNMESH_OPERATION_STORE?: string;
-    MCP_OPS_MAX_PER_TENANT?: string;
-    OPERATION_ROOM?: OperationAuthorityEnv["OPERATION_ROOM"];
-  }) {
+  constructor(state: DurableObjectState, env: DeviceRoomEnv) {
     this.state = state;
     this.env = env;
     this.deviceId = "unknown";
@@ -3582,6 +3577,11 @@ export class DeviceRoom {
             return;
           }
           return;
+        }
+        // #388: an ask that arrives after the MCP call returned still notifies (best effort).
+        const asked = applied.record?.status === "approval_required" ? applied.record : null;
+        if (asked && vapidPublicKey(this.env)) {
+          this.state.waitUntil(sendApprovalPush(store, this.env, { ...asked, principal: asked.principal_id }).catch(() => undefined));
         }
         // Durable CAS succeeded (or room-only) — now forward and clear pending.
         if (corr && result.deferred_forward) {

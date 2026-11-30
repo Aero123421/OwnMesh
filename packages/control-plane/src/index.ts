@@ -45,29 +45,24 @@ import {
   parseMcpMaxTimeoutMs,
   PUBLISHED_MCP_TOOLS,
 } from "./mcp.ts";
+import { serveAsset } from "./auth-assets.ts";
+import { unavailablePage } from "./auth-ui.ts";
 import { DeviceRoom } from "./device-room.ts";
 import { isRetryableStorageError } from "./d1-errors.ts";
 import { createOperationStoreResolver } from "./operation-store.ts";
 import { checkBudget } from "./quota-guard.ts";
+import { approvalCommitmentForIds, handleChatGptConnector, ownerLoginRedirect, ownerPresenceRedirect, parseApprovalSelection } from "./owner-auth.ts";
+import { routeOwner } from "./owner-routes.ts";
 import {
-  handleChatGptConnector,
-  handleOwnerLogin,
-  handleOwnerLogout,
-  handleOwnerPasskeyOptions,
-  handleOwnerPasskeyRegistrationOptions,
-  handleOwnerPasskeyRegistrationVerify,
-  handleOwnerPasskeyVerify,
+  clearApprovalPresence,
+  hasApprovalPresence,
   ownerAuthConfigured,
-  ownerLoginRedirect,
-  ownerPresenceForCommitment,
-  ownerPresenceForOperation,
-  ownerPresenceRedirect,
-  ownerPasskeyScript,
-  ownerPrincipalFromRequest,
-  parseApprovalSelection,
+  ownerSessionFromRequest,
   sameOriginBrowserPost,
-  approvalCommitmentForIds,
-} from "./owner-auth.ts";
+  type PresenceBinding,
+} from "./owner-session.ts";
+import { servePwa } from "./pwa.ts";
+import { approvalTopic, sendApprovalPush, vapidPublicKey } from "./web-push.ts";
 import {
   TransferRoom,
   issueTransferTerminalControl,
@@ -96,6 +91,12 @@ export interface Env {
   OAUTH_ISSUER?: string;
   SESSION_SECRET?: string;
   OWNER_TOKEN_HASH?: string;
+  /** Optional WebAuthn RP ID (a parent domain of the issuer host) for domain moves. */
+  WEBAUTHN_RP_ID?: string;
+  /** Web Push (RFC 8292 VAPID); approval notifications stay off unless all three are set. */
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
   AUTH_PROVIDER?: Fetcher;
   OWNMESH_DEV_AUTH_BYPASS?: string;
   ALLOW_DYNAMIC_CLIENT_REGISTRATION?: string;
@@ -138,7 +139,7 @@ function rateLimitClass(pathname: string, method: string): RateLimitClass | null
     pathname === "/oauth/revoke" ||
     pathname === "/oauth/device_authorization" ||
     pathname === "/oauth/device" ||
-    pathname.startsWith("/auth/passkey/")
+    /^\/(auth|settings)\//.test(pathname)
   ) {
     return "auth";
   }
@@ -323,24 +324,27 @@ function devBypass(env: Env, request: Request): boolean {
   return isLoopbackHost(issuerHost);
 }
 
-async function browserPrincipal(request: Request, env: Env): Promise<AuthenticatedPrincipal | null> {
-  return (await browserAuthentication(request, env)).principal;
+async function browserPrincipal(request: Request, env: Env, store: ControlPlaneStore): Promise<AuthenticatedPrincipal | null> {
+  return (await browserAuthentication(request, env, store)).principal;
 }
 
 type BrowserAuthentication = {
   principal: AuthenticatedPrincipal | null;
   fresh: boolean;
+  /** Authenticated by the built-in owner session (not AUTH_PROVIDER or dev bypass). */
+  owner: boolean;
 };
 
 async function browserAuthentication(
   request: Request,
   env: Env,
-  fresh?: { kind: "operation"; operationId: string } | { kind: "commitment"; commitment: string },
+  store: ControlPlaneStore,
+  fresh?: PresenceBinding,
 ): Promise<BrowserAuthentication> {
   if (devBypass(env, request)) {
     const url = new URL(request.url);
     const id = request.headers.get("x-ownmesh-dev-principal") || url.searchParams.get("login_hint") || "prin_dev";
-    return { principal: { id, tenant_id: "ten_default", display_name: id }, fresh: true };
+    return { principal: { id, tenant_id: "ten_default", display_name: id }, fresh: true, owner: false };
   }
   if (env.AUTH_PROVIDER) {
     const headers = new Headers({
@@ -369,19 +373,16 @@ async function browserAuthentication(
         return {
           principal: { id: body.principal_id, tenant_id: body.tenant_id, display_name: body.display_name },
           fresh: !fresh || body.fresh === true,
+          owner: false,
         };
       }
     }
   }
   const issuer = env.OAUTH_ISSUER || new URL(request.url).origin;
-  const owner = await ownerPrincipalFromRequest(request, env, issuer);
-  if (!owner) return { principal: null, fresh: false };
-  const freshOk = !fresh
-    ? true
-    : fresh.kind === "operation"
-      ? await ownerPresenceForOperation(request, env, issuer, owner, fresh.operationId)
-      : await ownerPresenceForCommitment(request, env, issuer, owner, fresh.commitment);
-  return { principal: owner, fresh: freshOk };
+  const session = await ownerSessionFromRequest(request, store, env, issuer);
+  if (!session) return { principal: null, fresh: false, owner: false };
+  const freshOk = !fresh || await hasApprovalPresence(request, env, issuer, session, fresh);
+  return { principal: session.principal, fresh: freshOk, owner: true };
 }
 
 function originAllowed(request: Request, env: Env, issuer: string): boolean {
@@ -606,7 +607,7 @@ async function deviceConnectionStatus(
 async function handleFetch(
   request: Request,
   env: Env,
-  _ctx: ExecutionContext,
+  ctx: ExecutionContext,
 ): Promise<Response> {
     const url = new URL(request.url);
     const issuer = env.OAUTH_ISSUER || url.origin;
@@ -617,6 +618,9 @@ async function handleFetch(
 
     const rateLimited = await enforceRateLimit(request, env, issuer, url.pathname);
     if (rateLimited) return rateLimited;
+
+    const builtInAsset = serveAsset(request) ?? servePwa(request);
+    if (builtInAsset) return builtInAsset;
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
       // Keep the endpoint used by deploy/doctor as liveness only: it must not
@@ -711,29 +715,10 @@ async function handleFetch(
       throw error;
     }
 
-    if (url.pathname === "/login") {
-      return handleOwnerLogin(request, store, issuer, env);
-    }
-    if (url.pathname === "/auth/passkey.js" && request.method === "GET") {
-      return ownerPasskeyScript();
-    }
-    if (url.pathname === "/auth/passkey/register/options" && request.method === "POST") {
-      return handleOwnerPasskeyRegistrationOptions(request, store, issuer, env);
-    }
-    if (url.pathname === "/auth/passkey/register/verify" && request.method === "POST") {
-      return handleOwnerPasskeyRegistrationVerify(request, store, issuer, env);
-    }
-    if (url.pathname === "/auth/passkey/options" && request.method === "POST") {
-      return handleOwnerPasskeyOptions(request, store, issuer, env);
-    }
-    if (url.pathname === "/auth/passkey/verify" && request.method === "POST") {
-      return handleOwnerPasskeyVerify(request, store, issuer, env);
-    }
-    if (url.pathname === "/logout") {
-      return handleOwnerLogout(request, issuer);
-    }
+    const ownerRoute = routeOwner(request, store, env, issuer);
+    if (ownerRoute) return ownerRoute;
     if (url.pathname === "/connect/chatgpt") {
-      const principal = await browserPrincipal(request, env);
+      const principal = await browserPrincipal(request, env, store);
       if (!principal) {
         if (request.method === "GET" && ownerAuthConfigured(env)) {
           return ownerLoginRedirect(request, issuer);
@@ -782,7 +767,7 @@ async function handleFetch(
         for (const [key, value] of Object.entries(form)) postUrl.searchParams.set(key, value);
         authRequest = new Request(postUrl, { method: "POST", headers: request.headers });
       }
-      const principal = await browserPrincipal(authRequest, env);
+      const principal = await browserPrincipal(authRequest, env, store);
       const bypass = devBypass(env, request);
       if (!principal && request.method === "GET" && ownerAuthConfigured(env)) {
         return ownerLoginRedirect(request, issuer);
@@ -805,7 +790,7 @@ async function handleFetch(
       if (request.method === "POST" && !sameOriginBrowserPost(request, issuer)) {
         return json({ error: "origin_not_allowed" }, { status: 403 });
       }
-      const principal = await browserPrincipal(request, env);
+      const principal = await browserPrincipal(request, env, store);
       const bypass = devBypass(env, request);
       if (!principal && request.method === "GET" && ownerAuthConfigured(env)) {
         return ownerLoginRedirect(request, issuer);
@@ -847,39 +832,24 @@ async function handleFetch(
       }
 
       const requireFresh = selection.kind === "single" || selection.kind === "batch";
-      let freshBinding: { kind: "operation"; operationId: string } | { kind: "commitment"; commitment: string } | undefined;
-      if (selection.kind === "single") {
-        freshBinding = { kind: "operation", operationId: selection.operationId };
-      } else if (selection.kind === "batch") {
-        const commitment = await approvalCommitmentForIds(store, selection.operationIds);
+      const single: PresenceBinding | undefined =
+        selection.kind === "single" ? { kind: "operation", operationId: selection.operationId } : undefined;
+      let authentication = await browserAuthentication(request, env, store, single);
+      if (selection.kind === "batch" && authentication.principal) {
+        // #327: the set commitment is computed only for an authenticated approver's own operations.
+        const commitment = await approvalCommitmentForIds(store, authentication.principal, selection.operationIds);
         if (!commitment) {
-          const session = await browserAuthentication(request, env);
-          if (!session.principal) {
-            if (request.method === "GET" && ownerAuthConfigured(env)) {
-              return ownerPresenceRedirect(request, issuer);
-            }
-            return json(
-              {
-                error: session.principal ? "fresh_authentication_required" : "unauthorized",
-                error_description: "approval requires recent user verification for this exact operation set",
-              },
-              { status: 401, noStore: true },
-            );
-          }
           return json(
-            {
-              error: "invalid_request",
-              error_description: "batch approval requires pending operations with server-side payload hashes",
-            },
+            { error: "invalid_request", error_description: "batch approval requires pending operations with server-side payload hashes" },
             { status: 400, noStore: true },
           );
         }
-        freshBinding = { kind: "commitment", commitment };
+        authentication = await browserAuthentication(request, env, store, { kind: "commitment", commitment });
       }
-
-      const authentication = await browserAuthentication(request, env, freshBinding);
       const principal = authentication.principal;
-      if (!principal || (requireFresh && !authentication.fresh)) {
+      // #388: an owner session may open one operation's page; deciding still needs presence.
+      const preview = request.method === "GET" && Boolean(single) && authentication.owner && !authentication.fresh;
+      if (!principal || (requireFresh && !authentication.fresh && !preview)) {
         if (request.method === "GET" && ownerAuthConfigured(env)) {
           return requireFresh ? ownerPresenceRedirect(request, issuer) : ownerLoginRedirect(request, issuer);
         }
@@ -897,17 +867,22 @@ async function handleFetch(
       const postOriginOk =
         request.method !== "POST" || sameOriginBrowserPost(request, issuer);
 
-      return handleApprove(request, store, {
+      const approved = await handleApprove(request, store, {
         issuer,
         principal: { id: principal.id, tenant_id: principal.tenant_id },
         authSource: "browser",
         originAllowed: postOriginOk,
+        fresh: !preview,
+        notificationTag: single && env.SESSION_SECRET ? await approvalTopic(env, single.operationId) : undefined,
         routeToDevice: (deviceId, operation) =>
           routeToDeviceRoom(env, deviceId, operation, {
             principal_id: principal.id,
             tenant_id: principal.tenant_id,
           }),
       });
+      // A submitted decision spends its presence (#327).
+      if (request.method === "POST" && requireFresh) approved.headers.append("set-cookie", clearApprovalPresence());
+      return approved;
     }
 
     if (url.pathname === "/mcp") {
@@ -937,6 +912,9 @@ async function handleFetch(
         {
           issuer,
           presenceForDevice: (device) => deviceConnectionStatus(env, device),
+          onApprovalRequired: vapidPublicKey(env)
+            ? (op) => ctx.waitUntil(sendApprovalPush(store, env, op).catch(() => undefined))
+            : undefined,
           // Short fixed fast path only; command timeout remains device-side.
           waitForDeviceMs: MCP_SYNC_WAIT_MS,
           maxTimeoutMs: parseMcpMaxTimeoutMs(env.MCP_MAX_TIMEOUT_MS),
@@ -1107,21 +1085,9 @@ function storageUnavailableResponse(request: Request): Response {
   // retryAfterSecondsForReset). Unifying here would either invent a reset_at
   // this shape has no field for or couple generic HTML to D1 budget internals.
   const pathname = new URL(request.url).pathname;
-  const headers = {
-    "cache-control": "no-store",
-    "retry-after": "60",
-  };
   const browserFlow = request.headers.get("accept")?.includes("text/html") ||
     pathname === "/login" || pathname === "/oauth/authorize" || pathname === "/oauth/device";
-  if (browserFlow) {
-    return new Response(
-      "<!doctype html><html><head><meta charset=\"utf-8\"><title>OwnMesh temporarily unavailable</title></head><body><main><h1>OwnMesh is temporarily unavailable</h1><p>The control-plane database could not be reached. Please wait a minute and try again.</p></main></body></html>",
-      {
-        status: 503,
-        headers: { ...headers, "content-type": "text/html; charset=utf-8" },
-      },
-    );
-  }
+  if (browserFlow) return unavailablePage(request);
   return json(
     {
       error: "storage_unavailable",

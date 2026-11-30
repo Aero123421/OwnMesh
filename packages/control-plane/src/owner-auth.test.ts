@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { sqliteStore } from "./__tests__/owner-harness.ts";
 import worker, { __setTestStore } from "./index.ts";
 import {
   chatGptOAuthPair,
@@ -11,16 +8,23 @@ import {
   handleOwnerLogin,
   handleOwnerPasskeyOptions,
   handleOwnerPasskeyRegistrationOptions,
-  issueOwnerPresenceForCommitment,
-  issueOwnerPresenceForOperation,
-  ownerPresenceForCommitment,
-  ownerPresenceForOperation,
-  ownerPrincipalFromRequest,
   parseApprovalSelection,
   approvalSetCommitment,
-  sameOriginBrowserPost,
+  safeReturnTo,
 } from "./owner-auth.ts";
-import { MemoryStore, SqlStore, type SqlDatabase, type SqlStatement } from "./store.ts";
+import {
+  OWNER,
+  hasApprovalPresence,
+  hasManagePresence,
+  issueApprovalPresence,
+  issueManagePresence,
+  newOwnerSession,
+  ownerSessionCookie as signSessionCookie,
+  ownerSessionFromRequest,
+  sameOriginBrowserPost,
+  type OwnerSession,
+} from "./owner-session.ts";
+import { MemoryStore, type ControlPlaneStore } from "./store.ts";
 import { sha256Hex } from "./util.ts";
 
 const ISSUER = "https://ownmesh.example";
@@ -30,40 +34,6 @@ const CALLBACK = "https://chatgpt.com/connector/oauth/b6NcEskp3DnC";
 const CLIENT_ID = "client_chatgpt_b6nceskp3dnc";
 const CREDENTIAL_ID = "Y3JlZGVudGlhbF9vd25lcg";
 const ctx = {} as ExecutionContext;
-
-function sqlStore(): SqlStore {
-  const db = new DatabaseSync(":memory:");
-  const migrations = fileURLToPath(new URL("../migrations", import.meta.url));
-  for (const name of readdirSync(migrations).sort()) {
-    if (name.endsWith(".sql")) db.exec(readFileSync(join(migrations, name), "utf8"));
-  }
-  const adapter: SqlDatabase = {
-    prepare(query: string): SqlStatement {
-      const statement = db.prepare(query);
-      let values: unknown[] = [];
-      const sqliteValues = () => values.map((value) => {
-        if (value instanceof ArrayBuffer) return new Uint8Array(value);
-        if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "bigint" || value instanceof Uint8Array) {
-          return value;
-        }
-        throw new TypeError("unsupported sqlite test binding");
-      });
-      return {
-        bind(...next: unknown[]) { values = next; return this; },
-        async first<T>(column?: string) {
-          const row = statement.get(...sqliteValues()) as Record<string, unknown> | undefined;
-          return row ? (column ? row[column] as T : row as T) : null;
-        },
-        async run<T>() {
-          const result = statement.run(...sqliteValues());
-          return { success: true, meta: { changes: Number(result.changes) }, results: [] as T[] };
-        },
-        async all<T>() { return { results: statement.all(...sqliteValues()) as T[] }; },
-      };
-    },
-  };
-  return new SqlStore(adapter, "sqlite");
-}
 
 async function env() {
   return {
@@ -81,42 +51,15 @@ function jsonRequest(path: string, body: Record<string, unknown>): Request {
   });
 }
 
-function base64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-async function ownerSessionCookie(): Promise<string> {
-  const claims = {
-    v: 1,
-    sub: "prin_owner",
-    tenant: "ten_default",
-    aud: ISSUER,
-    exp: Date.now() + 60_000,
-    nonce: "0123456789abcdef0123456789abcdef",
-  };
-  const body = base64Url(new TextEncoder().encode(JSON.stringify(claims)));
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(SESSION_SECRET),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)),
-  );
-  return `__Host-ownmesh_owner=${body}.${base64Url(signature)}`;
-}
-
-async function seedPasskey(store: MemoryStore): Promise<void> {
+async function seedPasskey(store: ControlPlaneStore): Promise<void> {
   await store.ensureBootstrap();
   await store.ensurePrincipal("prin_owner", "Owner", "human", "ten_default");
-  assert.equal(await store.putInitialOwnerPasskey({
+  assert.equal(await store.owner.putInitialPasskey({
     credential_id: CREDENTIAL_ID,
     principal_id: "prin_owner",
     webauthn_user_id: "d2ViYXV0aG5fb3duZXJfaWQ",
+    rp_id: "ownmesh.example",
+    label: "",
     public_key: new Uint8Array(64).fill(7),
     counter: 0,
     transports: ["internal"],
@@ -124,6 +67,19 @@ async function seedPasskey(store: MemoryStore): Promise<void> {
     backed_up: true,
     created_at: new Date().toISOString(),
   }), true);
+}
+
+/** A live server-side owner session row and the cookie naming it. */
+async function ownerSession(store: ControlPlaneStore): Promise<{ cookie: string; session: OwnerSession }> {
+  if (!(await store.owner.getPasskey(CREDENTIAL_ID))) await seedPasskey(store);
+  const record = await store.owner.createSession(newOwnerSession(new Request(ISSUER), CREDENTIAL_ID));
+  assert.ok(record);
+  const cookie = (await signSessionCookie(await env(), ISSUER, record)).split(";", 1)[0]!;
+  return { cookie, session: { principal: OWNER, sessionId: record.id, credentialId: CREDENTIAL_ID } };
+}
+
+async function ownerSessionCookie(store: ControlPlaneStore): Promise<string> {
+  return (await ownerSession(store)).cookie;
 }
 
 test("one-time owner code claims exactly one passkey registration ceremony", async () => {
@@ -148,19 +104,22 @@ test("one-time owner code claims exactly one passkey registration ceremony", asy
     authEnv,
   );
   assert.equal(accepted.status, 200);
-  assert.match(accepted.headers.get("set-cookie") || "", /__Host-ownmesh_passkey=owner_registration/);
+  assert.match(accepted.headers.get("set-cookie") || "", /__Host-ownmesh_passkey=pkr_[0-9a-f]{32}/);
   const result = await accepted.json() as { options: { rp: { id: string }; authenticatorSelection: { userVerification: string } } };
   assert.equal(result.options.rp.id, "ownmesh.example");
   assert.equal(result.options.authenticatorSelection.userVerification, "required");
-  assert.equal(JSON.stringify([...store.ownerAuthChallenges.values()]).includes(OWNER_CODE), false);
+  assert.equal(JSON.stringify([...store.owner.challenges.values()]).includes(OWNER_CODE), false);
 
+  // #327: random ceremony ids, so nobody can squat a fixed one; the first-passkey
+  // insert stays compare-and-set in the store.
   const concurrent = await handleOwnerPasskeyRegistrationOptions(
     jsonRequest("/auth/passkey/register/options", { owner_code: OWNER_CODE }),
     store,
     ISSUER,
     authEnv,
   );
-  assert.equal(concurrent.status, 409);
+  assert.equal(concurrent.status, 200);
+  assert.equal(store.owner.challenges.size, 2);
 });
 
 test("registered owner signs in with only the stored passkey", async () => {
@@ -179,7 +138,7 @@ test("registered owner signs in with only the stored passkey", async () => {
   assert.equal(options.status, 200);
   const body = await options.json() as { options: { allowCredentials: Array<{ id: string }> } };
   assert.deepEqual(body.options.allowCredentials.map((item) => item.id), [CREDENTIAL_ID]);
-  assert.equal(store.ownerAuthChallenges.size, 1);
+  assert.equal(store.owner.challenges.size, 1);
 });
 
 test("owner login localizes the primary passkey and recovery guidance", async () => {
@@ -199,11 +158,11 @@ test("owner login localizes the primary passkey and recovery guidance", async ()
 });
 
 test("SQL passkey challenge is one-time and initial credential is insert-once", async () => {
-  const store = sqlStore();
+  const { store } = sqliteStore();
   await store.ensureBootstrap();
   await store.ensurePrincipal("prin_owner", "Owner", "human", "ten_default");
   const challenge = {
-    id: "owner_registration",
+    id: "pkr_0123456789abcdef",
     kind: "register" as const,
     challenge: "0123456789abcdef0123456789abcdef",
     webauthn_user_id: "d2ViYXV0aG5fb3duZXJfaWQ",
@@ -211,15 +170,18 @@ test("SQL passkey challenge is one-time and initial credential is insert-once", 
     expires_at: Date.now() + 60_000,
     created_at: new Date().toISOString(),
   };
-  assert.equal(await store.putOwnerAuthChallenge(challenge), true);
-  assert.equal(await store.putOwnerAuthChallenge(challenge), false);
-  assert.equal((await store.takeOwnerAuthChallenge(challenge.id, "register"))?.challenge, challenge.challenge);
-  assert.equal(await store.takeOwnerAuthChallenge(challenge.id, "register"), null);
+  assert.equal(await store.owner.putChallenge(challenge), true);
+  assert.equal(await store.owner.putChallenge(challenge), false);
+  assert.equal(await store.owner.takeChallenge(challenge.id, "authenticate"), null);
+  assert.equal((await store.owner.takeChallenge(challenge.id, "register"))?.challenge, challenge.challenge);
+  assert.equal(await store.owner.takeChallenge(challenge.id, "register"), null);
 
   const passkey = {
     credential_id: CREDENTIAL_ID,
     principal_id: "prin_owner",
     webauthn_user_id: challenge.webauthn_user_id,
+    rp_id: "ownmesh.example",
+    label: "",
     public_key: new Uint8Array(64).fill(9),
     counter: 0,
     transports: ["internal"],
@@ -227,62 +189,52 @@ test("SQL passkey challenge is one-time and initial credential is insert-once", 
     backed_up: true,
     created_at: new Date().toISOString(),
   };
-  assert.equal(await store.putInitialOwnerPasskey(passkey), true);
-  assert.equal(await store.putInitialOwnerPasskey({ ...passkey, credential_id: `${CREDENTIAL_ID}x` }), false);
-  assert.deepEqual((await store.getOwnerPasskey(CREDENTIAL_ID))?.public_key, passkey.public_key);
-  assert.equal(await store.updateOwnerPasskeyUsage(CREDENTIAL_ID, 0, 1, "multiDevice", true), true);
-  assert.equal(await store.updateOwnerPasskeyUsage(CREDENTIAL_ID, 0, 2, "multiDevice", true), false);
+  assert.equal(await store.owner.putInitialPasskey(passkey), true);
+  assert.equal(await store.owner.putInitialPasskey({ ...passkey, credential_id: `${CREDENTIAL_ID}x` }), false);
+  assert.equal(await store.owner.webauthnUserId("prin_owner"), challenge.webauthn_user_id);
+  assert.deepEqual((await store.owner.getPasskey(CREDENTIAL_ID))?.public_key, passkey.public_key);
+  assert.equal(await store.owner.updatePasskeyUsage(CREDENTIAL_ID, 0, 1, "multiDevice", true), true);
+  assert.equal(await store.owner.updatePasskeyUsage(CREDENTIAL_ID, 0, 2, "multiDevice", true), false);
 });
 
-test("owner session is issuer-bound and rejects tampering", async () => {
+test("owner session is a live D1 row bound to the issuer and the signature", async () => {
+  const store = new MemoryStore();
   const authEnv = await env();
-  const cookie = await ownerSessionCookie();
-  assert.equal(
-    (await ownerPrincipalFromRequest(new Request(`${ISSUER}/`, { headers: { cookie } }), authEnv, ISSUER))?.id,
-    "prin_owner",
-  );
-  assert.equal(
-    await ownerPrincipalFromRequest(new Request(`${ISSUER}/`, { headers: { cookie: `${cookie}x` } }), authEnv, ISSUER),
-    null,
-  );
+  const { cookie, session } = await ownerSession(store);
+  const read = (value: string, issuer = ISSUER) =>
+    ownerSessionFromRequest(new Request(`${ISSUER}/`, { headers: { cookie: value } }), store, authEnv, issuer);
+  assert.equal((await read(cookie))?.principal.id, "prin_owner");
+  assert.equal(await read(`${cookie}x`), null);
+  assert.equal(await read(cookie, "https://other.example"), null);
+  await store.owner.revokeSession(session.sessionId);
+  assert.equal(await read(cookie), null, "a revoked row ends the cookie");
 });
 
-test("approval presence is short-lived, signed, and bound to one exact operation", async () => {
+test("approval presence is short-lived, signed, and bound to one operation and one session", async () => {
+  const store = new MemoryStore();
   const authEnv = await env();
-  const principal = { id: "prin_owner", tenant_id: "ten_default", display_name: "Owner" };
-  const setCookie = await issueOwnerPresenceForOperation(authEnv, ISSUER, principal, "op_alpha_123");
+  const { session } = await ownerSession(store);
+  const setCookie = await issueApprovalPresence(authEnv, ISSUER, session, { kind: "operation", operationId: "op_alpha_123" });
   assert.ok(setCookie);
   const cookie = setCookie!.split(";", 1)[0]!;
   const request = new Request(`${ISSUER}/approve?operation_id=op_alpha_123`, { headers: { cookie } });
-  assert.equal(
-    await ownerPresenceForOperation(request, authEnv, ISSUER, principal, "op_alpha_123"),
-    true,
-  );
-  assert.equal(
-    await ownerPresenceForOperation(request, authEnv, ISSUER, principal, "op_beta_456"),
-    false,
-  );
+  const check = (req: Request, operationId: string, owner = session) =>
+    hasApprovalPresence(req, authEnv, ISSUER, owner, { kind: "operation", operationId });
+  assert.equal(await check(request, "op_alpha_123"), true);
+  assert.equal(await check(request, "op_beta_456"), false);
+  const other = await ownerSession(store);
+  assert.equal(await check(request, "op_alpha_123", other.session), false, "presence belongs to its session");
 
-  const separator = cookie.lastIndexOf(".");
-  assert.ok(separator > 0);
-  const signatureStart = separator + 1;
+  const signatureStart = cookie.lastIndexOf(".") + 1;
   const replacement = cookie[signatureStart] === "A" ? "B" : "A";
   const tampered = `${cookie.slice(0, signatureStart)}${replacement}${cookie.slice(signatureStart + 1)}`;
-  assert.equal(
-    await ownerPresenceForOperation(
-      new Request(`${ISSUER}/approve?operation_id=op_alpha_123`, { headers: { cookie: tampered } }),
-      authEnv,
-      ISSUER,
-      principal,
-      "op_alpha_123",
-    ),
-    false,
-  );
+  assert.equal(await check(new Request(`${ISSUER}/approve`, { headers: { cookie: tampered } }), "op_alpha_123"), false);
 });
 
 test("batch approval presence is bound to a server-side set commitment, not v1 operation_id", async () => {
+  const store = new MemoryStore();
   const authEnv = await env();
-  const principal = { id: "prin_owner", tenant_id: "ten_default", display_name: "Owner" };
+  const { session } = await ownerSession(store);
   const hashA = "a".repeat(64);
   const hashB = "b".repeat(64);
   const commitment = await approvalSetCommitment([
@@ -296,39 +248,42 @@ test("batch approval presence is bound to a server-side set commitment, not v1 o
   ]);
   assert.equal(commitment, sortedSame);
 
-  const setCookie = await issueOwnerPresenceForCommitment(authEnv, ISSUER, principal, commitment!);
-  assert.ok(setCookie);
-  const cookie = setCookie!.split(";", 1)[0]!;
-  const request = new Request(`${ISSUER}/approve?ids=op_alpha&ids=op_beta`, { headers: { cookie } });
-  assert.equal(
-    await ownerPresenceForCommitment(request, authEnv, ISSUER, principal, commitment!),
-    true,
-  );
+  const setCookie = await issueApprovalPresence(authEnv, ISSUER, session, { kind: "commitment", commitment: commitment! });
+  const request = new Request(`${ISSUER}/approve?ids=op_alpha&ids=op_beta`, { headers: { cookie: setCookie!.split(";", 1)[0]! } });
+  assert.equal(await hasApprovalPresence(request, authEnv, ISSUER, session, { kind: "commitment", commitment: commitment! }), true);
   const other = await approvalSetCommitment([
     { operation_id: "op_alpha", payload_hash: hashA },
     { operation_id: "op_gamma", payload_hash: hashB },
   ]);
-  assert.equal(
-    await ownerPresenceForCommitment(request, authEnv, ISSUER, principal, other!),
-    false,
-  );
-  assert.equal(
-    await ownerPresenceForOperation(request, authEnv, ISSUER, principal, "op_alpha"),
-    false,
-  );
+  assert.equal(await hasApprovalPresence(request, authEnv, ISSUER, session, { kind: "commitment", commitment: other! }), false);
+  assert.equal(await hasApprovalPresence(request, authEnv, ISSUER, session, { kind: "operation", operationId: "op_alpha" }), false);
 
-  const v1 = await issueOwnerPresenceForOperation(authEnv, ISSUER, principal, "op_alpha");
-  const v1Cookie = v1!.split(";", 1)[0]!;
-  assert.equal(
-    await ownerPresenceForCommitment(
-      new Request(`${ISSUER}/approve?ids=op_alpha`, { headers: { cookie: v1Cookie } }),
-      authEnv,
-      ISSUER,
-      principal,
-      commitment!,
-    ),
-    false,
-  );
+  const v1 = await issueApprovalPresence(authEnv, ISSUER, session, { kind: "operation", operationId: "op_alpha" });
+  const v1Request = new Request(`${ISSUER}/approve?ids=op_alpha`, { headers: { cookie: v1!.split(";", 1)[0]! } });
+  assert.equal(await hasApprovalPresence(v1Request, authEnv, ISSUER, session, { kind: "commitment", commitment: commitment! }), false);
+});
+
+test("approval and manage presence never stand in for each other", async () => {
+  const store = new MemoryStore();
+  const authEnv = await env();
+  const { session } = await ownerSession(store);
+  const value = (setCookie: string) => setCookie.slice(setCookie.indexOf("=") + 1, setCookie.indexOf(";"));
+  const approve = value((await issueApprovalPresence(authEnv, ISSUER, session, { kind: "operation", operationId: "op_x" }))!);
+  const manage = value(await issueManagePresence(authEnv, ISSUER, session));
+  const withCookie = (cookie: string) => new Request(`${ISSUER}/`, { headers: { cookie } });
+  assert.equal(await hasManagePresence(withCookie(`__Host-ownmesh_manage=${manage}`), authEnv, ISSUER, session), true);
+  assert.equal(await hasManagePresence(withCookie(`__Host-ownmesh_manage=${approve}`), authEnv, ISSUER, session), false);
+  const binding = { kind: "operation" as const, operationId: "op_x" };
+  assert.equal(await hasApprovalPresence(withCookie(`__Host-ownmesh_presence=${approve}`), authEnv, ISSUER, session, binding), true);
+  assert.equal(await hasApprovalPresence(withCookie(`__Host-ownmesh_presence=${manage}`), authEnv, ISSUER, session, binding), false);
+});
+
+test("return_to accepts only same-origin paths, checked after URL normalization", () => {
+  for (const raw of ["/.//evil.example", "/..//evil.example", "/a/../..//evil.example", "//evil.example", "/\\evil.example", "https://evil.example/", "/ok\nx"]) {
+    assert.equal(safeReturnTo(raw, ISSUER), "/connect/chatgpt", raw);
+  }
+  assert.equal(safeReturnTo("/approve?operation_id=op_a", ISSUER), "/approve?operation_id=op_a");
+  assert.equal(safeReturnTo("/settings/./passkeys", ISSUER), "/settings/passkeys");
 });
 
 test("approval URL selection rejects mixed operation_id and ids and canonicalizes batch membership", () => {
@@ -353,7 +308,7 @@ test("ordinary owner login reuses its session but fresh approval forces passkey 
   const store = new MemoryStore();
   await seedPasskey(store);
   const authEnv = await env();
-  const cookie = await ownerSessionCookie();
+  const cookie = await ownerSessionCookie(store);
 
   const ordinary = await handleOwnerLogin(
     new Request(`${ISSUER}/login?return_to=%2Fconnect%2Fchatgpt`, { headers: { cookie } }),
@@ -377,29 +332,31 @@ test("ordinary owner login reuses its session but fresh approval forces passkey 
   assert.match(await fresh.text(), /Sign in with passkey/);
 });
 
-test("worker approval rejects a stale owner session and accepts only explicit fresh provider attestation", async () => {
+test("worker approval previews with a session but decides only with fresh presence", async () => {
   const store = new MemoryStore();
   await store.ensureBootstrap();
   __setTestStore(store);
   try {
     const authEnv = await env();
-    const stale = await worker.fetch(
-      new Request(`${ISSUER}/approve?operation_id=op_alpha_123`, {
-        headers: { cookie: await ownerSessionCookie() },
-      }),
+    const { cookie, session } = await ownerSession(store);
+    // #388: a session may open the page (here: unknown operation -> 404, not a login hop).
+    const preview = await worker.fetch(
+      new Request(`${ISSUER}/approve?operation_id=op_alpha_123`, { headers: { cookie } }),
       authEnv,
       ctx,
     );
-    assert.equal(stale.status, 302);
-    const freshLogin = new URL(stale.headers.get("location")!);
-    assert.equal(freshLogin.pathname, "/login");
-    assert.equal(freshLogin.searchParams.get("fresh"), "1");
-    assert.equal(freshLogin.searchParams.get("return_to"), "/approve?operation_id=op_alpha_123");
+    assert.equal(preview.status, 404);
+    const batch = await worker.fetch(
+      new Request(`${ISSUER}/approve?ids=op_alpha_123`, { headers: { cookie } }),
+      authEnv,
+      ctx,
+    );
+    assert.equal(batch.status, 400, "a batch commitment covers only the approver's pending operations");
 
     const stalePost = await worker.fetch(
       new Request(`${ISSUER}/approve?operation_id=op_alpha_123`, {
         method: "POST",
-        headers: { cookie: await ownerSessionCookie(), origin: ISSUER },
+        headers: { cookie, origin: ISSUER },
       }),
       authEnv,
       ctx,
@@ -407,19 +364,23 @@ test("worker approval rejects a stale owner session and accepts only explicit fr
     assert.equal(stalePost.status, 401);
     assert.equal((await stalePost.json() as { error?: string }).error, "fresh_authentication_required");
 
-    const principal = { id: "prin_owner", tenant_id: "ten_default", display_name: "Owner" };
-    const presence = await issueOwnerPresenceForOperation(authEnv, ISSUER, principal, "op_alpha_123");
+    const presence = await issueApprovalPresence(authEnv, ISSUER, session, { kind: "operation", operationId: "op_alpha_123" });
     assert.ok(presence);
     const authorized = await worker.fetch(
       new Request(`${ISSUER}/approve?operation_id=op_alpha_123`, {
+        method: "POST",
         headers: {
-          cookie: `${await ownerSessionCookie()}; ${presence!.split(";", 1)[0]}`,
+          cookie: `${cookie}; ${presence!.split(";", 1)[0]}`,
+          origin: ISSUER,
+          "content-type": "application/x-www-form-urlencoded",
         },
+        body: "decision=approve&transaction_id=apr_missing&csrf_token=csrf_missing",
       }),
       authEnv,
       ctx,
     );
-    assert.equal(authorized.status, 404);
+    assert.equal(authorized.status, 400, "presence passes the gate; the unknown transaction fails inside");
+    assert.match(authorized.headers.getSetCookie().join("\n"), /__Host-ownmesh_presence=; .*Max-Age=0/, "a decision spends presence");
 
     let providerRequest: Request | undefined;
     const provider = (fresh: boolean) => ({
@@ -559,7 +520,7 @@ test("ChatGPT OAuth redirects to passkey login then accepts an owner session", a
     assert.equal(new URL(unauthenticated.headers.get("location")!).pathname, "/login");
 
     const consent = await worker.fetch(
-      new Request(authorize, { headers: { cookie: await ownerSessionCookie() } }),
+      new Request(authorize, { headers: { cookie: await ownerSessionCookie(store) } }),
       authEnv,
       ctx,
     );

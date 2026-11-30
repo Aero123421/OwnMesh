@@ -36,6 +36,18 @@
       "AUTH_PROVIDER": {
         "description": "Optional external identity service for multi-user deployments. Built-in single-owner auth is the default."
       },
+      "WEBAUTHN_RP_ID": {
+        "description": "Optional WebAuthn RP ID for owner passkeys: the issuer host or a parent domain of it."
+      },
+      "VAPID_PUBLIC_KEY": {
+        "description": "Optional Web Push application server public key (base64url P-256). Approval notifications need all three VAPID secrets."
+      },
+      "VAPID_PRIVATE_KEY": {
+        "description": "Optional Web Push private key (base64url 32-byte P-256 scalar). Store only as a Wrangler secret."
+      },
+      "VAPID_SUBJECT": {
+        "description": "Optional Web Push contact for push services: a mailto: or https: URI."
+      },
       "OWNMESH_DEV_AUTH_BYPASS": {
         "description": "Explicit local/test-only bypass. Must remain false in production."
       }

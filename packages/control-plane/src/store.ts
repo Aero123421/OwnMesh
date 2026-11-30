@@ -30,6 +30,8 @@ import {
   type D1TelemetrySnapshot,
 } from "./d1-telemetry.ts";
 import { classifyD1Error, type D1ErrorCategory } from "./d1-errors.ts";
+import { MemoryOwnerStore, type OwnerAuthStore } from "./owner-store.ts";
+import { SqlOwnerStore } from "./owner-store-sql.ts";
 
 export type { WorkspaceOperableGate } from "./workspace-activation.ts";
 
@@ -318,29 +320,6 @@ export type PrincipalRecord = {
   revocation_epoch: number;
   /** Bounded cause of the most recent revocation-epoch advance, if any. */
   revocation_reason?: PrincipalRevocationReason | null;
-  created_at: string;
-};
-
-export type OwnerPasskeyRecord = {
-  credential_id: string;
-  principal_id: string;
-  webauthn_user_id: string;
-  public_key: Uint8Array;
-  counter: number;
-  transports: string[];
-  device_type: "singleDevice" | "multiDevice";
-  backed_up: boolean;
-  created_at: string;
-  last_used_at?: string;
-};
-
-export type OwnerAuthChallenge = {
-  id: string;
-  kind: "register" | "authenticate";
-  challenge: string;
-  webauthn_user_id?: string;
-  return_to: string;
-  expires_at: number;
   created_at: string;
 };
 
@@ -874,21 +853,8 @@ export interface ControlPlaneStore {
   putClient(client: OAuthClientRecord): Promise<void>;
   getClient(clientId: string): Promise<OAuthClientRecord | null>;
 
-  listOwnerPasskeys(): Promise<OwnerPasskeyRecord[]>;
-  getOwnerPasskey(credentialId: string): Promise<OwnerPasskeyRecord | null>;
-  putInitialOwnerPasskey(passkey: OwnerPasskeyRecord): Promise<boolean>;
-  updateOwnerPasskeyUsage(
-    credentialId: string,
-    expectedCounter: number,
-    nextCounter: number,
-    deviceType: "singleDevice" | "multiDevice",
-    backedUp: boolean,
-  ): Promise<boolean>;
-  putOwnerAuthChallenge(challenge: OwnerAuthChallenge): Promise<boolean>;
-  takeOwnerAuthChallenge(
-    id: string,
-    kind: OwnerAuthChallenge["kind"],
-  ): Promise<OwnerAuthChallenge | null>;
+  /** Built-in owner passkeys, challenges, sessions, recovery codes, push subscriptions. */
+  readonly owner: OwnerAuthStore;
 
   ensurePrincipal(
     id: string,
@@ -924,7 +890,8 @@ export interface ControlPlaneStore {
     resource?: string,
   ): Promise<TokenRecord>;
   getAccess(token: string): Promise<TokenRecord | null>;
-  rotateRefresh(refreshToken: string, expectedResource?: string): Promise<
+  /** `expectedClientId` must equal the token's client; a mismatch never rotates. */
+  rotateRefresh(refreshToken: string, expectedResource?: string, expectedClientId?: string): Promise<
     | { ok: true; token: TokenRecord }
     | { ok: false; error: "invalid_grant" | "reuse"; description?: string }
   >;
@@ -1319,9 +1286,14 @@ export type SchemaReadiness = {
     principals_credential_generation: boolean;
     /** 0018 revocation epoch separated from routine refresh issuance (#162) */
     principals_revocation_epoch: boolean;
-    /** 0013 built-in owner passkeys + one-time WebAuthn challenges */
+    /** 0013 owner passkeys + 0024 multi-passkey lifecycle, sessions, recovery codes */
     owner_passkeys: boolean;
     owner_auth_challenges: boolean;
+    principals_owner_session: boolean;
+    owner_sessions: boolean;
+    owner_recovery_codes: boolean;
+    /** 0025 Web Push subscriptions for approval notifications */
+    owner_push_subscriptions: boolean;
     /** 0014 independent rolling refresh-token inactivity deadline */
     oauth_tokens_refresh_lifetime: boolean;
     /** 0017 authorization-code redemption receipt binding */
@@ -1588,21 +1560,43 @@ const SCHEMA_READINESS_OBJECTS: Record<
       "backed_up",
       "created_at",
       "last_used_at",
+      "label",
+      "rp_id",
     ],
-    indexes: ["idx_owner_passkeys_principal"],
+    indexes: ["idx_owner_passkeys_principal", "idx_owner_passkeys_principal_rp"],
   },
   owner_auth_challenges: {
     table: "owner_auth_challenges",
     columns: [
-      "id",
-      "kind",
-      "challenge",
-      "webauthn_user_id",
-      "return_to",
-      "expires_at",
-      "created_at",
+      "id", "kind", "challenge", "webauthn_user_id", "return_to", "principal_id",
+      "session_id", "label", "recovery_code_id", "expires_at", "created_at",
     ],
     indexes: ["idx_owner_auth_challenges_expiry"],
+  },
+  principals_owner_session: {
+    table: "principals",
+    columns: ["id", "session_epoch", "webauthn_user_id"],
+  },
+  owner_sessions: {
+    table: "owner_sessions",
+    columns: [
+      "id", "principal_id", "credential_id", "session_epoch", "user_agent_hint",
+      "created_at", "last_seen_at", "expires_at", "revoked_at",
+    ],
+    indexes: ["idx_owner_sessions_principal", "idx_owner_sessions_credential"],
+  },
+  owner_recovery_codes: {
+    table: "owner_recovery_codes",
+    columns: ["id", "principal_id", "batch_id", "code_hash", "created_at", "used_at", "revoked_at", "consumed_by"],
+    indexes: ["idx_owner_recovery_codes_principal"],
+  },
+  owner_push_subscriptions: {
+    table: "owner_push_subscriptions",
+    columns: [
+      "id", "principal_id", "endpoint", "p256dh", "auth", "created_at",
+      "last_success_at", "consecutive_failures",
+    ],
+    indexes: ["idx_owner_push_subscriptions_principal"],
   },
   /** 0022 write-probe row for quota-aware readiness (Issue #224 P4). */
   quota_probe: {
@@ -1628,8 +1622,7 @@ export class MemoryStore implements ControlPlaneStore {
   private readonly auditRetentionMs: number;
   private readonly auditLimit: number;
   clients = new Map<string, OAuthClientRecord>();
-  ownerPasskeys = new Map<string, OwnerPasskeyRecord>();
-  ownerAuthChallenges = new Map<string, OwnerAuthChallenge>();
+  readonly owner = new MemoryOwnerStore();
   principals = new Map<string, PrincipalRecord>();
   tokensByAccess = new Map<string, TokenRecord>();
   accessByRefresh = new Map<string, string>();
@@ -1724,69 +1717,6 @@ export class MemoryStore implements ControlPlaneStore {
   }
   async getClient(clientId: string): Promise<OAuthClientRecord | null> {
     return this.clients.get(clientId) || null;
-  }
-
-  async listOwnerPasskeys(): Promise<OwnerPasskeyRecord[]> {
-    return [...this.ownerPasskeys.values()].map((passkey) => ({
-      ...passkey,
-      public_key: passkey.public_key.slice(),
-      transports: [...passkey.transports],
-    }));
-  }
-
-  async getOwnerPasskey(credentialId: string): Promise<OwnerPasskeyRecord | null> {
-    const passkey = this.ownerPasskeys.get(credentialId);
-    return passkey
-      ? { ...passkey, public_key: passkey.public_key.slice(), transports: [...passkey.transports] }
-      : null;
-  }
-
-  async putInitialOwnerPasskey(passkey: OwnerPasskeyRecord): Promise<boolean> {
-    if (this.ownerPasskeys.size !== 0 || this.ownerPasskeys.has(passkey.credential_id)) return false;
-    this.ownerPasskeys.set(passkey.credential_id, {
-      ...passkey,
-      public_key: passkey.public_key.slice(),
-      transports: [...passkey.transports],
-    });
-    return true;
-  }
-
-  async updateOwnerPasskeyUsage(
-    credentialId: string,
-    expectedCounter: number,
-    nextCounter: number,
-    deviceType: "singleDevice" | "multiDevice",
-    backedUp: boolean,
-  ): Promise<boolean> {
-    const passkey = this.ownerPasskeys.get(credentialId);
-    if (!passkey || passkey.counter !== expectedCounter) return false;
-    passkey.counter = nextCounter;
-    passkey.device_type = deviceType;
-    passkey.backed_up = backedUp;
-    passkey.last_used_at = nowIso();
-    return true;
-  }
-
-  async putOwnerAuthChallenge(challenge: OwnerAuthChallenge): Promise<boolean> {
-    const now = Date.now();
-    for (const [id, item] of this.ownerAuthChallenges) {
-      if (item.expires_at <= now) this.ownerAuthChallenges.delete(id);
-    }
-    const existing = this.ownerAuthChallenges.get(challenge.id);
-    if (existing && existing.expires_at > now) return false;
-    if (this.ownerAuthChallenges.size >= 64) return false;
-    this.ownerAuthChallenges.set(challenge.id, { ...challenge });
-    return true;
-  }
-
-  async takeOwnerAuthChallenge(
-    id: string,
-    kind: OwnerAuthChallenge["kind"],
-  ): Promise<OwnerAuthChallenge | null> {
-    const challenge = this.ownerAuthChallenges.get(id);
-    if (!challenge || challenge.kind !== kind || challenge.expires_at <= Date.now()) return null;
-    this.ownerAuthChallenges.delete(id);
-    return { ...challenge };
   }
 
   async ensurePrincipal(
@@ -1939,7 +1869,7 @@ export class MemoryStore implements ControlPlaneStore {
     return rec;
   }
 
-  async rotateRefresh(refreshToken: string, expectedResource?: string): Promise<
+  async rotateRefresh(refreshToken: string, expectedResource?: string, expectedClientId?: string): Promise<
     | { ok: true; token: TokenRecord }
     | { ok: false; error: "invalid_grant" | "reuse"; description?: string }
   > {
@@ -1961,6 +1891,10 @@ export class MemoryStore implements ControlPlaneStore {
 
     // Expired refresh is always invalid_grant (reuse detection is in-window only).
     if (prior && now > prior.refresh_expires_at) {
+      return { ok: false, error: "invalid_grant" };
+    }
+    // #327: a refresh token redeems only for its own client, before any receipt or rotation.
+    if (expectedClientId !== undefined && prior?.client_id !== expectedClientId) {
       return { ok: false, error: "invalid_grant" };
     }
 
@@ -3221,6 +3155,7 @@ export class MemoryStore implements ControlPlaneStore {
         stats.receiptsCleaned += 1;
       }
     }
+    await this.owner.sweep(now);
     return stats;
   }
 
@@ -3269,6 +3204,7 @@ export interface SqlStatement {
 
 export class SqlStore implements ControlPlaneStore {
   readonly kind: "d1" | "sqlite";
+  readonly owner: SqlOwnerStore;
   private db: SqlDatabase;
   private readonly mcpOpsLimit: number;
   private readonly auditRetentionMs: number;
@@ -3279,6 +3215,7 @@ export class SqlStore implements ControlPlaneStore {
   constructor(db: SqlDatabase, kind: "d1" | "sqlite" = "d1", opts?: McpOpsStoreOptions) {
     this.db = db;
     this.kind = kind;
+    this.owner = new SqlOwnerStore(db);
     this.mcpOpsLimit = parseMcpOpsMaxPerTenant(opts?.mcpOpsMaxPerTenant);
     this.auditRetentionMs = parseAuditRetentionDays(opts?.auditRetentionDays) * 24 * 60 * 60 * 1000;
     this.auditLimit = parseAuditMaxPerTenant(opts?.auditMaxPerTenant);
@@ -3487,174 +3424,6 @@ export class SqlStore implements ControlPlaneStore {
     return this.db.prepare(
       `SELECT id, tenant_id, kind, display_name, credential_generation, revocation_epoch, revocation_reason, created_at FROM principals WHERE id = ?`,
     ).bind(id).first<PrincipalRecord>();
-  }
-
-  private ownerPasskeyFromRow(row: {
-    credential_id: string;
-    principal_id: string;
-    webauthn_user_id: string;
-    public_key: ArrayBuffer | Uint8Array;
-    counter: number;
-    transports_json: string;
-    device_type: "singleDevice" | "multiDevice";
-    backed_up: number;
-    created_at: string;
-    last_used_at: string | null;
-  }): OwnerPasskeyRecord {
-    let transports: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(row.transports_json);
-      if (Array.isArray(parsed)) transports = parsed.filter((item): item is string => typeof item === "string");
-    } catch {
-      transports = [];
-    }
-    const publicKey = row.public_key instanceof Uint8Array
-      ? row.public_key.slice()
-      : new Uint8Array(row.public_key);
-    return {
-      credential_id: row.credential_id,
-      principal_id: row.principal_id,
-      webauthn_user_id: row.webauthn_user_id,
-      public_key: publicKey,
-      counter: row.counter,
-      transports,
-      device_type: row.device_type,
-      backed_up: Boolean(row.backed_up),
-      created_at: row.created_at,
-      last_used_at: row.last_used_at ?? undefined,
-    };
-  }
-
-  async listOwnerPasskeys(): Promise<OwnerPasskeyRecord[]> {
-    const result = await this.db.prepare(
-      `SELECT credential_id, principal_id, webauthn_user_id, public_key, counter,
-              transports_json, device_type, backed_up, created_at, last_used_at
-       FROM owner_passkeys ORDER BY created_at, credential_id LIMIT 8`,
-    ).all<{
-      credential_id: string; principal_id: string; webauthn_user_id: string;
-      public_key: ArrayBuffer | Uint8Array; counter: number; transports_json: string;
-      device_type: "singleDevice" | "multiDevice"; backed_up: number;
-      created_at: string; last_used_at: string | null;
-    }>();
-    return (result.results || []).map((row) => this.ownerPasskeyFromRow(row));
-  }
-
-  async getOwnerPasskey(credentialId: string): Promise<OwnerPasskeyRecord | null> {
-    const row = await this.db.prepare(
-      `SELECT credential_id, principal_id, webauthn_user_id, public_key, counter,
-              transports_json, device_type, backed_up, created_at, last_used_at
-       FROM owner_passkeys WHERE credential_id = ?`,
-    ).bind(credentialId).first<{
-      credential_id: string; principal_id: string; webauthn_user_id: string;
-      public_key: ArrayBuffer | Uint8Array; counter: number; transports_json: string;
-      device_type: "singleDevice" | "multiDevice"; backed_up: number;
-      created_at: string; last_used_at: string | null;
-    }>();
-    return row ? this.ownerPasskeyFromRow(row) : null;
-  }
-
-  async putInitialOwnerPasskey(passkey: OwnerPasskeyRecord): Promise<boolean> {
-    const publicKey = passkey.public_key.slice().buffer;
-    const inserted = await this.db.prepare(
-      `INSERT INTO owner_passkeys
-       (credential_id, principal_id, webauthn_user_id, public_key, counter,
-        transports_json, device_type, backed_up, created_at, last_used_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL
-       WHERE NOT EXISTS (SELECT 1 FROM owner_passkeys)
-       RETURNING credential_id`,
-    ).bind(
-      passkey.credential_id,
-      passkey.principal_id,
-      passkey.webauthn_user_id,
-      publicKey,
-      passkey.counter,
-      JSON.stringify(passkey.transports),
-      passkey.device_type,
-      passkey.backed_up ? 1 : 0,
-      passkey.created_at,
-    ).first<{ credential_id: string }>();
-    return inserted?.credential_id === passkey.credential_id;
-  }
-
-  async updateOwnerPasskeyUsage(
-    credentialId: string,
-    expectedCounter: number,
-    nextCounter: number,
-    deviceType: "singleDevice" | "multiDevice",
-    backedUp: boolean,
-  ): Promise<boolean> {
-    const updated = await this.db.prepare(
-      `UPDATE owner_passkeys
-       SET counter = ?, device_type = ?, backed_up = ?, last_used_at = ?
-       WHERE credential_id = ? AND counter = ?
-       RETURNING credential_id`,
-    ).bind(
-      nextCounter,
-      deviceType,
-      backedUp ? 1 : 0,
-      nowIso(),
-      credentialId,
-      expectedCounter,
-    ).first<{ credential_id: string }>();
-    return updated?.credential_id === credentialId;
-  }
-
-  async putOwnerAuthChallenge(challenge: OwnerAuthChallenge): Promise<boolean> {
-    const now = nowIso();
-    await this.db.prepare(`DELETE FROM owner_auth_challenges WHERE expires_at <= ?`).bind(now).run();
-    const inserted = await this.db.prepare(
-      `INSERT INTO owner_auth_challenges
-       (id, kind, challenge, webauthn_user_id, return_to, expires_at, created_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?
-       WHERE (SELECT COUNT(*) FROM owner_auth_challenges WHERE expires_at > ?) < 64
-       ON CONFLICT(id) DO UPDATE SET
-         kind = excluded.kind,
-         challenge = excluded.challenge,
-         webauthn_user_id = excluded.webauthn_user_id,
-         return_to = excluded.return_to,
-         expires_at = excluded.expires_at,
-         created_at = excluded.created_at
-       WHERE owner_auth_challenges.expires_at <= ?
-       RETURNING id`,
-    ).bind(
-      challenge.id,
-      challenge.kind,
-      challenge.challenge,
-      challenge.webauthn_user_id ?? null,
-      challenge.return_to,
-      nowIso(challenge.expires_at),
-      challenge.created_at,
-      now,
-      now,
-    ).first<{ id: string }>();
-    return inserted?.id === challenge.id;
-  }
-
-  async takeOwnerAuthChallenge(
-    id: string,
-    kind: OwnerAuthChallenge["kind"],
-  ): Promise<OwnerAuthChallenge | null> {
-    const row = await this.db.prepare(
-      `DELETE FROM owner_auth_challenges
-       WHERE id = ? AND kind = ? AND expires_at > ?
-       RETURNING challenge, webauthn_user_id, return_to, expires_at, created_at`,
-    ).bind(id, kind, nowIso()).first<{
-      challenge: string;
-      webauthn_user_id: string | null;
-      return_to: string;
-      expires_at: string;
-      created_at: string;
-    }>();
-    if (!row) return null;
-    return {
-      id,
-      kind,
-      challenge: row.challenge,
-      webauthn_user_id: row.webauthn_user_id ?? undefined,
-      return_to: row.return_to,
-      expires_at: Date.parse(row.expires_at),
-      created_at: row.created_at,
-    };
   }
 
   async advancePrincipalCredentialGeneration(id: string): Promise<number | null> {
@@ -3936,7 +3705,7 @@ export class SqlStore implements ControlPlaneStore {
     };
   }
 
-  async rotateRefresh(refreshToken: string, expectedResource?: string): Promise<
+  async rotateRefresh(refreshToken: string, expectedResource?: string, expectedClientId?: string): Promise<
     | { ok: true; token: TokenRecord }
     | { ok: false; error: "invalid_grant" | "reuse"; description?: string }
   > {
@@ -3975,6 +3744,10 @@ export class SqlStore implements ControlPlaneStore {
     }
     // Issue #195: refresh cannot switch audience.
     if (expectedResource !== undefined && row.resource !== null && row.resource !== undefined && expectedResource !== row.resource) {
+      return { ok: false, error: "invalid_grant" };
+    }
+    // #327: a refresh token redeems only for its own client, before any receipt or rotation.
+    if (expectedClientId !== undefined && row.client_id !== expectedClientId) {
       return { ok: false, error: "invalid_grant" };
     }
 
@@ -6531,6 +6304,7 @@ export class SqlStore implements ControlPlaneStore {
         .bind(new Date(Date.now()).toISOString(), REFRESH_ROTATION_RECEIPT_CLEANUP_BATCH)
         .run();
       stats.receiptsCleaned = sqlChanges(receipts);
+      await this.owner.sweep(Date.now());
     } catch {
       // Bounded retry on the next sweep.
     }
