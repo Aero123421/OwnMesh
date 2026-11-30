@@ -1,15 +1,21 @@
 //! Windows Event Log provider.
 //!
 //! Uses `wevtutil qe` (Windows Event Log command-line) so the crate stays
-//! `forbid(unsafe_code)`. Official surface:
+//! `forbid(unsafe_code)`. The binary is the absolute
+//! `%SystemRoot%\System32\wevtutil.exe`, invoked directly with structured argv
+//! (no `cmd.exe`), under the shared deadline and output cap. The channel must
+//! pass [`validate_channel`]; nothing is filtered or rewritten. Official surface:
 //! - Windows Event Log API overview:
 //!   <https://learn.microsoft.com/en-us/windows/win32/wes/windows-event-log>
 //! - wevtutil query-events:
 //!   <https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/wevtutil>
 
-use crate::{check_cursor, page_from_lines, LogCursor, LogError, LogPage, LogProvider, LogResult};
-#[cfg(windows)]
-use std::process::Command;
+use crate::{
+    check_cursor, page_from_lines, page_limit, LogCursor, LogError, LogPage, LogProvider, LogResult,
+};
+
+/// Longest accepted channel name.
+const MAX_CHANNEL_LEN: usize = 255;
 
 /// Default provider id used by ownmeshd.
 #[allow(dead_code)]
@@ -52,6 +58,7 @@ impl WindowsEventLogProvider {
     /// Returns an error when the platform does not provide Windows Event Log
     /// access or when `wevtutil` cannot query the configured channel.
     pub fn fetch_events(&self, count: usize) -> LogResult<Vec<String>> {
+        validate_channel(&self.channel)?;
         #[cfg(windows)]
         {
             fetch_wevtutil(&self.channel, count)
@@ -73,59 +80,82 @@ impl LogProvider for WindowsEventLogProvider {
 
     fn query(&self, cursor: Option<&LogCursor>, limit: usize) -> LogResult<LogPage> {
         let start = check_cursor(&self.id, cursor)?;
+        let limit = page_limit(limit)?;
         let need = usize::try_from(start)
             .unwrap_or(usize::MAX)
-            .saturating_add(limit.max(1));
-        let fetch_n = need.max(1).min(self.fetch_cap);
+            .saturating_add(limit);
+        let fetch_n = need.min(self.fetch_cap);
         let events = self.fetch_events(fetch_n)?;
         Ok(page_from_lines(&self.id, &events, start, limit))
     }
 }
 
-#[cfg(windows)]
-/// Absolute `%SystemRoot%\System32\cmd.exe` (never a bare `cmd.exe`).
-/// `CreateProcess` resolves a bare `cmd.exe` by searching the parent
-/// executable's directory and the *current directory* before system
-/// directories, so a workspace/cwd file could shadow the interpreter
-/// (Microsoft CreateProcess documentation; P1-C review).
-fn system_cmd_exe() -> String {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    format!("{}\\System32\\cmd.exe", root.trim_end_matches(['/', '\\']))
+/// Accept only plain channel names such as `Application` or
+/// `Microsoft-Windows-PowerShell/Operational`. Rejected (with `Err`, never
+/// rewritten): empty or over-long names, spaces, a leading `/` or `-` (would be
+/// read as a wevtutil option), `..`, `\`, and anything outside `[A-Za-z0-9._/-]`.
+fn validate_channel(channel: &str) -> LogResult<()> {
+    let reason = if channel.is_empty() || channel.len() > MAX_CHANNEL_LEN {
+        Some("must be 1-255 characters")
+    } else if channel.starts_with(['/', '-']) {
+        Some("must not start with '/' or '-'")
+    } else if channel.contains("..") {
+        Some("must not contain '..'")
+    } else if !channel
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+    {
+        Some("may only contain ASCII letters, digits, '-', '_', '.', '/'")
+    } else {
+        None
+    };
+    match reason {
+        None => Ok(()),
+        Some(reason) => Err(LogError::InvalidArgument(format!(
+            "invalid event channel {channel:?}: {reason}"
+        ))),
+    }
+}
+
+/// `wevtutil` argv for the newest `count` events of an already-validated channel.
+#[cfg(any(test, windows))]
+fn wevtutil_args(channel: &str, count: usize) -> Vec<String> {
+    vec![
+        "qe".into(),
+        channel.into(),
+        format!("/c:{}", count.max(1)),
+        "/rd:true".into(),
+        "/f:text".into(),
+    ]
+}
+
+/// Absolute `wevtutil.exe` under `system_root` (never a bare name, which
+/// `CreateProcess` would also search for in the current directory).
+#[cfg(any(test, windows))]
+fn wevtutil_path(system_root: Option<&str>) -> std::path::PathBuf {
+    let root = system_root.unwrap_or("C:\\Windows");
+    std::path::PathBuf::from(format!(
+        "{}\\System32\\wevtutil.exe",
+        root.trim_end_matches(['/', '\\'])
+    ))
 }
 
 #[cfg(windows)]
 fn fetch_wevtutil(channel: &str, count: usize) -> LogResult<Vec<String>> {
-    // Invoke through cmd.exe so quoting matches the documented CLI
-    // (`wevtutil qe <Path> /c:<Count> /rd:true /f:text`).
-    let cmdline = format!(
-        "wevtutil qe {} /c:{} /rd:true /f:text",
-        sanitize_channel(channel),
-        count.max(1)
-    );
-    let output = Command::new(system_cmd_exe())
-        .args(["/C", &cmdline])
-        .output()
-        .map_err(|e| LogError::Backend(format!("spawn wevtutil: {e}")))?;
+    use crate::command::{run_bounded, Limits, RunError};
+    let system_root = std::env::var("SystemRoot").ok();
+    let mut cmd = std::process::Command::new(wevtutil_path(system_root.as_deref()));
+    cmd.args(wevtutil_args(channel, count));
+    let output = run_bounded(cmd, Limits::DEFAULT).map_err(|e| match e {
+        RunError::NotFound => LogError::Backend("wevtutil.exe not found".into()),
+        RunError::Failed(msg) => LogError::Backend(msg),
+    })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LogError::Backend(format!(
-            "wevtutil failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
+        return Err(LogError::Backend(output.failure_message("wevtutil")));
     }
     // Windows console output may be OEM/ANSI; lossy UTF-8 is acceptable for logs.
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(split_wevtutil_events(&text))
-}
-
-#[cfg(any(test, windows))]
-fn sanitize_channel(channel: &str) -> String {
-    // Allow common channel names and path-like custom channels; drop shell metacharacters.
-    channel
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.' | ' '))
-        .collect()
 }
 
 /// Split wevtutil text format (`Event[n]` blocks) into one string per event.
@@ -174,12 +204,60 @@ Event[1]
     }
 
     #[test]
-    fn sanitize_strips_metacharacters() {
-        assert_eq!(sanitize_channel("Application;rm"), "Applicationrm");
+    fn invalid_channels_are_rejected_on_every_platform() {
+        for channel in [
+            "",
+            "Windows PowerShell",
+            "/q:*",
+            "-h",
+            "Application;rm",
+            "Application & calc",
+            "..\\x",
+            "a/../b",
+            "C:\\evil",
+            "App\"lication",
+            &"a".repeat(MAX_CHANNEL_LEN + 1),
+        ] {
+            let p = WindowsEventLogProvider::new(DEFAULT_ID, channel);
+            let err = p.query(None, 1).unwrap_err();
+            assert!(
+                matches!(err, LogError::InvalidArgument(_)),
+                "{channel:?}: {err}"
+            );
+        }
+        for channel in [
+            "Application",
+            "System",
+            "Microsoft-Windows-PowerShell/Operational",
+            "Microsoft-Windows-Sysmon/Operational",
+        ] {
+            validate_channel(channel).unwrap();
+        }
+    }
+
+    #[test]
+    fn wevtutil_is_invoked_directly_with_structured_args() {
         assert_eq!(
-            sanitize_channel("Microsoft-Windows-Foo/Operational"),
-            "Microsoft-Windows-Foo/Operational"
+            wevtutil_args("System", 5),
+            ["qe", "System", "/c:5", "/rd:true", "/f:text"]
         );
+        assert_eq!(
+            wevtutil_path(Some("D:\\Win\\")),
+            std::path::PathBuf::from("D:\\Win\\System32\\wevtutil.exe")
+        );
+        assert_eq!(
+            wevtutil_path(None),
+            std::path::PathBuf::from("C:\\Windows\\System32\\wevtutil.exe")
+        );
+    }
+
+    #[test]
+    fn zero_limit_is_rejected() {
+        let p = WindowsEventLogProvider::application();
+        assert!(matches!(
+            p.query(None, 0).unwrap_err(),
+            LogError::InvalidArgument(_)
+        ));
     }
 
     #[cfg(windows)]

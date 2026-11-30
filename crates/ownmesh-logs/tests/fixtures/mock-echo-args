@@ -1,0 +1,3 @@
+#!/bin/sh
+# Prints each argv entry on its own line so tests can assert the exact argv.
+printf '%s\n' "$@"
