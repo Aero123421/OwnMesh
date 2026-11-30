@@ -41,6 +41,23 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "GIT_EXEC_PATH",
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_CONFIG",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_ASKPASS",
+    "GIT_TEMPLATE_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "RIPGREP_CONFIG_PATH",
+    "PAGER",
+    "EDITOR",
+    "VISUAL",
+    "LESSOPEN",
+    "LESSCLOSE",
     "NODE_OPTIONS",
     "RUBYOPT",
     "PERL5OPT",
@@ -50,6 +67,10 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "CARGO_BUILD_RUSTC",
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_HOME",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
     "XDG_RUNTIME_DIR",
     "SSH_AUTH_SOCK",
     "HTTP_PROXY",
@@ -94,7 +115,8 @@ pub fn is_denied_env_key(key: &str) -> bool {
     DENIED_ENV_PREFIXES
         .iter()
         .any(|prefix| upper.starts_with(prefix))
-        || (upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER"))
+        || (upper.starts_with("CARGO_TARGET_")
+            && (upper.ends_with("_RUNNER") || upper.ends_with("_LINKER")))
         || DENIED_ENV_EXACT.iter().any(|denied| upper == *denied)
 }
 
@@ -229,6 +251,47 @@ mod tests {
                 sanitize_caller_env(&env).is_err(),
                 "sanitize_caller_env must reject {key}"
             );
+        }
+    }
+
+    #[test]
+    fn denylist_blocks_tool_program_hooks_and_build_flag_overrides() {
+        for key in [
+            "GIT_CONFIG",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_PAGER",
+            "GIT_EDITOR",
+            "GIT_SEQUENCE_EDITOR",
+            "GIT_ASKPASS",
+            "GIT_TEMPLATE_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "git_external_diff",
+            "RIPGREP_CONFIG_PATH",
+            "CARGO_HOME",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "LESSOPEN",
+            "LESSCLOSE",
+            "PAGER",
+            "EDITOR",
+            "VISUAL",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "cargo_target_aarch64_apple_darwin_linker",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+        ] {
+            assert!(is_denied_env_key(key), "expected {key} to be denied");
+            let env = HashMap::from([(key.to_owned(), "evil".to_owned())]);
+            assert!(
+                sanitize_caller_env(&env).is_err(),
+                "sanitize_caller_env must reject {key}"
+            );
+        }
+        for key in ["RUST_LOG", "CARGO_TERM_COLOR", "GIT_AUTHOR_NAME", "LESS"] {
+            assert!(!is_denied_env_key(key), "{key} must stay allowed");
         }
     }
 

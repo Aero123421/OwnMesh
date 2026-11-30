@@ -419,6 +419,7 @@ impl<P: SecretStore, F: SecretStore> PreferredSecretStore<P, F> {
                 SecretPurpose::DeviceEnrollmentProof,
                 SecretPurpose::DeviceCredential,
                 SecretPurpose::DevicePrivateKeyPending,
+                SecretPurpose::NotifyWebhookTargets,
             ]
             .into_iter()
             .filter(|purpose| dir.join(format!("{}.oms", purpose.account())).is_file())

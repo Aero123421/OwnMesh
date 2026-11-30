@@ -80,6 +80,10 @@ struct Bundle {
 }
 
 fn build_release_bundle(version: &str) -> Bundle {
+    build_release_bundle_on(version, "stable")
+}
+
+fn build_release_bundle_on(version: &str, channel: &str) -> Bundle {
     let keys = test_keys();
     let files = fixture_binaries("linux");
     let archive = make_tar_gz(&files);
@@ -87,7 +91,7 @@ fn build_release_bundle(version: &str) -> Bundle {
     let meta = ReleaseMeta {
         schema_version: 1,
         version: version.to_owned(),
-        channel: "stable".into(),
+        channel: channel.into(),
         min_protocol: 1,
         max_protocol: 1,
     };
@@ -150,7 +154,14 @@ fn good_signature_checksum_path_succeeds() {
     let bundle = build_release_bundle("1.2.0");
     let release = selected("1.2.0", &bundle.asset_name);
     let transport = map_for(&bundle, "1.2.0");
-    let verified = download_and_verify(&transport, &bundle.trust, &release, 1).unwrap();
+    let verified = download_and_verify(
+        &transport,
+        &bundle.trust,
+        &release,
+        UpdateChannel::Stable,
+        1,
+    )
+    .unwrap();
     assert_eq!(verified.meta.version, "1.2.0");
     let bins =
         extract_required_binaries(&verified.archive_bytes, ArchiveKind::TarGz, "linux").unwrap();
@@ -165,7 +176,14 @@ fn bad_signature_fails_closed() {
         "https://github.com/Aero123421/OwnMesh/releases/download/v1.2.0/SHA256SUMS.minisig",
         "untrusted comment: bad\nRWTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
     );
-    let err = download_and_verify(&transport, &bundle.trust, &release, 1).unwrap_err();
+    let err = download_and_verify(
+        &transport,
+        &bundle.trust,
+        &release,
+        UpdateChannel::Stable,
+        1,
+    )
+    .unwrap_err();
     assert!(matches!(err, UpdateError::BadSignature));
 }
 
@@ -175,7 +193,14 @@ fn bad_checksum_fails_closed() {
     bundle.archive.push(b'x');
     let release = selected("1.2.0", &bundle.asset_name);
     let transport = map_for(&bundle, "1.2.0");
-    let err = download_and_verify(&transport, &bundle.trust, &release, 1).unwrap_err();
+    let err = download_and_verify(
+        &transport,
+        &bundle.trust,
+        &release,
+        UpdateChannel::Stable,
+        1,
+    )
+    .unwrap_err();
     assert!(matches!(err, UpdateError::BadChecksum));
 }
 
@@ -390,7 +415,10 @@ fn homebrew_path_refuses_self_update() {
         bins.insert(binary_file_name(base), b"x".to_vec());
     }
     let err = apply_binaries(&install, &bins, "1.2.0").unwrap_err();
-    assert!(matches!(err, UpdateError::HomebrewManaged));
+    assert!(matches!(
+        err,
+        UpdateError::PackageManaged(ownmesh_update::PackageManager::Homebrew)
+    ));
 }
 
 #[test]
@@ -439,7 +467,14 @@ fn protocol_incompatible_fails() {
     };
     let release = selected("1.2.0", &bundle.asset_name);
     let transport = map_for(&bundle, "1.2.0");
-    let err = download_and_verify(&transport, &bundle.trust, &release, 1).unwrap_err();
+    let err = download_and_verify(
+        &transport,
+        &bundle.trust,
+        &release,
+        UpdateChannel::Stable,
+        1,
+    )
+    .unwrap_err();
     assert!(matches!(err, UpdateError::ProtocolIncompatible(_)));
 }
 
@@ -562,4 +597,60 @@ fn tar_symlink_and_bomb_rejected() {
         err.to_string().contains("entry count") || err.to_string().contains("unexpected"),
         "{err}"
     );
+}
+
+#[test]
+fn signed_meta_channel_must_match_requested_channel() {
+    let bundle = build_release_bundle_on("1.2.0", "beta");
+    let release = selected("1.2.0", &bundle.asset_name);
+    let transport = map_for(&bundle, "1.2.0");
+    let err = download_and_verify(
+        &transport,
+        &bundle.trust,
+        &release,
+        UpdateChannel::Stable,
+        1,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("channel"), "{err}");
+    // Beta accepts its own meta and full (stable) releases.
+    download_and_verify(&transport, &bundle.trust, &release, UpdateChannel::Beta, 1).unwrap();
+    let stable = build_release_bundle("1.2.0");
+    let transport = map_for(&stable, "1.2.0");
+    download_and_verify(&transport, &stable.trust, &release, UpdateChannel::Beta, 1).unwrap();
+}
+
+#[test]
+fn stable_channel_refuses_semver_prerelease_even_when_meta_says_stable() {
+    let bundle = build_release_bundle("1.3.0-rc.1");
+    let release = selected("1.3.0-rc.1", &bundle.asset_name);
+    let transport = map_for(&bundle, "1.3.0-rc.1");
+    let err = download_and_verify(
+        &transport,
+        &bundle.trust,
+        &release,
+        UpdateChannel::Stable,
+        1,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("prerelease"), "{err}");
+    download_and_verify(&transport, &bundle.trust, &release, UpdateChannel::Beta, 1).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_install_target_is_refused_before_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::write(&outside, b"victim").unwrap();
+    let install = dir.path().join("bin");
+    fs::create_dir_all(&install).unwrap();
+    std::os::unix::fs::symlink(&outside, install.join(binary_file_name("ownmesh"))).unwrap();
+    let mut bins = BTreeMap::new();
+    for base in REQUIRED_BINARIES {
+        bins.insert(binary_file_name(base), b"new".to_vec());
+    }
+    let err = apply_binaries(&install, &bins, "1.2.0").unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert_eq!(fs::read(&outside).unwrap(), b"victim");
 }

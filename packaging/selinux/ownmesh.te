@@ -1,0 +1,78 @@
+# SELinux policy module for OwnMesh (reference-policy macros).
+#
+# Template: build with `make -f /usr/share/selinux/devel/Makefile ownmesh.pp`
+# (uses ownmesh.te + ownmesh.fc), install with `semodule -i ownmesh.pp`, then
+# `restorecon -RF /usr/lib/ownmesh /var/lib/ownmesh /etc/ownmesh /run/ownmesh`.
+# Start with the domains permissive (`semanage permissive -a ownmeshd_t`),
+# review AVCs, then enforce.
+#
+# - ownmesh_broker_t: networkless privileged broker. No corenet interfaces are
+#   granted and IP sockets are neverallow'ed.
+# - ownmeshd_t: user-level agent. HTTPS/WSS to the control plane, DNS, certs.
+# Both systemd units set NoNewPrivileges=yes, so the domain transitions need
+# the nnp_transition / nosuid_transition permissions granted below.
+
+policy_module(ownmesh, 1.0.0)
+
+require {
+    type init_t;
+    type unconfined_t;
+    role unconfined_r;
+    class process2 { nnp_transition nosuid_transition };
+}
+
+########################################
+# Privileged broker (networkless)
+
+type ownmesh_broker_t;
+type ownmesh_broker_exec_t;
+init_daemon_domain(ownmesh_broker_t, ownmesh_broker_exec_t)
+
+type ownmesh_conf_t;
+files_config_file(ownmesh_conf_t)
+
+type ownmesh_broker_var_lib_t;
+files_type(ownmesh_broker_var_lib_t)
+
+type ownmesh_var_run_t;
+files_pid_file(ownmesh_var_run_t)
+
+allow init_t ownmesh_broker_t:process2 { nnp_transition nosuid_transition };
+
+allow ownmesh_broker_t self:capability { chown dac_override fowner fsetid kill setgid setuid };
+allow ownmesh_broker_t self:unix_stream_socket create_stream_socket_perms;
+allow ownmesh_broker_t self:fifo_file rw_fifo_file_perms;
+
+read_files_pattern(ownmesh_broker_t, ownmesh_conf_t, ownmesh_conf_t)
+manage_dirs_pattern(ownmesh_broker_t, ownmesh_broker_var_lib_t, ownmesh_broker_var_lib_t)
+manage_files_pattern(ownmesh_broker_t, ownmesh_broker_var_lib_t, ownmesh_broker_var_lib_t)
+manage_dirs_pattern(ownmesh_broker_t, ownmesh_var_run_t, ownmesh_var_run_t)
+manage_files_pattern(ownmesh_broker_t, ownmesh_var_run_t, ownmesh_var_run_t)
+manage_sock_files_pattern(ownmesh_broker_t, ownmesh_var_run_t, ownmesh_var_run_t)
+files_pid_filetrans(ownmesh_broker_t, ownmesh_var_run_t, { dir sock_file })
+
+# Networkless by construction: never any IP socket, even via a later module.
+neverallow ownmesh_broker_t self:{ tcp_socket udp_socket rawip_socket sctp_socket packet_socket } *;
+
+########################################
+# User-level agent
+
+type ownmeshd_t;
+type ownmeshd_exec_t;
+application_domain(ownmeshd_t, ownmeshd_exec_t)
+role unconfined_r types ownmeshd_t;
+
+domain_auto_transition_pattern(unconfined_t, ownmeshd_exec_t, ownmeshd_t)
+allow unconfined_t ownmeshd_t:process2 { nnp_transition nosuid_transition };
+
+allow ownmeshd_t self:tcp_socket create_stream_socket_perms;
+allow ownmeshd_t self:udp_socket create_socket_perms;
+allow ownmeshd_t self:unix_stream_socket create_stream_socket_perms;
+corenet_tcp_connect_http_port(ownmeshd_t)
+sysnet_dns_name_resolve(ownmeshd_t)
+miscfiles_read_generic_certs(ownmeshd_t)
+userdom_manage_user_home_content_dirs(ownmeshd_t)
+userdom_manage_user_home_content_files(ownmeshd_t)
+
+# Talk to the broker socket only; never manage broker state.
+stream_connect_pattern(ownmeshd_t, ownmesh_var_run_t, ownmesh_var_run_t, ownmesh_broker_t)

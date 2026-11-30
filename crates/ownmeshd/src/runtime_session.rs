@@ -310,6 +310,10 @@ operations are fenced until it is resolved — run `ownmesh doctor` or inspect {
         if let Some(object) = payload.as_object_mut() {
             object.insert("audit".into(), self.audit.health());
             object.insert(
+                "sandbox_capabilities".into(),
+                super::runtime_sandbox::sandbox_capabilities_json(),
+            );
+            object.insert(
                 "grants".into(),
                 json!({
                     "bounded_tool": self.grants.iter().filter(|g| g.as_bounded_tool().is_some()).count(),

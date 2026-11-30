@@ -29,6 +29,8 @@ mod review_manifest;
 mod runtime_audit;
 #[path = "runtime_fs.rs"]
 mod runtime_fs;
+#[path = "runtime_notify.rs"]
+mod runtime_notify;
 #[cfg(test)]
 #[path = "runtime_ops_tests.rs"]
 mod runtime_ops_tests;
@@ -36,6 +38,11 @@ mod runtime_ops_tests;
 mod runtime_output;
 #[path = "runtime_retention.rs"]
 mod runtime_retention;
+#[path = "runtime_sandbox.rs"]
+mod runtime_sandbox;
+#[cfg(test)]
+#[path = "runtime_sandbox_tests.rs"]
+mod runtime_sandbox_tests;
 #[path = "runtime_session.rs"]
 mod runtime_session;
 #[path = "runtime_transfer.rs"]
@@ -452,6 +459,10 @@ pub struct ExecParams {
     /// values are always discarded before admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shebang_pin: Option<ShebangInterpreterPin>,
+    /// Server-computed registered workspace root this launch is confined to
+    /// (Developer sandboxed auto-run). Client values are always discarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,6 +750,7 @@ pub struct DaemonRuntime {
     /// Woken by every `transfer.*` dispatch so the idle cleanup task can park
     /// while the transfer store holds nothing that could expire.
     transfer_activity: Arc<tokio::sync::Notify>,
+    approval_notifier: Option<runtime_notify::ApprovalNotifier>,
     #[cfg(test)]
     op_journal_persist_fault: AtomicUsize,
     #[cfg(test)]
@@ -968,6 +980,10 @@ async fn run_prepared_exec(
         timeout_ms,
         max_output_bytes,
         idempotency_key: p.idempotency_key.clone(),
+        sandbox: p
+            .sandbox_root
+            .as_deref()
+            .map(runtime_sandbox::sandbox_profile),
     };
     let result: RunResult = Box::pin(run_prepared_command_cancellable(
         &req,
@@ -995,6 +1011,12 @@ async fn run_prepared_exec(
         .as_object_mut()
         .expect("command result serializes as an object")
         .insert("workspace_id".into(), json!(p.workspace_id));
+    if let Some(profile) = &req.sandbox {
+        value
+            .as_object_mut()
+            .expect("command result serializes as an object")
+            .insert("sandbox".into(), runtime_sandbox::sandbox_report(profile));
+    }
     if p.detach {
         value
             .as_object_mut()
@@ -1176,10 +1198,7 @@ impl DaemonRuntime {
         let policy = policy_from_file(&policy_file);
         let custom_policy_rules = policy_file.rules.clone();
         let delegate_remote_mcp = policy_file.delegate_remote_mcp;
-        let enforce_workspace = matches!(
-            policy.preset,
-            AccessPreset::WorkspaceOnly | AccessPreset::Recommended
-        );
+        let enforce_workspace = runtime_sandbox::preset_enforces_workspace(policy.preset);
         let workspace_root = paths.state_dir.join("workspace");
         std::fs::create_dir_all(&workspace_root).map_err(|e| e.to_string())?;
         let workspaces_path = paths.state_dir.join("workspaces.json");
@@ -1272,6 +1291,7 @@ impl DaemonRuntime {
             transfer_last_chunks: HashMap::new(),
             transfer_receivers: HashMap::new(),
             transfer_activity: Arc::new(tokio::sync::Notify::new()),
+            approval_notifier: None,
             #[cfg(test)]
             op_journal_persist_fault: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1565,7 +1585,9 @@ retry — refusing the persist rather than claiming compaction succeeded while t
         .map_err(|e| IpcError::Remote {
             code: app_error::INTERNAL,
             message: format!("failed to persist approvals: {e}"),
-        })
+        })?;
+        self.sync_approval_notifications();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -3448,6 +3470,8 @@ outcome is uncertain and must not be retried"
         p.shell_pin = None;
         p.shebang_pin = None;
         p.policy_kind = None;
+        p.sandbox_root = None;
+        let requested_program = p.program.clone();
         if p.elevated
             && (self.policy.preset != AccessPreset::FullAccess
                 || !full_access_has_no_hidden_restrictive_rules(&self.policy))
@@ -3468,7 +3492,7 @@ outcome is uncertain and must not be retried"
         // args escape cwd binding. Fail closed until OS-level confinement exists;
         // filesystem.* tools remain the confined path. full_user_access / full_access
         // intentionally allow user-scoped commands.
-        if self.enforce_workspace {
+        if runtime_sandbox::preset_denies_commands(self.policy.preset) {
             return Err(IpcError::Remote {
                 code: app_error::POLICY_DENIED,
                 message: format!(
@@ -3482,8 +3506,10 @@ full_user_access/full_access for arbitrary commands",
         // Resolve argv executables once, before classification, and persist that exact
         // canonical path with approvals/execution. Raw-shell command strings are not paths.
         // Bind optional cwd to the selected workspace root as context when provided.
+        let mut workspace_root = None;
         if let Some(ws_id) = p.workspace_id.clone() {
             let ws = self.workspace_for(Some(ws_id.as_str()))?;
+            workspace_root = Some(ws.root().to_path_buf());
             if p.elevated {
                 // v2 binds the workspace as exact authorization/audit context,
                 // but the current broker safely stages only executables and
@@ -3563,7 +3589,7 @@ path or install the tool so detection and execution agree",
         // invocation path for argv[0]-driven proxy dispatch. A structured
         // program that resolved but is *not* a native binary (shell/script
         // payload) was reclassified raw above and skips this block.
-        if let Some((invocation, backing)) = pinned_invocation {
+        if let Some((invocation, backing)) = &pinned_invocation {
             p.executable_pin =
                 Some(
                     pin_executable(Path::new(&backing), kind).map_err(|e| IpcError::Remote {
@@ -3625,9 +3651,34 @@ path or install the tool so detection and execution agree",
             SELF_REENTRANT_REFUSALS.fetch_add(1, Ordering::SeqCst);
             return Err(error);
         }
+        let executables: Vec<&Path> = pinned_invocation
+            .iter()
+            .flat_map(|(invocation, backing)| [invocation.as_path(), backing.as_path()])
+            .collect();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let protected = runtime_sandbox::ProtectedTrees::new(&self.paths, home.as_deref());
+        let candidate = runtime_sandbox::ExecCandidate {
+            kind,
+            requested_program: &requested_program,
+            args: &p.args,
+            elevated: p.elevated,
+            executables: &executables,
+            workspace_root: workspace_root.as_deref(),
+            has_caller_env: !p.env.is_empty(),
+            protected: &protected,
+        };
+        let admission = runtime_sandbox::exec_admission(
+            self.policy.preset,
+            &candidate,
+            &ownmesh_exec::sandbox::probe_host_sandbox(),
+        );
+        p.sandbox_root = admission.sandbox_root;
         // Facts carry only server-computed pin identity — never client digests.
         let facts = OperationFacts {
             capability: "command.run".into(),
+            tags: admission.tags,
             kind: kind.as_str().to_string(),
             program: Some(p.program.clone()),
             elevated: p.elevated,
@@ -4400,6 +4451,7 @@ path or install the tool so detection and execution agree",
             timeout_ms: Some(command.timeout_ms),
             max_output_bytes: 96 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         match run_prepared_command_cancellable(&request, prepared, None, self.active_cancel.clone())
             .await
@@ -5178,10 +5230,7 @@ path or install the tool so detection and execution agree",
             message: format!("unknown preset: {}", p.name),
         })?;
         let policy = preset_document(preset);
-        let enforce_workspace = matches!(
-            preset,
-            AccessPreset::WorkspaceOnly | AccessPreset::Recommended
-        );
+        let enforce_workspace = runtime_sandbox::preset_enforces_workspace(preset);
         let file = PolicyFile {
             schema_version: 1,
             preset: Some(preset_name(preset).into()),
@@ -7396,10 +7445,7 @@ run `ownmesh doctor` or inspect {} ",
     /// Test helper: set policy in-memory without touching disk preset file optionally.
     #[cfg(test)]
     pub fn set_policy_for_test(&mut self, doc: PolicyDocument) {
-        self.enforce_workspace = matches!(
-            doc.preset,
-            AccessPreset::WorkspaceOnly | AccessPreset::Recommended
-        );
+        self.enforce_workspace = runtime_sandbox::preset_enforces_workspace(doc.preset);
         self.policy = doc;
     }
 
@@ -8277,13 +8323,7 @@ fn decision_str(d: Decision) -> &'static str {
 }
 
 fn preset_name(p: AccessPreset) -> &'static str {
-    match p {
-        AccessPreset::WorkspaceOnly => "workspace_only",
-        AccessPreset::Recommended => "recommended",
-        AccessPreset::FullUserAccess => "full_user_access",
-        AccessPreset::FullAccess => "full_access",
-        AccessPreset::Custom => "custom",
-    }
+    p.wire_name()
 }
 
 /// Machine classification tags for a workspace-relative filesystem path.
@@ -8314,6 +8354,7 @@ fn parse_preset(name: &str) -> Option<AccessPreset> {
         "recommended" => Some(AccessPreset::Recommended),
         "full_user_access" | "fulluseraccess" => Some(AccessPreset::FullUserAccess),
         "full_access" | "fullaccess" => Some(AccessPreset::FullAccess),
+        "developer" => Some(AccessPreset::Developer),
         "custom" => Some(AccessPreset::Custom),
         _ => None,
     }
@@ -11608,6 +11649,7 @@ mod broker_intent_tests {
             invocation_pin: None,
             shell_pin: None,
             shebang_pin: None,
+            sandbox_root: None,
         }));
         assert!(pending_request_releases_runtime_lock(&request));
     }
@@ -11664,6 +11706,7 @@ mod broker_intent_tests {
                 invocation_pin: None,
                 shell_pin: None,
                 shebang_pin: None,
+                sandbox_root: None,
             },
         )
     }

@@ -1,13 +1,17 @@
 //! Staging, atomic multi-binary install, backup, and rollback.
 
+use crate::checksum::sha256_hex;
 use crate::error::{UpdateError, UpdateResult};
+use crate::install_fs::{
+    create_private_dir, existing_regular_file, sha256_file, validate_version_label,
+    write_binary_atomic_temp,
+};
+use crate::package_manager::detect_package_manager;
 use crate::platform::{binary_file_name, REQUIRED_BINARIES};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const APPLY_JOURNAL_SCHEMA: u32 = 2;
@@ -43,21 +47,6 @@ pub struct ApplyReport {
     pub pending_windows_replace: bool,
 }
 
-/// Detect Homebrew-managed OwnMesh installs.
-#[must_use]
-pub fn is_homebrew_install(install_dir: &Path) -> bool {
-    if env::var_os("OWNMESH_HOMEBREW").is_some() {
-        return true;
-    }
-    let text = install_dir.to_string_lossy().replace('\\', "/");
-    let lower = text.to_ascii_lowercase();
-    lower.contains("/cellar/ownmesh")
-        || (lower.contains("/ownmesh") && lower.contains("homebrew"))
-        || lower.contains("/opt/homebrew/")
-        || lower.contains("/usr/local/cellar/ownmesh")
-        || lower.contains("/home/linuxbrew/.linuxbrew")
-}
-
 /// Resolve the directory that holds the running `ownmesh` binary.
 ///
 /// # Errors
@@ -85,8 +74,8 @@ pub fn apply_binaries(
     binaries: &std::collections::BTreeMap<String, Vec<u8>>,
     version_label: &str,
 ) -> UpdateResult<ApplyReport> {
-    if is_homebrew_install(install_dir) {
-        return Err(UpdateError::HomebrewManaged);
+    if let Some(manager) = detect_package_manager(install_dir) {
+        return Err(UpdateError::PackageManaged(manager));
     }
 
     // Refuse partial sets before touching the filesystem.
@@ -114,16 +103,18 @@ pub fn apply_binaries(
     let backup = install_dir.join(format!(".ownmesh-backup-{transaction_suffix}"));
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_dir_all(&backup);
-    fs::create_dir_all(&staging).map_err(|err| {
-        UpdateError::Install(format!("create staging {}: {err}", staging.display()))
-    })?;
+    create_private_dir(&staging)?;
 
-    // Stage every binary first.
+    // Stage every binary first. Target digests come from the verified in-memory
+    // bytes, never from re-reading the staged file (no TOCTOU window).
+    let mut target_sha256 = BTreeMap::new();
     for name in &required_names {
         let bytes = binaries.get(name).expect("checked");
         let staged = staging.join(name);
         write_binary_atomic_temp(&staged, bytes)?;
+        target_sha256.insert(name.clone(), sha256_hex(bytes));
     }
+    verify_installed_hashes(&staging, &target_sha256)?;
 
     fs::create_dir_all(&backup).map_err(|err| {
         UpdateError::Install(format!("create backup {}: {err}", backup.display()))
@@ -131,12 +122,9 @@ pub fn apply_binaries(
 
     // Backup existing binaries and bind every durable copy to a digest before swap.
     let mut backup_sha256 = BTreeMap::new();
-    let mut target_sha256 = BTreeMap::new();
     for name in &required_names {
-        let staged = staging.join(name);
-        target_sha256.insert(name.clone(), sha256_file(&staged)?);
         let current = install_dir.join(name);
-        if current.exists() {
+        if existing_regular_file(&current)? {
             let dest = backup.join(name);
             #[cfg(unix)]
             let source_permissions = fs::metadata(&current)
@@ -570,51 +558,6 @@ fn sync_installed_tree(install_dir: &Path, names: &[String]) -> UpdateResult<()>
     let _ = names;
     ownmesh_persist::sync_parent_directory(install_dir)
         .map_err(|err| UpdateError::Install(format!("sync install directory: {err}")))
-}
-
-fn sha256_file(path: &Path) -> UpdateResult<String> {
-    let mut file = fs::File::open(path)
-        .map_err(|err| UpdateError::Install(format!("open backup {}: {err}", path.display())))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).map_err(|err| {
-            UpdateError::Install(format!("hash backup {}: {err}", path.display()))
-        })?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-fn validate_version_label(version_label: &str) -> UpdateResult<()> {
-    if version_label.is_empty()
-        || version_label.len() > 64
-        || !version_label
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        return Err(UpdateError::Install(
-            "unsafe update version label refused".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn write_binary_atomic_temp(path: &Path, bytes: &[u8]) -> UpdateResult<()> {
-    ownmesh_persist::write_atomically_with(path, bytes, |file| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-        #[cfg(not(unix))]
-        let _ = file;
-        Ok(())
-    })
-    .map_err(|err| UpdateError::Install(format!("durably stage {}: {err}", path.display())))
 }
 
 fn replace_file(staged: &Path, final_path: &Path) -> std::io::Result<()> {

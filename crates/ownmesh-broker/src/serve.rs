@@ -1371,6 +1371,7 @@ async fn run_v2_elevated(
             timeout_ms: Some(facts.timeout_ms),
             max_output_bytes: facts.max_output_bytes,
             idempotency_key: None,
+            sandbox: None,
         },
         None,
         cancel,

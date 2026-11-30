@@ -124,8 +124,15 @@ fn install_panic_hook() {
     }
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = restore_terminal();
-        original(info);
+        // Only the thread that owns the terminal tears it down. A background
+        // panic is logged (stderr would corrupt the screen) and its request
+        // is failed by the worker while the UI keeps running.
+        if std::thread::current().name() == Some("main") {
+            let _ = restore_terminal();
+            original(info);
+        } else {
+            tracing::error!(%info, "background thread panicked");
+        }
     }));
 }
 

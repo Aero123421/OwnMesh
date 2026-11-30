@@ -88,7 +88,12 @@ ownmesh update
 It re-verifies the signed release chain, drains sessions, replaces all five
 binaries atomically, restarts your service, verifies the new versions, and
 rolls back if anything fails. `ownmesh update status` shows progress.
-Homebrew-managed installs keep using `brew upgrade ownmesh`.
+Package-manager installs (Homebrew, WinGet, Scoop, Nix) keep using their
+package manager; `ownmesh update` refuses to rewrite them.
+
+The installers trust only the public key embedded in them, refuse HTTPS
+downgrades on redirects, and refuse to install an older version over a newer
+one unless you set `OWNMESH_ALLOW_DOWNGRADE=1`.
 
 ### 2. Deploy your control plane
 
@@ -110,7 +115,16 @@ Details: [`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md),
 
 ### 3. Connect a machine
 
-Desktop: launch the TUI and choose **Finish setup**.
+One command runs the preflight and sandbox probe, writes the configuration,
+and enrolls this device against your control plane:
+
+```bash
+ownmesh up --domain your-worker.example
+```
+
+Add `--non-interactive` for scripted installs (it fails closed instead of
+prompting). On a desktop you can instead launch the TUI and choose
+**Finish setup**.
 
 ```bash
 ownmesh
@@ -131,6 +145,25 @@ plane's `/health`:
 ```bash
 ownmesh doctor --json
 ```
+
+### Corporate networks (proxy and private CA)
+
+The device agent's control-plane connection honors an outbound HTTP proxy and
+extra enterprise root CAs. Configure them in `config.toml`, or leave them unset
+and use the environment (`HTTPS_PROXY` / `ALL_PROXY` with `NO_PROXY`, and
+`OWNMESH_CA_BUNDLE` / `SSL_CERT_FILE`):
+
+```toml
+[network]
+proxy_url = "http://proxy.corp.example:3128"
+ca_bundle_path = "/etc/ssl/certs/corp-root.pem"
+```
+
+Extra CAs are added to the platform roots, never substituted for them. Put
+proxy credentials in `HTTPS_PROXY` for the service, not in `config.toml`; a
+proxy that answers `407` is reported as `OWNMESH_E_PROXY_AUTH`. The agent also
+measures control-plane time, so a host clock that is minutes off does not
+break request expiry checks.
 
 ## Generic external CLI sessions
 

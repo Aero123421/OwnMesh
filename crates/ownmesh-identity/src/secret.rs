@@ -154,6 +154,9 @@ pub enum SecretPurpose {
     DeviceCredential,
     /// Next device key seed staged by a two-phase rotation, not yet active.
     DevicePrivateKeyPending,
+    /// Notification webhook endpoints (JSON map of target id to URL). Webhook
+    /// URLs often embed bearer-like tokens, so they never live in `config.toml`.
+    NotifyWebhookTargets,
 }
 
 impl SecretPurpose {
@@ -166,6 +169,7 @@ impl SecretPurpose {
             Self::DeviceEnrollmentProof => "device-enrollment-proof",
             Self::DeviceCredential => "device-credential",
             Self::DevicePrivateKeyPending => "device-private-key-pending",
+            Self::NotifyWebhookTargets => "notify-webhook-targets",
         }
     }
 
@@ -178,6 +182,7 @@ impl SecretPurpose {
             Self::DeviceEnrollmentProof => "device enrollment proof",
             Self::DeviceCredential => "device connect credential",
             Self::DevicePrivateKeyPending => "pending device signing private key (rotation)",
+            Self::NotifyWebhookTargets => "notification webhook endpoints",
         }
     }
 }

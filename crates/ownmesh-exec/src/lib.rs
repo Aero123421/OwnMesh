@@ -19,6 +19,7 @@
 mod collect;
 mod env_sanitize;
 mod prepared;
+pub mod sandbox;
 #[cfg(unix)]
 pub mod unix_io;
 
@@ -1740,6 +1741,9 @@ pub struct RunRequest {
     /// Client-supplied idempotency key (optional).
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Required OS confinement; launch fails closed when it cannot be enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<sandbox::SandboxProfile>,
 }
 
 fn default_max_output() -> usize {
@@ -1948,6 +1952,9 @@ pub fn request_fingerprint(req: &RunRequest) -> String {
         field(&timeout.to_le_bytes());
     }
     field(&(req.max_output_bytes as u64).to_le_bytes());
+    if let Some(profile) = &req.sandbox {
+        field(&serde_json::to_vec(profile).expect("sandbox profile serializes"));
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -2285,6 +2292,10 @@ async fn run_command_cancellable_inner(
     } else {
         None
     };
+    let _sandbox_tmp = match ordinary_command.as_mut() {
+        Some(command) => sandbox::attach_ordinary(command, capped.sandbox.as_ref())?,
+        None => None,
+    };
     if let (Some(key), Some(j)) = (capped.idempotency_key.as_deref(), journal.as_deref_mut()) {
         if let Some(prev) = j.get(key) {
             let mut replayed = prev.clone();
@@ -2458,6 +2469,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2470,6 +2482,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let res = run_command(&req, None).await.unwrap();
         assert_eq!(res.exit_code, Some(0));
@@ -2533,6 +2546,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 4096,
             idempotency_key: Some("op-1".into()),
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2545,6 +2559,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 4096,
             idempotency_key: Some("op-1".into()),
+            sandbox: None,
         };
         let first = run_command(&req, Some(&mut j)).await.unwrap();
         assert!(!first.replayed);
@@ -2571,6 +2586,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 8 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2586,6 +2602,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 8 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let res = tokio::time::timeout(Duration::from_secs(12), run_command(&req, None))
             .await
@@ -2612,6 +2629,7 @@ mod tests {
             timeout_ms: Some(60_000),
             max_output_bytes: 4096,
             idempotency_key: None,
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2624,6 +2642,7 @@ mod tests {
             timeout_ms: Some(60_000),
             max_output_bytes: 4096,
             idempotency_key: None,
+            sandbox: None,
         };
         let join = tokio::spawn(async move { run_command_cancellable(&req, None, Some(rx)).await });
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2668,6 +2687,7 @@ mod tests {
                 timeout_ms: Some(60_000),
                 max_output_bytes: 4096,
                 idempotency_key: None,
+                sandbox: None,
             }
         };
         #[cfg(not(windows))]
@@ -2684,6 +2704,7 @@ mod tests {
                 timeout_ms: Some(60_000),
                 max_output_bytes: 4096,
                 idempotency_key: None,
+                sandbox: None,
             }
         };
 
@@ -2728,6 +2749,7 @@ mod tests {
             timeout_ms: None,
             max_output_bytes: 10,
             idempotency_key: None,
+            sandbox: None,
         };
         assert_eq!(request_fingerprint(&req), request_fingerprint(&req));
     }
@@ -3346,6 +3368,7 @@ mod tests {
             timeout_ms: Some(5_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let cmd = build_command(&req).expect("build_command");
         let program = cmd.as_std().get_program().to_string_lossy().into_owned();
@@ -3554,6 +3577,7 @@ mod tests {
             timeout_ms: Some(5_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let err = run_command(&req, None).await.unwrap_err();
         let msg = err.to_string();
@@ -3993,6 +4017,7 @@ mod tests {
             timeout_ms: None,
             max_output_bytes: 1024,
             idempotency_key: None,
+            sandbox: None,
         };
 
         let mut with_env_a = base.clone();
@@ -4037,6 +4062,7 @@ mod tests {
             timeout_ms: Some(5_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let cmd = build_command(&req).expect("RawShell build_command");
         assert_eq!(cmd.as_std().get_program(), std::ffi::OsStr::new("/bin/sh"));

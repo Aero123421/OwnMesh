@@ -4,11 +4,11 @@ use crate::cli::{Cli, UpdateArgs, UpdateCmd, UpdateWorkerArgs};
 use ownmesh_config::{load_config, save_config, OwnMeshPaths};
 use ownmesh_domain::ExitCode;
 use ownmesh_update::{
-    current_install_dir, finalize_apply, finalize_interrupted_commit, interrupted_apply_pending,
-    is_homebrew_install, looks_secret, recover_interrupted_apply, redact_json, redact_url,
+    current_install_dir, detect_package_manager, finalize_apply, finalize_interrupted_commit,
+    interrupted_apply_pending, looks_secret, recover_interrupted_apply, redact_json, redact_url,
     rollback_apply, verify_applied_binaries, ApplyReport, CheckReport, FetchKind, FetchRequest,
     FetchResponse, HttpTransport, UpdateChannel, UpdateEngine, UpdateError, UpdateMode,
-    UpdateSettings, ALLOWED_HOSTS,
+    UpdateSettings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,7 +29,7 @@ pub fn dispatch_update(cli: &Cli, args: &UpdateArgs) -> Result<(), ExitCode> {
         Some(UpdateCmd::Check) => run_check(cli),
         Some(UpdateCmd::Download) => run_download(cli),
         Some(UpdateCmd::Status) => run_update_status(cli),
-        Some(UpdateCmd::Channel { name }) => run_channel(cli, name.as_deref()),
+        Some(UpdateCmd::Channel { name }) => run_channel(cli, *name),
     }
 }
 
@@ -126,8 +126,8 @@ fn run_apply(cli: &Cli) -> Result<(), ExitCode> {
         eprintln!("ownmesh update: {error}");
         ExitCode::Internal
     })?;
-    if is_homebrew_install(&install_dir) {
-        return fail(cli, UpdateError::HomebrewManaged);
+    if let Some(manager) = detect_package_manager(&install_dir) {
+        return fail(cli, UpdateError::PackageManaged(manager));
     }
     let transaction = begin_transaction(&paths, &install_dir, settings.channel)?;
 
@@ -1275,7 +1275,7 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn run_channel(cli: &Cli, name: Option<&str>) -> Result<(), ExitCode> {
+fn run_channel(cli: &Cli, name: Option<crate::cli::UpdateChannelArg>) -> Result<(), ExitCode> {
     let paths = OwnMeshPaths::discover().map_err(|err| {
         eprintln!("config error: {err}");
         ExitCode::UsageConfig
@@ -1285,7 +1285,7 @@ fn run_channel(cli: &Cli, name: Option<&str>) -> Result<(), ExitCode> {
         ExitCode::UsageConfig
     })?;
     if let Some(raw) = name {
-        let channel = UpdateChannel::parse(raw).map_err(|err| {
+        let channel = UpdateChannel::parse(raw.as_str()).map_err(|err| {
             eprintln!("ownmesh update channel: {err}");
             ExitCode::UsageConfig
         })?;
@@ -1389,7 +1389,7 @@ fn fail(cli: &Cli, err: UpdateError) -> Result<(), ExitCode> {
         UpdateError::Disabled
         | UpdateError::UnknownChannel(_)
         | UpdateError::InvalidArgument(_)
-        | UpdateError::HomebrewManaged => ExitCode::UsageConfig,
+        | UpdateError::PackageManaged(_) => ExitCode::UsageConfig,
         UpdateError::AlreadyCurrent(_) => ExitCode::Success,
         UpdateError::DowngradeRefused(_)
         | UpdateError::BadSignature
@@ -1445,24 +1445,11 @@ impl ReqwestTransport {
         // blocking client keeps the update crate free of async while reusing rustls.
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let scheme_ok = attempt.url().scheme() == "https";
-                let host = attempt.url().host_str().map(str::to_owned);
-                if !scheme_ok {
-                    return attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "non-https redirect refused",
-                    ));
-                }
-                match host.as_deref() {
-                    Some(host) if host_is_allowed(host) => attempt.follow(),
-                    Some(host) => attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("redirect host refused: {host}"),
-                    )),
-                    None => attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "redirect missing host",
-                    )),
+                // `previous()` includes the original request URL.
+                let hops = attempt.previous().len().saturating_sub(1);
+                match ownmesh_update::validate_redirect_hop(hops, attempt.url().as_str()) {
+                    Ok(()) => attempt.follow(),
+                    Err(err) => attempt.error(err),
                 }
             }))
             .timeout(Duration::from_secs(600))
@@ -1474,13 +1461,6 @@ impl ReqwestTransport {
             })?;
         Ok(Self { client })
     }
-}
-
-fn host_is_allowed(host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    ALLOWED_HOSTS
-        .iter()
-        .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
 }
 
 impl HttpTransport for ReqwestTransport {
@@ -1588,7 +1568,7 @@ mod tests {
             Some(crate::cli::Commands::Update(UpdateArgs {
                 command: Some(UpdateCmd::Channel { name }),
             })) => {
-                assert_eq!(name.as_deref(), Some("beta"));
+                assert_eq!(name, Some(crate::cli::UpdateChannelArg::Beta));
             }
             other => panic!("unexpected {other:?}"),
         }

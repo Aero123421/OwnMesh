@@ -4,8 +4,15 @@
 //! policy-gated [`DaemonRuntime`]. Without a runtime handle the transport stays
 //! fail-closed (`remote_routing_enabled: false`).
 
+#[path = "agent_containment.rs"]
+mod containment;
+#[cfg(test)]
+#[path = "agent_containment_tests.rs"]
+mod containment_tests;
 #[path = "agent_transport_dial.rs"]
 mod dial;
+#[path = "agent_edge.rs"]
+mod edge;
 #[cfg(test)]
 #[path = "agent_transport_reliability_tests.rs"]
 mod reliability_tests;
@@ -14,6 +21,7 @@ use crate::runtime::{
     apply_control_plane_approval_decision_unlocked, dispatch_unlocked, DaemonRuntime,
 };
 use crate::transfer_crypto::{canonical_ephemeral_proof, AgentTransferTicket, TransferEphemeral};
+pub use containment::{wait_for_wipe, wipe_exit_requested, ContainmentExit, EXIT_WIPED};
 use dial::{
     open_bounded_websocket, reconnect_failure_category, ReconnectBackoff, WEBSOCKET_OPEN_TIMEOUT,
 };
@@ -102,6 +110,8 @@ pub struct AgentTransportConfig {
     workspace_registry_notify: Option<Arc<tokio::sync::Notify>>,
     /// Remote-operation bookkeeping that must survive an Agent reconnect.
     remote_ops: Arc<RemoteOps>,
+    /// Calibrated control-plane clock, proxy, and extra CA roots.
+    edge: Arc<edge::AgentEdge>,
 }
 
 struct PreflightEphemeral {
@@ -839,6 +849,7 @@ pub fn configured_transport(
         orphan_notify: Arc::new(tokio::sync::Notify::new()),
         workspace_registry_notify,
         remote_ops: Arc::default(),
+        edge: Arc::new(edge::AgentEdge::from_config(cfg)?),
         state_path: paths.state_dir.join(TRANSPORT_STATE_FILE),
     }))
 }
@@ -919,12 +930,8 @@ pub async fn connect_transfer_socket(
     ticket_wire: &str,
     ticket: &AgentTransferTicket,
 ) -> Result<AgentSocket, String> {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "system time is before UNIX epoch")?
-        .as_millis()
-        .try_into()
-        .map_err(|_| "system time exceeds transfer ticket range")?;
+    let now_ms = u64::try_from(config.edge.now().date_time().unix_timestamp_nanos() / 1_000_000)
+        .map_err(|_| "system time is outside the transfer ticket range")?;
     ticket.validate_for(config.device_id.as_str(), &ticket.role, now_ms)?;
     if ticket_wire.is_empty()
         || ticket_wire.len() > 16 * 1024
@@ -961,8 +968,17 @@ pub async fn connect_transfer_socket(
         MAX_TRANSFER_SOCKET_BYTES,
         "transfer WebSocket connect failed",
         WEBSOCKET_OPEN_TIMEOUT,
+        &config.edge,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        // Only the Agent session may carry a containment signal; a transfer
+        // endpoint 410 is an ordinary transfer failure.
+        match containment::Signal::from_error(&error) {
+            Some(_) => "transfer WebSocket connect failed: HTTP 410 Gone".to_owned(),
+            None => error,
+        }
+    })?;
     Ok(socket)
 }
 
@@ -1369,7 +1385,7 @@ pub async fn run(
     runtime: Option<Arc<Mutex<DaemonRuntime>>>,
     mut shutdown: watch::Receiver<bool>,
     presence: Option<watch::Sender<AgentRoutePresence>>,
-) {
+) -> Option<ContainmentExit> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut state = match AgentTransportState::load(
         &config.state_path,
@@ -1379,10 +1395,20 @@ pub async fn run(
         Ok(state) => state,
         Err(error) => {
             tracing::error!(error = %error, "remote Agent transport state rejected; transport disabled");
-            return;
+            return None;
         }
     };
+    let state_dir = config.state_path.parent().unwrap_or(Path::new("."));
+    if let Some(blocked) = containment::persisted(state_dir, &config.device_id) {
+        // Never reconnect a contained/locked-down device; local IPC stays up.
+        tracing::error!(
+            ?blocked,
+            "containment flag present; remote Agent transport disabled"
+        );
+        return None;
+    }
     let mut backoff = ReconnectBackoff::default();
+    let mut contained = None;
     loop {
         if *shutdown.borrow() {
             if let Some(presence) = &presence {
@@ -1408,6 +1434,13 @@ pub async fn run(
         {
             Ok(()) => break,
             Err(error) => {
+                if let Some(signal) = containment::Signal::from_error(&error) {
+                    let (exit, persisted) =
+                        containment::enforce(state_dir, &config.device_id, signal);
+                    tracing::error!(?signal, ?exit, persisted = ?persisted, "control plane contained this device; not reconnecting");
+                    contained = Some(exit);
+                    break;
+                }
                 tracing::warn!(
                     issuer = %ownmesh_config::redact_control_plane_url(&config.issuer),
                     phase = if reached_ready { "authenticated_ready" } else { "pre_ready" },
@@ -1438,8 +1471,12 @@ pub async fn run(
             }
         }
     }
+    if let Some(presence) = &presence {
+        let _ = presence.send_replace(AgentRoutePresence::Offline);
+    }
     // Detached remote ops outlive every session but not the daemon.
     config.remote_ops.cancel.cancel_all().await;
+    contained
 }
 
 async fn connect_and_run(
@@ -1480,6 +1517,7 @@ async fn connect_and_run(
         MAX_PAYLOAD_BYTES,
         "WebSocket connect failed",
         WEBSOCKET_OPEN_TIMEOUT,
+        &config.edge,
     );
     let mut socket = tokio::select! {
         result = connect => result?,
@@ -1549,7 +1587,11 @@ async fn perform_handshake(
     )
     .await?;
 
+    let hello_sent = Instant::now();
     let challenge = wait_for_type(socket, config, state, "challenge").await?;
+    config
+        .edge
+        .observe_server_time(&challenge.payload, hello_sent);
     let challenge_message = challenge
         .payload
         .get("message")
@@ -1630,7 +1672,14 @@ async fn wait_for_type(
 ) -> Result<Envelope, String> {
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         loop {
-            match receive_frame(socket, config, state).await? {
+            let frame = receive_frame(socket, config, state).await?;
+            let (InboundFrame::New { envelope, .. } | InboundFrame::Duplicate(envelope)) = &frame;
+            // Containment may interrupt the handshake; surface the exact
+            // sentinel so `run()` enforces it instead of reconnecting.
+            if let Some(signal) = containment::Signal::from_frame_type(&envelope.message_type) {
+                return Err(signal.error().to_owned());
+            }
+            match frame {
                 InboundFrame::Duplicate(_) => {}
                 InboundFrame::New { envelope, .. } if envelope.message_type == expected => {
                     return Ok(envelope);
@@ -1940,6 +1989,7 @@ async fn live_loop(
                 if last_receive.elapsed() > DEFAULT_HEARTBEAT.saturating_mul(3) {
                     return Err("Agent heartbeat timed out".into());
                 }
+                config.edge.ping_sent();
                 send_envelope(
                     socket,
                     config,
@@ -2024,6 +2074,13 @@ async fn handle_wire_message(
         }
         Message::Pong(_) | Message::Frame(_) => Ok(None),
         Message::Close(frame) => {
+            let code = frame
+                .as_ref()
+                .map(|f| u16::from(f.code))
+                .unwrap_or_default();
+            if let Some(signal) = containment::Signal::from_close_code(code) {
+                return Err(signal.error().to_owned());
+            }
             let detail = frame
                 .as_ref()
                 .map(|f| format!("code={} reason={}", f.code, f.reason))
@@ -2069,6 +2126,14 @@ fn parse_and_record_inbound(
     let envelope = Envelope::parse_str(raw).map_err(|error| error.to_string())?;
     if envelope.device_id != config.device_id {
         return Err("control-plane envelope device_id mismatch".into());
+    }
+    // Out-of-band containment (`seq: 0`) is honoured without touching the
+    // replay cursor: it neither advances `last_server_seq` nor is persisted.
+    if envelope.seq == 0 && containment::Signal::from_frame_type(&envelope.message_type).is_some() {
+        return Ok(InboundFrame::New {
+            raw: raw.to_owned(),
+            envelope,
+        });
     }
     if envelope.seq > MAX_SAFE_JSON_INTEGER {
         return Err("control-plane envelope seq exceeds JSON safe-integer range".into());
@@ -2149,8 +2214,14 @@ async fn handle_live_frame(
         InboundFrame::New { raw, envelope } => (Some(raw), envelope),
         InboundFrame::Duplicate(envelope) => (None, envelope),
     };
+    if let Some(signal) = containment::Signal::from_frame_type(&envelope.message_type) {
+        return Err(signal.error().to_owned());
+    }
     match envelope.message_type.as_str() {
-        "pong" => Ok(()),
+        "pong" => {
+            config.edge.observe_pong(&envelope.payload);
+            Ok(())
+        }
         "workspace.registry.ack" => validate_workspace_registry_ack(&envelope.payload),
         "ping" => {
             send_envelope(
@@ -2258,7 +2329,12 @@ async fn handle_live_frame(
             let OperationPayload::Request(request) = operation.payload else {
                 return Err("operation.request parsed as a different payload type".into());
             };
-            if let Err(error) = operation.envelope.validate_expiry_now() {
+            // Calibrated control-plane time: host clock skew cannot revive or kill work.
+            let now = config.edge.now();
+            if let Err(error) = operation
+                .envelope
+                .validate_expiry_at(now, config.edge.grace())
+            {
                 if error.code != ErrorCode::Expired {
                     return Err(error.to_string());
                 }
@@ -4393,6 +4469,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let mut state = AgentTransportState::fresh(&config.issuer, &device);
@@ -4438,6 +4515,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         config.remember_orphan_completion(CompletedReply {
@@ -4473,6 +4551,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         config.remember_orphan_completion(CompletedReply {
@@ -4513,6 +4592,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let mut state = AgentTransportState::fresh(&config.issuer, &device);
@@ -4593,6 +4673,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let mut state = AgentTransportState::fresh(&config.issuer, &device);
@@ -4708,6 +4789,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let (mut socket, _) = tokio_tungstenite::connect_async(config.ws_url.as_str())
@@ -4775,6 +4857,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let runtime_dir = tempdir().unwrap();
@@ -4898,6 +4981,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: Some(Arc::clone(&registry_notify)),
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let runtime_dir = tempdir().unwrap();
@@ -5061,6 +5145,7 @@ mod tests {
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
             remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let runtime_dir = tempdir().unwrap();

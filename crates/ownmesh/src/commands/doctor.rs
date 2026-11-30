@@ -97,7 +97,7 @@ pub fn collect_doctor_report(
         Err(_) => {}
     }
 
-    let report = run_doctor(&input);
+    let report = super::sandbox_cmd::with_sandbox_check(run_doctor(&input));
     // Hard guarantee: serialized report must not contain secret-looking payloads.
     debug_assert!(appears_redacted(
         &serde_json::to_string(&report).unwrap_or_default()

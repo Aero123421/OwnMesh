@@ -33,6 +33,7 @@ fn structured(program: &str, args: Vec<String>) -> RunRequest {
         timeout_ms: Some(15_000),
         max_output_bytes: 64 * 1024,
         idempotency_key: None,
+        sandbox: None,
     }
 }
 

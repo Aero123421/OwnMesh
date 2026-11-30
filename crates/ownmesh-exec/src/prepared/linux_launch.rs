@@ -82,6 +82,10 @@ pub(super) fn linux_descriptor_command(
     arguments: &[String],
     overlay: &std::collections::HashMap<String, String>,
     system_coreutils: bool,
+    sandbox: Option<(
+        crate::sandbox::linux_landlock::ChildSandbox,
+        &std::path::Path,
+    )>,
 ) -> ExecResult<Command> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -96,7 +100,10 @@ pub(super) fn linux_descriptor_command(
                 ExecError::Spawn("structured argv contains an interior NUL".into())
             })?);
     }
-    let environment = crate::env_sanitize::build_sanitized_env(overlay)?;
+    let mut environment = crate::env_sanitize::build_sanitized_env(overlay)?;
+    if let Some((_, tmp)) = &sandbox {
+        environment.insert("TMPDIR".into(), tmp.as_os_str().to_owned());
+    }
     let mut env = Vec::with_capacity(environment.len());
     for (key, value) in environment {
         let mut item = key;
@@ -133,6 +140,14 @@ pub(super) fn linux_descriptor_command(
     // `/bin/false` is never executed: a failing pre-exec callback aborts spawn,
     // and a successful exec replaces the child image from the retained fd.
     let mut command = Command::new("/bin/false");
+    if let Some((child, _)) = sandbox {
+        // SAFETY: registered before the exec callback below, so confinement is
+        // in force for `execve`/`fexecve`. `apply_in_child` performs only raw
+        // syscalls on parent-allocated data.
+        unsafe {
+            command.pre_exec(move || child.apply_in_child());
+        }
+    }
     // SAFETY: the exec pointers reference preallocated C strings retained by
     // argv/envp. The callback uses only syscalls, without allocating after fork.
     unsafe {

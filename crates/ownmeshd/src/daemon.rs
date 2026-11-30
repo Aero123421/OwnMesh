@@ -103,6 +103,8 @@ async fn run_async() -> Result<(), ExitCode> {
         .lock()
         .await
         .install_workspace_registry_notify(Arc::clone(&workspace_registry_notify));
+    // #390: opt-in, fail-open desktop notifications for pending approvals.
+    runtime.lock().await.install_approval_notifications(&cfg);
 
     // P1-E review (ADR 0011): surface the effective-sandbox condition that
     // makes OwnMesh custody validation unsound BEFORE the first state access.
@@ -147,7 +149,7 @@ async fn run_async() -> Result<(), ExitCode> {
     );
 
     let (transport_shutdown, transport_shutdown_rx) = watch::channel(false);
-    let transport_task = match agent_transport::configured_transport(
+    let mut transport_task = match agent_transport::configured_transport(
         &paths,
         &cfg,
         Some(workspace_registry_notify),
@@ -172,7 +174,15 @@ async fn run_async() -> Result<(), ExitCode> {
         }
     };
 
-    wait_for_shutdown().await?;
+    // A wipe/containment (4403, HTTP 410, control.wipe, control.revoke) stops
+    // the daemon with exit 78 instead of reconnecting; lockdown keeps local IPC
+    // serving.
+    tokio::select! {
+        result = wait_for_shutdown() => result?,
+        exit = agent_transport::wait_for_wipe(&mut transport_task) => {
+            tracing::error!(?exit, "device wiped or contained by the control plane; stopping");
+        }
+    }
 
     let _ = transport_shutdown.send(true);
     let _ = cleanup_shutdown.send(true);

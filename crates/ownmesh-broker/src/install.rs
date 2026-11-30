@@ -580,7 +580,7 @@ pub fn load_linux_run_config(_path: &Path) -> Result<crate::serve::BrokerServeCo
 
 #[cfg(target_os = "linux")]
 fn systemd_unit() -> Vec<u8> {
-    format!("[Unit]\nDescription=OwnMesh networkless privileged broker\nAfter=local-fs.target\n\n[Service]\nType=simple\nUser=root\nGroup=root\nExecStart={LINUX_BROKER} run --config {LINUX_CONFIG}\nRestart=on-failure\nRestartSec=1\nUMask=0077\nNoNewPrivileges=yes\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nLockPersonality=yes\nReadWritePaths={LINUX_STATE} {LINUX_RUNTIME}\n\n[Install]\nWantedBy=multi-user.target\n").into_bytes()
+    format!("[Unit]\nDescription=OwnMesh networkless privileged broker\nAfter=local-fs.target\nStartLimitIntervalSec=30\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=root\nGroup=root\nExecStart={LINUX_BROKER} run --config {LINUX_CONFIG}\nRestart=on-failure\nRestartSec=1\nUMask=0077\nNoNewPrivileges=yes\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nLockPersonality=yes\nSystemCallFilter=@system-service\nSystemCallArchitectures=native\nMemoryDenyWriteExecute=yes\nPrivateDevices=yes\nProtectClock=yes\nProtectKernelLogs=yes\nProtectHostname=yes\nReadWritePaths={LINUX_STATE} {LINUX_RUNTIME}\n\n[Install]\nWantedBy=multi-user.target\n").into_bytes()
 }
 
 #[cfg(target_os = "linux")]
@@ -918,6 +918,17 @@ mod tests {
             let unit = String::from_utf8(systemd_unit()).unwrap();
             assert!(unit.contains("PrivateNetwork=yes"));
             assert!(unit.contains("RestrictAddressFamilies=AF_UNIX"));
+            for directive in [
+                "SystemCallFilter=@system-service",
+                "MemoryDenyWriteExecute=yes",
+                "PrivateDevices=yes",
+                "ProtectClock=yes",
+                "ProtectKernelLogs=yes",
+                "ProtectHostname=yes",
+                "StartLimitBurst=5",
+            ] {
+                assert!(unit.contains(directive), "missing {directive}");
+            }
             assert!(unit.contains("ExecStart=/usr/lib/ownmesh/ownmesh-broker run --config /etc/ownmesh/ownmesh-broker.json"));
             assert!(!unit.contains("sh -c"));
         }

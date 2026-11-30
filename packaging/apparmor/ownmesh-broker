@@ -1,0 +1,64 @@
+# AppArmor 4.0 profile for the networkless privileged broker (ownmesh-broker).
+#
+# Template: install to /etc/apparmor.d/ownmesh-broker, load with
+#   apparmor_parser -r /etc/apparmor.d/ownmesh-broker
+# The systemd unit already sets PrivateNetwork=yes and
+# RestrictAddressFamilies=AF_UNIX; this profile denies IP networking a second
+# time at the MAC layer, for the broker and for every approved command it runs.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+# Library reads are listed explicitly (see packaging/apparmor/ownmeshd) so the
+# catch-all `Cx -> approved` transition does not overlap base's `ix` rules.
+profile ownmesh-broker /usr/lib/ownmesh/ownmesh-broker flags=(attach_disconnected) {
+  /etc/ld.so.cache r,
+  /{usr/,}lib{,32,64}/** mr,
+  /etc/{nsswitch.conf,passwd,group,localtime} r,
+  /dev/{null,urandom,random} rw,
+  @{sys}/devices/system/cpu/{online,possible} r,
+
+  deny network inet,
+  deny network inet6,
+  deny network packet,
+  deny network netlink raw,
+  network unix,
+
+  capability chown,
+  capability dac_override,
+  capability fowner,
+  capability fsetid,
+  capability kill,
+  capability setgid,
+  capability setuid,
+  deny capability sys_module,
+  deny capability sys_rawio,
+  deny capability net_admin,
+  deny capability net_raw,
+
+  /usr/lib/ownmesh/ownmesh-broker mr,
+  /etc/ownmesh/ r,
+  /etc/ownmesh/ownmesh-broker.json r,
+  /var/lib/ownmesh/broker/ rw,
+  /var/lib/ownmesh/broker/** rwk,
+  /run/ownmesh/ rw,
+  /run/ownmesh/** rwk,
+  @{PROC}/@{pids}/{stat,status,exe,cmdline} r,
+
+  # Pre-approved exact commands inherit the network denial.
+  /** Cx -> approved,
+
+  profile approved flags=(attach_disconnected) {
+    include <abstractions/base>
+    deny network inet,
+    deny network inet6,
+    deny network packet,
+    network unix,
+    capability,
+    deny capability sys_module,
+    deny capability net_admin,
+    deny capability net_raw,
+    / r,
+    /** rwlkmix,
+  }
+}

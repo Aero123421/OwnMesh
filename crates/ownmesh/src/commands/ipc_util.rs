@@ -15,11 +15,52 @@ use std::time::Duration;
 pub const DAEMON_OFFLINE_HINT: &str =
     "start it with `ownmesh service start` (or `ownmesh service install` if it is not installed yet)";
 
-/// Build a short-lived client targeting the local daemon.
+/// A classified failure that has not been printed yet.
+///
+/// Recoverable callers inspect [`Self::exit`] and either fall back silently
+/// or print it exactly once with [`emit_ipc_err`].
+#[derive(Debug)]
+pub struct PendingFailure {
+    code: &'static str,
+    message: String,
+    hint: Option<&'static str>,
+    exit: ExitCode,
+}
+
+impl PendingFailure {
+    fn new(
+        code: &'static str,
+        message: String,
+        hint: Option<&'static str>,
+        exit: ExitCode,
+    ) -> Self {
+        Self {
+            code,
+            message,
+            hint,
+            exit,
+        }
+    }
+
+    fn from_ipc(err: &IpcError) -> Self {
+        let (code, message, hint, exit) = classify_ipc_err(err);
+        Self::new(code, message, hint, exit)
+    }
+
+    fn emit(&self, cli: &Cli) -> ExitCode {
+        fail(cli, self.code, &self.message, self.hint, self.exit)
+    }
+}
+
+/// Build a short-lived client targeting the local daemon, printing failures.
 pub fn connect_daemon(cli: &Cli) -> Result<(OwnMeshPaths, IpcClient), ExitCode> {
+    try_connect_daemon().map_err(|failure| failure.emit(cli))
+}
+
+/// Build a short-lived daemon client without printing anything on failure.
+fn try_connect_daemon() -> Result<(OwnMeshPaths, IpcClient), PendingFailure> {
     let paths = OwnMeshPaths::discover().map_err(|err| {
-        fail(
-            cli,
+        PendingFailure::new(
             "OWNMESH_E_CONFIG_PATH",
             format!("config path error: {err}"),
             None,
@@ -28,8 +69,7 @@ pub fn connect_daemon(cli: &Cli) -> Result<(OwnMeshPaths, IpcClient), ExitCode> 
     })?;
     let _ = paths.ensure_layout();
     let cfg = load_config(&paths).map_err(|err| {
-        fail(
-            cli,
+        PendingFailure::new(
             "OWNMESH_E_CONFIG_LOAD",
             format!("config load error: {err}"),
             Some("run `ownmesh config validate` to see what is wrong"),
@@ -47,8 +87,7 @@ pub fn connect_daemon(cli: &Cli) -> Result<(OwnMeshPaths, IpcClient), ExitCode> 
                 } else {
                     None
                 };
-                fail(
-                    cli,
+                PendingFailure::new(
                     "OWNMESH_E_SERVICE_ENDPOINT",
                     format!("service endpoint configuration error: {err}"),
                     hint,
@@ -67,8 +106,7 @@ pub fn connect_daemon(cli: &Cli) -> Result<(OwnMeshPaths, IpcClient), ExitCode> 
     )
     .with_client_credential_from_env_or_management_file(&paths.state_dir)
     .map_err(|err| {
-        fail(
-            cli,
+        PendingFailure::new(
             "OWNMESH_E_CLIENT_CREDENTIAL",
             format!("client credential configuration error: {err}"),
             None,
@@ -155,39 +193,48 @@ pub fn map_ipc_err(cli: &Cli, err: IpcError) -> ExitCode {
     fail(cli, code, message, hint, exit)
 }
 
-/// Like [`call_daemon`], but does not emit a failure envelope.
+/// Like [`call_daemon`], but prints nothing on failure.
 ///
 /// For callers with a documented fallback (for example `policy show` reading
-/// the local file when the daemon is offline). Emitting eagerly there printed
-/// an `ok: false` envelope immediately before the successful fallback payload,
-/// leaving two JSON objects on stdout and a zero exit status. A caller that
-/// cannot recover must emit the failure itself via [`emit_ipc_err`].
+/// the local file when the daemon is offline). Connection setup used to print
+/// its own failure before returning, so a recovered call still left an error
+/// on stdout/stderr and an unrecoverable one printed twice. Every failure is
+/// now returned unprinted; a caller that cannot recover prints it once with
+/// [`emit_ipc_err`].
 pub fn call_daemon_recoverable(
-    cli: &Cli,
+    _cli: &Cli,
     method: &str,
     params: Option<Value>,
-) -> Result<Value, IpcError> {
+) -> Result<Value, PendingFailure> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|err| IpcError::Protocol(format!("failed to start async runtime: {err}")))?;
+        .map_err(|err| {
+            PendingFailure::new(
+                "OWNMESH_E_INTERNAL",
+                format!("failed to start async runtime: {err}"),
+                None,
+                ExitCode::Internal,
+            )
+        })?;
     rt.block_on(async {
-        let (_paths, client) = connect_daemon(cli)
-            .map_err(|_| IpcError::Protocol("local daemon endpoint is not usable".to_string()))?;
-        client.call(method, params).await
+        let (_paths, client) = try_connect_daemon()?;
+        client
+            .call(method, params)
+            .await
+            .map_err(|err| PendingFailure::from_ipc(&err))
     })
 }
 
-/// Exit code an IPC error maps to, without printing anything.
+/// Exit code a pending failure maps to, without printing anything.
 #[must_use]
-pub fn ipc_exit_code(err: &IpcError) -> ExitCode {
-    classify_ipc_err(err).3
+pub fn ipc_exit_code(err: &PendingFailure) -> ExitCode {
+    err.exit
 }
 
-/// Emit an IPC failure that the caller could not recover from.
-pub fn emit_ipc_err(cli: &Cli, err: &IpcError) -> ExitCode {
-    let (code, message, hint, exit) = classify_ipc_err(err);
-    fail(cli, code, message, hint, exit)
+/// Print a failure the caller could not recover from (exactly once).
+pub fn emit_ipc_err(cli: &Cli, err: &PendingFailure) -> ExitCode {
+    err.emit(cli)
 }
 
 /// Call a daemon method on a fresh runtime.

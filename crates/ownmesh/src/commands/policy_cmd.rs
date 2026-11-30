@@ -53,7 +53,7 @@ pub fn dispatch_policy(cli: &Cli, cmd: &PolicyCmd) -> Result<(), ExitCode> {
             idempotency_key,
         } => {
             let mut payload = json!({
-                "name": name,
+                "name": name.wire_name(),
                 "delegate_remote_mcp": delegate_remote_mcp,
                 "idempotency_key": idempotency_key,
             });
@@ -131,7 +131,7 @@ fn show_offline(cli: &Cli) -> Result<(), ExitCode> {
         ExitCode::UsageConfig
     })?;
     let preset = file.preset.as_deref().unwrap_or("recommended");
-    let doc = document_from_file(&file);
+    let doc = document_from_file(cli, &file)?;
     if cli.json {
         println!(
             "{}",
@@ -162,7 +162,7 @@ fn validate_offline(cli: &Cli) -> Result<(), ExitCode> {
         ExitCode::UsageConfig
     })?;
     let preset = file.preset.as_deref().unwrap_or("recommended");
-    let doc = document_from_file(&file);
+    let doc = document_from_file(cli, &file)?;
     let ok = if doc.preset == AccessPreset::FullAccess {
         full_access_has_no_hidden_restrictive_rules(&doc)
     } else {
@@ -198,7 +198,7 @@ fn validate_offline(cli: &Cli) -> Result<(), ExitCode> {
 fn explain_offline(cli: &Cli, query: &str, path: Option<&str>) -> Result<(), ExitCode> {
     let paths = OwnMeshPaths::discover().map_err(|_| ExitCode::UsageConfig)?;
     let file = load_policy(&paths).unwrap_or_default();
-    let doc = document_from_file(&file);
+    let doc = document_from_file(cli, &file)?;
     let ql = query.to_ascii_lowercase();
     let facts = if ql.contains("write") {
         OperationFacts {
@@ -256,7 +256,7 @@ fn dispatch_policy_rule(cli: &Cli, command: &PolicyRuleCmd) -> Result<(), ExitCo
         } => {
             let mut payload = json!({
                 "id": id,
-                "rule_decision": decision,
+                "rule_decision": decision.as_str(),
                 "capability": capability,
                 "priority": priority,
                 "when_elevated": when_elevated,
@@ -294,20 +294,23 @@ fn remove_null_fields(value: &mut serde_json::Value) {
     }
 }
 
-fn document_from_file(file: &PolicyFile) -> ownmesh_policy::PolicyDocument {
-    let mut document = preset_document(parse_preset_name(
-        file.preset.as_deref().unwrap_or("recommended"),
-    ));
+/// Build the effective document from `policy.toml`, failing closed on an
+/// unknown preset instead of silently evaluating as `recommended`.
+fn document_from_file(
+    cli: &Cli,
+    file: &PolicyFile,
+) -> Result<ownmesh_policy::PolicyDocument, ExitCode> {
+    let name = file.preset.as_deref().unwrap_or("recommended");
+    let preset = AccessPreset::from_wire_name(name).ok_or_else(|| {
+        crate::commands::fail::fail(
+            cli,
+            "OWNMESH_E_POLICY_PRESET",
+            format!("policy.toml names unknown preset `{name}`"),
+            Some("select a built-in preset with `ownmesh policy preset <name>`"),
+            ExitCode::UsageConfig,
+        )
+    })?;
+    let mut document = preset_document(preset);
     document.rules.extend(file.rules.iter().cloned());
-    document
-}
-
-fn parse_preset_name(name: &str) -> AccessPreset {
-    match name.to_ascii_lowercase().replace('-', "_").as_str() {
-        "workspace_only" => AccessPreset::WorkspaceOnly,
-        "full_user_access" => AccessPreset::FullUserAccess,
-        "full_access" => AccessPreset::FullAccess,
-        "custom" => AccessPreset::Custom,
-        _ => AccessPreset::Recommended,
-    }
+    Ok(document)
 }

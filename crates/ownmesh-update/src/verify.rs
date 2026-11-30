@@ -2,7 +2,8 @@
 
 use crate::checksum::{parse_sha256sums, verify_checksum};
 use crate::error::{UpdateError, UpdateResult};
-use crate::github::{ReleaseMeta, SelectedRelease};
+use crate::github::{refuse_prerelease_on_stable, ReleaseMeta, SelectedRelease};
+use crate::settings::UpdateChannel;
 use crate::transport::{FetchKind, FetchRequest, HttpTransport};
 use crate::trust::TrustRoot;
 use std::collections::BTreeMap;
@@ -27,6 +28,9 @@ pub struct VerifiedArtifacts {
 /// 2. `SHA256SUMS` digest list
 /// 3. archive (+ release-meta) bytes against `SHA256SUMS`
 ///
+/// The signed release-meta must name the requested `channel`, and the stable
+/// channel refuses semver prereleases.
+///
 /// # Errors
 ///
 /// Returns signature, checksum, transport, or metadata errors.
@@ -34,6 +38,7 @@ pub fn download_and_verify(
     transport: &dyn HttpTransport,
     trust: &TrustRoot,
     release: &SelectedRelease,
+    channel: UpdateChannel,
     local_protocol: u32,
 ) -> UpdateResult<VerifiedArtifacts> {
     let sig = fetch(transport, &release.sha256sums_sig_url, FetchKind::Signature)?;
@@ -72,6 +77,17 @@ pub fn download_and_verify(
             meta.version, release.version
         )));
     }
+    // Stable accepts only stable meta; beta also accepts full (stable) releases.
+    let channel_ok = meta.channel == channel.as_str()
+        || (channel == UpdateChannel::Beta && meta.channel == UpdateChannel::Stable.as_str());
+    if !channel_ok {
+        return Err(UpdateError::MissingMetadata(format!(
+            "release-meta channel {} does not match requested channel {}",
+            meta.channel,
+            channel.as_str()
+        )));
+    }
+    refuse_prerelease_on_stable(channel, &meta.version)?;
     meta.check_protocol(local_protocol)?;
 
     let archive_bytes = fetch(transport, &release.asset_url, FetchKind::Archive)?;
