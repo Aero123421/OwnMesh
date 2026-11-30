@@ -506,27 +506,21 @@ fn validate_known_keys(value: &toml::Value) -> Result<(), ConfigCommandError> {
     let table = value
         .as_table()
         .ok_or(ConfigCommandError::Usage("edited configuration is invalid"))?;
-    if !only_keys(
-        table,
-        &[
-            "schema_version",
-            "active_instance",
-            "lang",
-            "update",
-            "telemetry",
-            "instances",
-            "service_socket",
-        ],
-    ) {
+    if !only_keys(table, ownmesh_config::CONFIG_TOP_LEVEL_KEYS) {
         return Err(ConfigCommandError::Usage(
             "edited configuration contains unknown fields",
         ));
     }
     validate_subtable(table.get("update"), &["mode", "channel"])?;
     validate_subtable(
+        table.get("notify"),
+        &["enabled", "desktop", "paused", "targets"],
+    )?;
+    validate_subtable(
         table.get("telemetry"),
         &["project", "crash_upload", "usage_analytics"],
     )?;
+    validate_subtable(table.get("network"), &["proxy_url", "ca_bundle_path"])?;
     validate_subtable(
         table.get("service_socket"),
         &["path", "owner", "group", "mode", "allowed_uids"],

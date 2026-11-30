@@ -29,6 +29,8 @@ mod review_manifest;
 mod runtime_audit;
 #[path = "runtime_fs.rs"]
 mod runtime_fs;
+#[path = "runtime_notify.rs"]
+mod runtime_notify;
 #[cfg(test)]
 #[path = "runtime_ops_tests.rs"]
 mod runtime_ops_tests;
@@ -748,6 +750,7 @@ pub struct DaemonRuntime {
     /// Woken by every `transfer.*` dispatch so the idle cleanup task can park
     /// while the transfer store holds nothing that could expire.
     transfer_activity: Arc<tokio::sync::Notify>,
+    approval_notifier: Option<runtime_notify::ApprovalNotifier>,
     #[cfg(test)]
     op_journal_persist_fault: AtomicUsize,
     #[cfg(test)]
@@ -1288,6 +1291,7 @@ impl DaemonRuntime {
             transfer_last_chunks: HashMap::new(),
             transfer_receivers: HashMap::new(),
             transfer_activity: Arc::new(tokio::sync::Notify::new()),
+            approval_notifier: None,
             #[cfg(test)]
             op_journal_persist_fault: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1581,7 +1585,9 @@ retry — refusing the persist rather than claiming compaction succeeded while t
         .map_err(|e| IpcError::Remote {
             code: app_error::INTERNAL,
             message: format!("failed to persist approvals: {e}"),
-        })
+        })?;
+        self.sync_approval_notifications();
+        Ok(())
     }
 
     #[cfg(test)]

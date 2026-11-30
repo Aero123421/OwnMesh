@@ -65,6 +65,11 @@ const FAILING_COMMANDS: &[&[&str]] = &[
     &["exec", "--device", "dev_missing", "--", "ls"],
     &["lockdown"],
     &["update", "channel", "not-a-channel"],
+    &["policy", "preset", "not-a-preset"],
+    &["audit", "verify", "--path", "definitely-missing-audit-dir"],
+    &["cp", "dev_a:.env", "dev_b:copy.env"],
+    &["passkey", "list"],
+    &["transfers"],
 ];
 
 #[test]

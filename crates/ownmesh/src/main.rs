@@ -32,7 +32,10 @@
 
 mod auth;
 mod cli;
+mod cli_policy;
+mod cli_v2;
 mod commands;
+mod output;
 
 use clap::Parser;
 use cli::Cli;
@@ -40,7 +43,13 @@ use std::process::ExitCode as StdExitCode;
 
 fn main() -> StdExitCode {
     init_tracing();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = commands::report_parse_error(&err);
+            return StdExitCode::from(u8::try_from(code).unwrap_or(u8::MAX));
+        }
+    };
     match commands::dispatch(&cli) {
         Ok(()) => StdExitCode::SUCCESS,
         Err(code) => {
@@ -88,6 +97,12 @@ mod tests {
             "lockdown",
             "unlock",
             "tokens",
+            "sandbox",
+            "notify",
+            "passkey",
+            "transfers",
+            "audit",
+            "tui",
         ] {
             assert!(
                 help.contains(needle),
@@ -258,6 +273,82 @@ mod tests {
             vec!["ownmesh", "update", "channel"],
             vec!["ownmesh", "mcp", "serve", "--stdio"],
             vec!["ownmesh", "completion", "bash"],
+            vec!["ownmesh", "sandbox", "doctor"],
+            vec![
+                "ownmesh",
+                "sandbox",
+                "doctor",
+                "--test-workspace",
+                "ws_default",
+                "--strict",
+            ],
+            vec!["ownmesh", "notify", "add", "desktop"],
+            vec![
+                "ownmesh",
+                "notify",
+                "add",
+                "webhook",
+                "--id",
+                "ops",
+                "--url",
+                "https://hooks.example.test/x",
+            ],
+            vec!["ownmesh", "notify", "list"],
+            vec!["ownmesh", "notify", "test"],
+            vec!["ownmesh", "notify", "pause"],
+            vec!["ownmesh", "notify", "resume"],
+            vec!["ownmesh", "notify", "remove", "ops"],
+            vec!["ownmesh", "passkey", "list"],
+            vec!["ownmesh", "passkey", "add"],
+            vec!["ownmesh", "passkey", "rename", "cred_1", "Laptop"],
+            vec!["ownmesh", "passkey", "revoke", "cred_1"],
+            vec!["ownmesh", "cp", "dev_a:a.txt", "dev_b:ws_x/b.txt"],
+            vec![
+                "ownmesh",
+                "cp",
+                "dev_a:a.txt",
+                "dev_b:b.txt",
+                "--on-conflict",
+                "rename",
+                "--wait",
+                "--timeout",
+                "5m",
+            ],
+            vec!["ownmesh", "transfers"],
+            vec!["ownmesh", "transfers", "ls"],
+            vec!["ownmesh", "transfers", "cancel", "tr_x"],
+            vec!["ownmesh", "up", "--domain", "mesh.example.com"],
+            vec![
+                "ownmesh",
+                "up",
+                "--domain",
+                "mesh.example.com",
+                "--name",
+                "laptop",
+                "--preset",
+                "developer",
+                "--non-interactive",
+            ],
+            vec!["ownmesh", "audit", "verify"],
+            vec!["ownmesh", "audit", "verify", "--path", "/tmp/logs"],
+            vec!["ownmesh", "tui"],
+            vec!["ownmesh", "device", "enroll", "--name", "laptop"],
+            vec![
+                "ownmesh", "grants", "mint", "--tool", "fs_write", "--ttl", "30m",
+            ],
+            vec!["ownmesh", "exec", "--timeout", "30s", "--", "ls"],
+            vec![
+                "ownmesh",
+                "approval",
+                "approve",
+                "apr_x",
+                "--grant",
+                "--grant-ttl",
+                "15m",
+            ],
+            vec!["ownmesh", "policy", "preset", "workspace_only"],
+            vec!["ownmesh", "policy", "preset", "full-access"],
+            vec!["ownmesh", "update", "channel", "beta"],
         ];
 
         for args in samples {
@@ -265,6 +356,51 @@ mod tests {
                 panic!("failed to parse {args:?}: {err}");
             });
         }
+    }
+
+    #[test]
+    fn strict_value_enums_reject_unknown_values_at_parse_time() {
+        for args in [
+            vec!["ownmesh", "policy", "preset", "bogus"],
+            vec!["ownmesh", "setup", "--policy-preset", "custom"],
+            vec!["ownmesh", "update", "channel", "canary"],
+            vec!["ownmesh", "up", "--preset", "everything"],
+            vec![
+                "ownmesh",
+                "policy",
+                "rule",
+                "add",
+                "rule_x",
+                "--decision",
+                "maybe",
+                "--capability",
+                "filesystem.read",
+            ],
+            vec!["ownmesh", "grants", "mint", "--tool", "t", "--ttl", "5h"],
+            vec!["ownmesh", "exec", "--timeout", "2h", "--", "ls"],
+            vec![
+                "ownmesh",
+                "exec",
+                "--timeout",
+                "1s",
+                "--timeout-ms",
+                "5",
+                "--",
+                "ls",
+            ],
+            vec!["ownmesh", "cp", "a:x", "b:y", "--on-conflict", "clobber"],
+        ] {
+            let err = Cli::try_parse_from(&args).expect_err(&format!("{args:?} must fail"));
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+        }
+        let cli = Cli::try_parse_from(["ownmesh", "policy", "preset", "workspace-only"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(cli::Commands::Policy(cli::PolicyCmd::Preset {
+                name: cli::PolicyPresetArg::WorkspaceOnly,
+                ..
+            }))
+        ));
     }
 
     #[test]

@@ -1,0 +1,27 @@
+[package]
+name = "ownmesh-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "OwnMesh edge resilience: calibrated server clock, proxy resolution, and extra CA roots"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+percent-encoding = "2.3.1"
+rustls = { version = "0.23.35", default-features = false, features = ["std"] }
+rustls-native-certs = "0.8.4"
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
+thiserror = "2"
+tokio = { version = "1.43.0", features = ["io-util", "time"] }
+url = "2.5.4"
+
+[dev-dependencies]
+tokio = { version = "1.43.0", features = ["io-util", "macros", "rt", "time"] }

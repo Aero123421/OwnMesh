@@ -13,7 +13,7 @@ use super::*;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
-fn test_config(dir: &Path, device: &DeviceId, issuer: &str) -> AgentTransportConfig {
+pub(super) fn test_config(dir: &Path, device: &DeviceId, issuer: &str) -> AgentTransportConfig {
     AgentTransportConfig {
         issuer: issuer.to_owned(),
         ws_url: agent_connect_url(issuer, device.as_str()).unwrap(),
@@ -26,11 +26,17 @@ fn test_config(dir: &Path, device: &DeviceId, issuer: &str) -> AgentTransportCon
         orphan_notify: Arc::default(),
         workspace_registry_notify: None,
         remote_ops: Arc::default(),
+        edge: Arc::default(),
         state_path: dir.join("transport.json"),
     }
 }
 
-fn inbound_raw(device: &DeviceId, seq: u64, message_id: &str, message_type: &str) -> String {
+pub(super) fn inbound_raw(
+    device: &DeviceId,
+    seq: u64,
+    message_id: &str,
+    message_type: &str,
+) -> String {
     let envelope = Envelope {
         protocol: PROTOCOL_DEVICE_V1.into(),
         message_id: MessageId::parse(message_id).unwrap(),
@@ -310,7 +316,14 @@ async fn websocket_open_times_out_when_peer_stalls_the_upgrade() {
     let request = format!("ws://{address}/agent/connect")
         .into_client_request()
         .unwrap();
-    let open = open_bounded_websocket(request, 1024, "test connect", Duration::from_millis(300));
+    let edge = super::edge::AgentEdge::default();
+    let open = open_bounded_websocket(
+        request,
+        1024,
+        "test connect",
+        Duration::from_millis(300),
+        &edge,
+    );
     let outcome = tokio::time::timeout(Duration::from_secs(10), open)
         .await
         .expect("the open budget must end a stalled upgrade");

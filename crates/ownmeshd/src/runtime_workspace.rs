@@ -68,6 +68,8 @@ impl DaemonRuntime {
             "exists": entry.root.exists(),
             "generation": entry.generation,
             "activation_state": "device_local",
+            "sandbox_root_eligible":
+                super::runtime_sandbox::sandbox_root_eligible(&self.paths, &entry.root),
         }))
     }
 

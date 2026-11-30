@@ -40,7 +40,7 @@ pub(super) fn run_admin_operation(
                 cli,
                 &McpClientError::new(
                     ErrorCode::Config,
-                    "no current device is enrolled; run `ownmesh setup` or `ownmesh device add`",
+                    "no current device is enrolled; run `ownmesh setup` or `ownmesh device enroll`",
                 ),
             )
         })?

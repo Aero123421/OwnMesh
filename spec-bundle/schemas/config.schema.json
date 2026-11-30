@@ -97,6 +97,15 @@
       "type": "string",
       "enum": ["en-US", "ja-JP", "zh-Hans", "ru-RU"],
       "default": "en-US"
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional outbound proxy and extra enterprise root CAs for the device agent. Proxy credentials belong in HTTPS_PROXY, never here.",
+      "properties": {
+        "proxy_url": { "type": "string", "pattern": "^http://[^@/\\s]+(/.*)?$" },
+        "ca_bundle_path": { "type": "string", "minLength": 1 }
+      }
     }
   }
 }

@@ -24,7 +24,14 @@
     "privileged broker install/status/uninstall (networkless native lifecycle: Linux systemd, macOS launchd, Windows SCM; native release receipts tracked separately)",
     "update default/check/download/apply/status/channel (signed crash-safe self-update; network off by default)",
     "workspace list/show/add/update/remove (device-local registry via ownmeshd IPC)",
-    "logs providers/query (authenticated local IPC; bounded, cursor-paged device log read across audit, journald, Docker/Podman, and process providers, plus Windows Event Log on Windows; no remote route and no remote log-body persistence)"
+    "logs providers/query (authenticated local IPC; bounded, cursor-paged device log read across audit, journald, Docker/Podman, and process providers, plus Windows Event Log on Windows; no remote route and no remote log-body persistence)",
+    "sandbox doctor (live host OS sandbox probe: mechanism, tier, Landlock ABI, gaps; --test-workspace asks ownmeshd for its protected-tree eligibility plus a read canary; --strict exits non-zero when unenforceable or untested); doctor includes the sandbox check",
+    "notify add/list/test/pause/resume/remove (privacy default off; desktop approvals through fail-open ownmesh-notify: Linux D-Bus, verified macOS OwnMeshNotifier.app helper, Windows reported unavailable; webhook/webpush targets are recorded only (ownmeshd delivers desktop only), webhook URLs https-only and kept in the OS keychain, config.toml stores secret_ref only)",
+    "passkey list/rename/revoke (bearer /v1/owner/passkeys over redirect-free bounded HTTP; request/response shape unverified against a shipped control plane; a control plane without that API returns a typed dependency-unavailable error) and passkey add (browser hand-off to /settings/passkeys)",
+    "cp and transfers ls/cancel (device:path or device:ws_id/path over the public transfer MCP tools with UUIDv7 idempotency keys; --on-conflict fail|rename|overwrite where overwrite is compare-and-swap on --expected-sha256; credential-like paths refused)",
+    "up (custody preflight, live sandbox badge, custom-domain https URL validation, transactional config/policy write, login and device enroll hand-off; notifications stay off unless --notify-desktop)",
+    "audit verify (offline hash-chain verification of the rotating audit.jsonl files; non-zero exit on tampering or chain breaks)",
+    "tui (explicit launcher, same as the no-argument launch)"
   ],
   "explicit_unsupported_count": 0,
   "explicit_unsupported_surfaces": [],

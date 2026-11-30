@@ -1,6 +1,11 @@
 //! OS service descriptor rendering (user-level only).
 
 use super::security::{quote_windows_arg, systemd_escape_arg, xml_escape, ValidatedPath};
+#[cfg(any(test, target_os = "macos"))]
+#[path = "launchd.rs"]
+mod launchd;
+#[cfg(any(test, target_os = "macos"))]
+pub use launchd::render_launch_agent_plist;
 
 /// systemd user unit name.
 pub const SERVICE_UNIT_NAME: &str = "ownmesh-ownmeshd.service";
@@ -128,6 +133,8 @@ Type=simple
 ExecStart="{exe}" run
 Restart=on-failure
 RestartSec=3
+# Exit 78 = control plane wiped/contained this device: never restart.
+RestartPreventExitStatus=78
 Environment=OWNMESH_CONFIG_DIR="{config}"
 Environment=OWNMESH_STATE_DIR="{state}"
 Environment=OWNMESH_RUNTIME_DIR="{runtime}"
@@ -194,48 +201,6 @@ RestrictNamespaces=yes
 
 [Install]
 WantedBy=default.target
-"#
-    )
-}
-
-/// Render a macOS LaunchAgent plist.
-///
-/// Docs: https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html
-#[must_use]
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub fn render_launch_agent_plist(paths: &ServicePaths) -> String {
-    let exe = xml_escape(&paths.exe_str());
-    let config = xml_escape(&paths.config_str());
-    let state = xml_escape(&paths.state_str());
-    let runtime = xml_escape(&paths.runtime_str());
-    let label = xml_escape(SERVICE_LABEL);
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{exe}</string>
-    <string>run</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>OWNMESH_CONFIG_DIR</key>
-    <string>{config}</string>
-    <key>OWNMESH_STATE_DIR</key>
-    <string>{state}</string>
-    <key>OWNMESH_RUNTIME_DIR</key>
-    <string>{runtime}</string>
-  </dict>
-</dict>
-</plist>
 "#
     )
 }
@@ -348,7 +313,7 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    fn sample_paths() -> (tempfile::TempDir, ServicePaths) {
+    pub(super) fn sample_paths() -> (tempfile::TempDir, ServicePaths) {
         let dir = tempdir().unwrap();
         let name = if cfg!(windows) {
             "ownmeshd.exe"
@@ -535,15 +500,6 @@ mod tests {
             unit.contains("registered-workspace model"),
             "unit comments must document the registered-workspace reconciliation:\n{unit}"
         );
-    }
-
-    #[test]
-    fn launch_agent_is_user_agent_not_daemon() {
-        let (_dir, sp) = sample_paths();
-        let plist = render_launch_agent_plist(&sp);
-        assert!(plist.contains(SERVICE_LABEL));
-        assert!(plist.contains("RunAtLoad"));
-        assert!(!plist.contains("LaunchDaemon"));
     }
 
     #[test]

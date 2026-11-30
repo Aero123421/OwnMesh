@@ -551,7 +551,7 @@ fn run_lifecycle(
     // An OS service manager only acknowledges the *request*. Task Scheduler
     // `/Run` can queue an action that fails immediately, `/End` can return
     // before the instance is released, and a macOS LaunchAgent with
-    // KeepAlive=true is relaunched right after a SIGTERM. Daemon IPC is the
+    // KeepAlive can be relaunched right after a SIGTERM. Daemon IPC is the
     // only authority on whether the requested transition happened, so every
     // lifecycle verb — not just restart — crosses that boundary (#147/#154).
     let verified_running = match action {

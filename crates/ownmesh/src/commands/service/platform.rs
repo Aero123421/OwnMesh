@@ -617,8 +617,8 @@ impl<'a, R: ProcessRunner> ServiceManager<'a, R> {
         }
         #[cfg(target_os = "macos")]
         {
-            // The shipped LaunchAgent sets KeepAlive=true, so signalling the
-            // process is not a stop: launchd relaunches it immediately. The
+            // The shipped LaunchAgent relaunches after a failed exit, so a
+            // signal is not a reliable stop: launchd may relaunch it. The
             // job must be booted out of the user domain, which both stops the
             // process and prevents the relaunch (#147). The descriptor stays on
             // disk, so `start` can bootstrap it again.
