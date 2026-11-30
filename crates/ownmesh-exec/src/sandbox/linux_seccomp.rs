@@ -198,7 +198,15 @@ pub(crate) fn host_seccomp_available() -> bool {
         return false;
     }
     // SAFETY: PR_GET_SECCOMP takes no pointers and only reports the mode.
-    let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+    let mode = unsafe {
+        libc::prctl(
+            libc::PR_GET_SECCOMP,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     mode >= 0
 }
 
@@ -215,8 +223,8 @@ pub(crate) fn load_in_child(filter: &[libc::sock_filter]) -> std::io::Result<()>
     let rc = unsafe {
         libc::syscall(
             libc::SYS_seccomp,
-            libc::SECCOMP_SET_MODE_FILTER,
-            0_u32,
+            libc::c_ulong::from(libc::SECCOMP_SET_MODE_FILTER),
+            0 as libc::c_ulong,
             std::ptr::addr_of!(program),
         )
     };

@@ -134,9 +134,10 @@ mod live {
             .collect()
     }
 
-    fn assert_confined(probes: &BTreeMap<String, String>) {
+    fn assert_confined(probes: &BTreeMap<String, String>, workspace_writable: bool) {
         let eacces = EACCES;
-        assert_eq!(probes["ws_write"], "ok", "{probes:?}");
+        let ws_write = if workspace_writable { "ok" } else { eacces };
+        assert_eq!(probes["ws_write"], ws_write, "{probes:?}");
         assert_eq!(probes["ws_read"], "ok", "{probes:?}");
         assert_eq!(probes["tmp_write"], "ok", "{probes:?}");
         assert_eq!(
@@ -156,9 +157,10 @@ mod live {
         );
     }
 
-    fn profile(fixture: &Fixture) -> SandboxProfile {
+    fn profile(fixture: &Fixture, workspace_writable: bool) -> SandboxProfile {
         let mut profile = SandboxProfile::workspace(&fixture.workspace);
         profile.read_exec_paths.push(fixture.helper.clone());
+        profile.workspace_writable = workspace_writable;
         profile
     }
 
@@ -177,15 +179,30 @@ mod live {
     async fn landlock_and_seccomp_confine_an_ordinary_launch() {
         let fixture = fixture();
         let capabilities = probe_host_sandbox();
-        let req = request(&fixture, &fixture.helper, Some(profile(&fixture)));
+        let req = request(&fixture, &fixture.helper, Some(profile(&fixture, true)));
         let result = run_command(&req, None).await;
         if !capabilities.can_enforce() {
             let error = result.expect_err("unenforceable sandbox must fail closed");
             assert!(error.to_string().contains("sandbox required"), "{error}");
             return;
         }
-        assert_confined(&probes(&result.unwrap()));
+        assert_confined(&probes(&result.unwrap()), true);
         assert!(fixture.workspace.join("out.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn read_only_workspace_denies_writes_but_keeps_private_tmp_writable() {
+        let fixture = fixture();
+        let capabilities = probe_host_sandbox();
+        let req = request(&fixture, &fixture.helper, Some(profile(&fixture, false)));
+        let result = run_command(&req, None).await;
+        if !capabilities.can_enforce() {
+            assert!(result.is_err(), "unenforceable sandbox must fail closed");
+            return;
+        }
+        // ws_write == EACCES, ws_read/tmp_write == ok (asserted inside).
+        assert_confined(&probes(&result.unwrap()), false);
+        assert!(!fixture.workspace.join("out.txt").exists());
     }
 
     #[tokio::test]
@@ -195,7 +212,8 @@ mod live {
         let pin = pin_executable(&fixture.helper, CommandKind::Structured).unwrap();
         let prepared = prepare_executable(&fixture.helper, &pin, &pin, None).unwrap();
         // The prepared image is a sealed memfd: the on-disk helper path is not
-        // granted, proving execution does not depend on a path rule.
+        // granted, proving execution does not depend on a path rule. The
+        // default profile leaves the workspace read-only.
         let req = request(
             &fixture,
             &fixture.helper,
@@ -206,7 +224,7 @@ mod live {
             assert!(result.is_err(), "unenforceable sandbox must fail closed");
             return;
         }
-        assert_confined(&probes(&result.unwrap()));
+        assert_confined(&probes(&result.unwrap()), false);
     }
 
     #[tokio::test]

@@ -396,8 +396,8 @@ pub fn preset_document(preset: AccessPreset) -> PolicyDocument {
         AccessPreset::Developer => PolicyDocument {
             preset,
             note: Some(
-                "Developer: vetted inspection/verification commands auto-run only inside an \
-enforced OS sandbox; every other command asks"
+                "Developer: vetted read-only inspection commands auto-run only inside an \
+enforced read-only OS sandbox; every other command asks"
                     .into(),
             ),
             rules: vec![

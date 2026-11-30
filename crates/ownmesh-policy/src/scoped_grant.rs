@@ -10,7 +10,8 @@
 //! - never for elevated operations, credential-like (sensitive) locations,
 //!   execution-trap writes, or `command.run_unsandboxed`;
 //! - lifetime is clamped to [`MAX_SCOPED_GRANT_TTL_SECS`] (4 hours);
-//! - path scopes never cover `command.*` and are bound to one workspace.
+//! - path scopes never cover `command.*`, bind one concrete (non-wildcard)
+//!   filesystem capability, and are bound to one workspace.
 
 use crate::{
     canonical_bounded_tool, capability_match, evaluate, facts_bounded_tool,
@@ -149,6 +150,9 @@ impl ScopedGrant {
                     || temporary_grant_requires_operation_binding(capability)
                 {
                     return Err("path scope grants cover filesystem capabilities only".into());
+                }
+                if capability.contains('*') {
+                    return Err("path scope grants bind one concrete capability".into());
                 }
                 if !canonical_workspace(workspace_id) {
                     return Err("path scope workspace must be a canonical ws_... id".into());

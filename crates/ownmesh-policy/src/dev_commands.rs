@@ -1,17 +1,26 @@
 //! Vetted developer commands for the Developer preset.
 //!
-//! [`is_safe_dev_command`] recognizes structured argv that only inspects or
-//! verifies a workspace (`git status`, `cargo check`, `rg`, `ls`, ...). The
-//! resulting [`TAG_SAFE_DEV_COMMAND`] is a server-computed machine fact; it
-//! never authorizes anything alone. The Developer preset auto-allows a tagged
-//! command only when the daemon also attaches an enforceable OS sandbox and
-//! tags [`TAG_SANDBOX_ENFORCED`], because verification tools such as
-//! `cargo test` still execute workspace code (build scripts, tests).
+//! [`is_safe_dev_command`] recognizes structured argv that only inspects
+//! workspace metadata (`git status`, metadata-only `git log`, `ls`, `stat`,
+//! ...) or reads explicitly named files (`cat`). The resulting
+//! [`TAG_SAFE_DEV_COMMAND`] is a server-computed machine fact; it never
+//! authorizes anything alone. The Developer preset auto-allows a tagged
+//! command only when the daemon also attaches an enforceable read-only OS
+//! sandbox and tags [`TAG_SANDBOX_ENFORCED`].
 //!
-//! Classification is deliberately narrow and fails closed: bare program names
-//! only (a path could name a workspace payload), no interpreters or shells, no
-//! global options before a subcommand, no code-execution, pager, output, or
-//! config-relocation flags, and no argument that names an execution trap.
+//! Auto-run must not bypass the Developer preset's sensitive-read and
+//! execution-trap guards, so the set deliberately excludes recursive or
+//! bulk content dumpers (`rg`, `grep`, `diff`, `git diff`/`show`/`blame`,
+//! `git log -p`), whose output cannot be screened per file, and every tool
+//! that executes workspace-controlled code or config (`cargo check`/`test`/
+//! `clippy` run build scripts and proc-macros; any `cargo` honors a workspace
+//! `.cargo/config.toml`).
+//!
+//! Classification fails closed: bare program names only (a path could name a
+//! workspace payload), no interpreters or shells, no global options before a
+//! subcommand, exact-match flag allowlists for git subcommands that can print
+//! file contents (git accepts abbreviated long options such as `--verb`), and
+//! no argument that names an execution trap.
 
 use crate::is_execution_trap_path;
 
@@ -22,21 +31,12 @@ pub const TAG_SAFE_DEV_COMMAND: &str = "safe_dev_command";
 /// can enforce (launch fails closed otherwise).
 pub const TAG_SANDBOX_ENFORCED: &str = "sandbox_enforced";
 
-/// Read-only tools whose argv cannot execute code or write files.
-const PLAIN_TOOLS: &[&str] = &[
-    "ls", "cat", "head", "tail", "wc", "pwd", "stat", "du", "grep", "diff",
-];
-const GIT_SUBCOMMANDS: &[&str] = &[
-    "status",
-    "diff",
-    "log",
-    "show",
-    "rev-parse",
-    "ls-files",
-    "blame",
-    "shortlog",
-    "describe",
-];
+/// Metadata tools plus `cat`, whose explicit operands the daemon screens for
+/// credential-like names before it lifts the command.
+const PLAIN_TOOLS: &[&str] = &["ls", "cat", "wc", "pwd", "stat", "du"];
+/// Git subcommands that print no file contents for any argument (paired with
+/// [`GIT_REJECTED_FLAGS`]).
+const GIT_METADATA_SUBCOMMANDS: &[&str] = &["rev-parse", "ls-files", "shortlog", "describe"];
 const GIT_REJECTED_FLAGS: &[&str] = &[
     "--output",
     "--ext-diff",
@@ -49,13 +49,96 @@ const GIT_REJECTED_FLAGS: &[&str] = &[
     "--open-files-in-pager",
     "--config-env",
 ];
-const CARGO_SUBCOMMANDS: &[&str] = &["check", "test", "clippy", "tree", "metadata"];
-const CARGO_REJECTED_FLAGS: &[&str] = &["--config", "--fix", "-Z"];
-const RG_REJECTED_FLAGS: &[&str] = &["--pre", "--pre-glob", "--search-zip", "--hostname-bin"];
+/// `git status` options; `-v`/`--verbose` (and abbreviations) print diffs.
+const GIT_STATUS_FLAGS: &[&str] = &[
+    "-s",
+    "-b",
+    "-z",
+    "-u",
+    "-uno",
+    "-unormal",
+    "-uall",
+    "-sb",
+    "--short",
+    "--branch",
+    "--long",
+    "--porcelain",
+    "--untracked-files",
+    "--ignored",
+    "--ignore-submodules",
+    "--show-stash",
+    "--ahead-behind",
+    "--no-ahead-behind",
+    "--renames",
+    "--no-renames",
+    "--column",
+    "--no-column",
+];
+/// `git log` options that select or format commits without printing patches,
+/// diffstats, or pickaxe (`-S`/`-G`) content matches.
+const GIT_LOG_FLAGS: &[&str] = &[
+    "-n",
+    "--oneline",
+    "--graph",
+    "--decorate",
+    "--no-decorate",
+    "--all",
+    "--branches",
+    "--tags",
+    "--remotes",
+    "--abbrev-commit",
+    "--no-abbrev-commit",
+    "--reverse",
+    "--first-parent",
+    "--no-merges",
+    "--merges",
+    "--name-only",
+    "--name-status",
+    "--follow",
+    "--topo-order",
+    "--date-order",
+    "--relative-date",
+    "--no-color",
+    "--max-count",
+    "--skip",
+    "--since",
+    "--until",
+    "--after",
+    "--before",
+    "--author",
+    "--committer",
+    "--grep",
+    "--format",
+    "--pretty",
+    "--date",
+];
+/// Listing-only `git branch` options (no positionals: they create branches).
+const GIT_BRANCH_FLAGS: &[&str] = &[
+    "-a",
+    "-r",
+    "-v",
+    "-vv",
+    "-l",
+    "--list",
+    "--all",
+    "--remotes",
+    "--verbose",
+    "--show-current",
+    "--no-color",
+    "--sort",
+    "--format",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "--column",
+    "--no-column",
+];
 /// Flags rejected for every tool (`-c`/`-e` code evaluation and exec hooks).
 const UNIVERSAL_REJECTED: &[&str] = &["-c", "-e", "--eval", "--exec", "-exec", "--execute"];
 
-/// True when `program args…` is a vetted inspection/verification command.
+/// True when `program args…` is a vetted read-only inspection command.
 #[must_use]
 pub fn is_safe_dev_command(program: &str, args: &[String]) -> bool {
     if program.is_empty() || program.contains(['/', '\\']) {
@@ -67,11 +150,7 @@ pub fn is_safe_dev_command(program: &str, args: &[String]) -> bool {
         return false;
     }
     match name {
-        "git" => subcommand_is_safe(args, GIT_SUBCOMMANDS, GIT_REJECTED_FLAGS),
-        "cargo" => subcommand_is_safe(args, CARGO_SUBCOMMANDS, CARGO_REJECTED_FLAGS),
-        "rg" => !args
-            .iter()
-            .any(|arg| has_flag(arg, RG_REJECTED_FLAGS) || short_bundle_contains(arg, 'z')),
+        "git" => git_is_safe(args),
         _ => PLAIN_TOOLS.contains(&name),
     }
 }
@@ -85,13 +164,56 @@ fn rejected_anywhere(arg: &str) -> bool {
 }
 
 /// The first argument must be an allowlisted subcommand (so global options
-/// such as `git -c`, `git -C`, or `cargo +toolchain` are refused) and no later
-/// argument may carry a rejected flag.
-fn subcommand_is_safe(args: &[String], subcommands: &[&str], rejected: &[&str]) -> bool {
+/// such as `git -c`, `git -C`, or `--git-dir` are refused).
+fn git_is_safe(args: &[String]) -> bool {
     let Some((subcommand, rest)) = args.split_first() else {
         return false;
     };
-    subcommands.contains(&subcommand.as_str()) && !rest.iter().any(|arg| has_flag(arg, rejected))
+    if rest.iter().any(|arg| has_flag(arg, GIT_REJECTED_FLAGS)) {
+        return false;
+    }
+    match subcommand.as_str() {
+        "status" => options_allowed(rest, GIT_STATUS_FLAGS, true),
+        "log" => options_allowed(rest, GIT_LOG_FLAGS, true),
+        "branch" => options_allowed(rest, GIT_BRANCH_FLAGS, false),
+        other => GIT_METADATA_SUBCOMMANDS.contains(&other),
+    }
+}
+
+/// Every option before `--` must be exactly an allowlisted flag, `--flag=value`,
+/// `-n<count>`, or `-<count>`. Non-option operands (revisions, pathspecs,
+/// option values) are accepted only when `operands` is set.
+fn options_allowed(args: &[String], allowed: &[&str], operands: bool) -> bool {
+    let mut args = args.iter();
+    for arg in args.by_ref() {
+        if arg == "--" {
+            return operands;
+        }
+        let ok = if arg.starts_with('-') {
+            allowed.iter().any(|flag| {
+                arg == flag
+                    || (flag.starts_with("--")
+                        && arg
+                            .strip_prefix(flag)
+                            .is_some_and(|rest| rest.starts_with('=')))
+            }) || (allowed.contains(&"-n") && is_count_flag(arg))
+        } else {
+            operands
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// `-n<digits>` or `-<digits>` (commit count limits).
+fn is_count_flag(arg: &str) -> bool {
+    let digits = arg
+        .strip_prefix("-n")
+        .or_else(|| arg.strip_prefix('-'))
+        .unwrap_or_default();
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// `arg` is `flag`, `flag=value`, or (for short flags) `flagvalue`.
@@ -104,11 +226,6 @@ fn has_flag(arg: &str, flags: &[&str]) -> bool {
     })
 }
 
-fn short_bundle_contains(arg: &str, letter: char) -> bool {
-    arg.strip_prefix('-')
-        .is_some_and(|rest| !rest.starts_with('-') && rest.contains(letter))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,26 +236,72 @@ mod tests {
     }
 
     #[test]
-    fn inspection_and_verification_commands_are_tagged() {
+    fn metadata_inspection_commands_are_tagged() {
         assert!(safe("git", &["status"]));
-        assert!(safe("git", &["diff", "--stat", "HEAD~1"]));
+        assert!(safe("git", &["status", "--porcelain=v2", "-b"]));
         assert!(safe("git", &["log", "--oneline", "-n", "5"]));
-        assert!(safe("cargo", &["check", "--all-targets"]));
-        assert!(safe(
-            "cargo",
-            &["test", "-p", "ownmesh-policy", "--", "--nocapture"]
-        ));
-        assert!(safe("rg", &["-n", "TODO", "src"]));
+        assert!(safe("git", &["log", "-n5", "--format=%H %s", "main"]));
+        assert!(safe("git", &["log", "-20", "--name-status", "--", "src"]));
+        assert!(safe("git", &["rev-parse", "--show-toplevel"]));
+        assert!(safe("git", &["ls-files"]));
+        assert!(safe("git", &["shortlog", "-sn"]));
+        assert!(safe("git", &["describe", "--tags"]));
+        assert!(safe("git", &["branch", "-a", "--sort=-committerdate"]));
         assert!(safe("ls", &["-la"]));
+        assert!(safe("pwd", &[]));
+        assert!(safe("stat", &["Cargo.toml"]));
+        assert!(safe("wc", &["-l", "README.md"]));
+        assert!(safe("du", &["-sh", "."]));
         assert!(safe("cat", &["README.md"]));
         assert!(safe("GIT.EXE", &["status"]));
+    }
+
+    #[test]
+    fn content_dumpers_and_workspace_code_runners_are_not_tagged() {
+        for (program, args) in [
+            ("rg", &["-n", "TODO", "src"][..]),
+            ("grep", &["-r", "TODO", "."]),
+            ("diff", &["a", "b"]),
+            ("head", &["README.md"]),
+            ("tail", &["README.md"]),
+            ("git", &["diff"]),
+            ("git", &["diff", "--stat"]),
+            ("git", &["show", "HEAD"]),
+            ("git", &["blame", "src/lib.rs"]),
+            ("git", &["log", "-p"]),
+            ("git", &["log", "--patch"]),
+            ("git", &["log", "-u"]),
+            ("git", &["log", "-U3"]),
+            ("git", &["log", "--stat"]),
+            ("git", &["log", "-Ssecret"]),
+            ("git", &["log", "-G", "token"]),
+            ("git", &["log", "--pickaxe-all", "-Sx"]),
+            ("git", &["log", "-L", "1,5:src/lib.rs"]),
+            ("git", &["log", "--word-diff"]),
+            ("git", &["log", "--cc"]),
+            ("git", &["log", "--patch-with-stat"]),
+            ("git", &["status", "-v"]),
+            ("git", &["status", "--verbose"]),
+            ("git", &["status", "--verb"]),
+            ("git", &["status", "-sv"]),
+            ("git", &["branch", "new-branch"]),
+            ("git", &["branch", "-D", "main"]),
+            ("git", &["branch", "--edit-description"]),
+            ("cargo", &["check"]),
+            ("cargo", &["test"]),
+            ("cargo", &["clippy"]),
+            ("cargo", &["tree"]),
+            ("cargo", &["metadata"]),
+        ] {
+            assert!(!safe(program, args), "{program} {args:?} must ask");
+        }
     }
 
     #[test]
     fn evaluation_flags_interpreters_and_shells_are_rejected() {
         assert!(!safe("git", &["-c", "core.pager=sh", "log"]));
         assert!(!safe("git", &["log", "-c"]));
-        assert!(!safe("rg", &["-e", "pattern"]));
+        assert!(!safe("cat", &["-e", "README.md"]));
         for interpreter in [
             "python3", "node", "sh", "bash", "perl", "ruby", "pwsh", "cmd",
         ] {
@@ -156,21 +319,11 @@ mod tests {
         assert!(!safe("git", &["-C", "/elsewhere", "status"]));
         assert!(!safe("git", &["--git-dir=/x", "status"]));
         assert!(!safe("git", &["--exec-path=/tmp", "status"]));
-        assert!(!safe("git", &["diff", "--ext-diff"]));
-        assert!(!safe("git", &["diff", "--output=out.patch"]));
+        assert!(!safe("git", &["log", "--ext-diff"]));
+        assert!(!safe("git", &["log", "--output=out.patch"]));
         assert!(!safe("git", &["log", "--textconv"]));
+        assert!(!safe("git", &["ls-files", "--output=x"]));
         assert!(!safe("git", &[]));
-        assert!(!safe("cargo", &["+nightly", "check"]));
-        assert!(!safe(
-            "cargo",
-            &["check", "--config", "build.rustc-wrapper='x'"]
-        ));
-        assert!(!safe("cargo", &["check", "-Zunstable-options"]));
-        assert!(!safe("cargo", &["clippy", "--fix"]));
-        assert!(!safe("rg", &["--pre", "cat", "x"]));
-        assert!(!safe("rg", &["--pre=cat", "x"]));
-        assert!(!safe("rg", &["-iz", "x"]));
-        assert!(!safe("rg", &["--hostname-bin", "/bin/sh", "x"]));
     }
 
     #[test]
@@ -180,7 +333,7 @@ mod tests {
         assert!(!safe("bin\\git.exe", &["status"]));
         assert!(!safe("", &[]));
         assert!(!safe("cat", &[".git/hooks/pre-commit"]));
-        assert!(!safe("git", &["diff", "--", ".vscode/settings.json"]));
+        assert!(!safe("git", &["log", "--", ".vscode/settings.json"]));
         assert!(!safe("cat", &["Makefile"]));
         assert!(!safe("cat", &["a\0b"]));
     }

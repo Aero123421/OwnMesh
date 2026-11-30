@@ -109,6 +109,16 @@ pub(crate) const fn file_only(abi: u32) -> u64 {
     handled_fs(abi) & (FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV)
 }
 
+/// Rights on the workspace root: read-only unless the profile opts into
+/// writes (writes otherwise land only in the private `TMPDIR`).
+const fn workspace_rights(profile: &SandboxProfile, abi: u32) -> u64 {
+    if profile.workspace_writable {
+        handled_fs(abi)
+    } else {
+        (FS_READ_FILE | FS_READ_DIR) & handled_fs(abi)
+    }
+}
+
 const fn read_exec() -> u64 {
     FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
 }
@@ -141,8 +151,8 @@ pub(crate) fn abi_version() -> Option<u32> {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             std::ptr::null::<RulesetAttr>(),
-            0_usize,
-            CREATE_RULESET_VERSION,
+            0 as libc::size_t,
+            libc::c_ulong::from(CREATE_RULESET_VERSION),
         )
     };
     u32::try_from(abi).ok().filter(|abi| *abi >= 1)
@@ -158,10 +168,10 @@ fn add_path_rule(ruleset: RawFd, fd: RawFd, allowed: u64) -> std::io::Result<()>
     let rc = unsafe {
         libc::syscall(
             libc::SYS_landlock_add_rule,
-            ruleset,
-            RULE_PATH_BENEATH,
+            libc::c_long::from(ruleset),
+            libc::c_ulong::from(RULE_PATH_BENEATH),
             std::ptr::addr_of!(attr),
-            0_u32,
+            0 as libc::c_ulong,
         )
     };
     if rc == 0 {
@@ -222,7 +232,7 @@ impl ChildSandbox {
                 libc::SYS_landlock_create_ruleset,
                 std::ptr::addr_of!(attr),
                 size,
-                0_u32,
+                0 as libc::c_ulong,
             )
         };
         let raw = RawFd::try_from(raw).map_err(|_| std::io::Error::last_os_error())?;
@@ -240,7 +250,12 @@ impl ChildSandbox {
         for (path, rights) in grants(profile) {
             sandbox.grant(&path, rights, abi, true)?;
         }
-        sandbox.grant(&profile.workspace_root, handled_fs(abi), abi, false)?;
+        sandbox.grant(
+            &profile.workspace_root,
+            workspace_rights(profile, abi),
+            abi,
+            false,
+        )?;
         sandbox.grant(tmp, handled_fs(abi), abi, false)?;
         if let NetworkPolicy::LoopbackProxy { port } = profile.network {
             let attr = NetPortAttr {
@@ -252,10 +267,10 @@ impl ChildSandbox {
             let rc = unsafe {
                 libc::syscall(
                     libc::SYS_landlock_add_rule,
-                    sandbox.ruleset.as_raw_fd(),
-                    RULE_NET_PORT,
+                    libc::c_long::from(sandbox.ruleset.as_raw_fd()),
+                    libc::c_ulong::from(RULE_NET_PORT),
                     std::ptr::addr_of!(attr),
-                    0_u32,
+                    0 as libc::c_ulong,
                 )
             };
             if rc != 0 {
@@ -265,12 +280,18 @@ impl ChildSandbox {
         Ok(sandbox)
     }
 
-    /// Add one allowlist rule. Optional paths that do not exist are skipped;
-    /// the workspace and private tmp are mandatory.
+    /// Add one allowlist rule. Optional paths that are missing or unreadable
+    /// are skipped; the workspace and private tmp are mandatory.
     fn grant(&self, path: &Path, rights: u64, abi: u32, optional: bool) -> ExecResult<()> {
         let fd = match open_path(path) {
             Ok(fd) => fd,
-            Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if optional
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+            {
                 return Ok(());
             }
             Err(error) => {
@@ -310,11 +331,29 @@ impl ChildSandbox {
             }
         }
         // SAFETY: prctl(PR_SET_NO_NEW_PRIVS) takes integer arguments only.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        // Variadic: every argument must be a full `unsigned long`, or the
+        // kernel may see garbage upper bits and reject the call.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: `ruleset` is a live Landlock ruleset descriptor; flags are 0.
-        if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0_u32) } != 0 {
+        if unsafe {
+            libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                libc::c_long::from(ruleset),
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: closes the child's inherited copy of the ruleset exactly once;
@@ -407,6 +446,20 @@ mod tests {
         }
         assert_eq!(file_only(1) & FS_TRUNCATE, 0);
         assert_ne!(file_only(5) & FS_IOCTL_DEV, 0);
+    }
+
+    #[test]
+    fn workspace_is_read_only_unless_the_profile_opts_into_writes() {
+        let mut profile = SandboxProfile::workspace("/srv/ws");
+        for abi in 1..=6 {
+            let rights = workspace_rights(&profile, abi);
+            assert_eq!(rights, FS_READ_FILE | FS_READ_DIR, "abi {abi}");
+            assert_eq!(rights & (FS_WRITE_FILE | FS_EXECUTE | FS_TRUNCATE), 0);
+        }
+        profile.workspace_writable = true;
+        for abi in 1..=6 {
+            assert_eq!(workspace_rights(&profile, abi), handled_fs(abi));
+        }
     }
 
     #[test]

@@ -3649,12 +3649,10 @@ path or install the tool so detection and execution agree",
             .iter()
             .flat_map(|(invocation, backing)| [invocation.as_path(), backing.as_path()])
             .collect();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let protected: Vec<&Path> = home
-            .iter()
-            .map(PathBuf::as_path)
-            .chain([self.paths.state_dir.as_path()])
-            .collect();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let protected = runtime_sandbox::ProtectedTrees::new(&self.paths, home.as_deref());
         let candidate = runtime_sandbox::ExecCandidate {
             kind,
             requested_program: &requested_program,
@@ -3662,6 +3660,7 @@ path or install the tool so detection and execution agree",
             elevated: p.elevated,
             executables: &executables,
             workspace_root: workspace_root.as_deref(),
+            has_caller_env: !p.env.is_empty(),
             protected: &protected,
         };
         let admission = runtime_sandbox::exec_admission(
