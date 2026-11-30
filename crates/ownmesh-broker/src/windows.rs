@@ -1,16 +1,13 @@
 //! Windows-specific privileged-broker daemon trust boundary.
 //!
-//! This module intentionally contains no process spawn or pipe accept loop.
-//! It turns a root/Admin-custodied installation record plus kernel-attested
-//! named-pipe facts into an authorization decision.  The later pipe handler
-//! must call [`WindowsTrustedDaemon::authorize_peer`] immediately after its
-//! first frame and again immediately before staging/spawning an action.
+//! The broker authorizes against an Admin-custodied installation record and
+//! kernel-attested named-pipe facts. Process creation is delegated to the Job runner.
 
 use ownmesh_broker_client::{
     operation_facts_digest, parse_broker_wire_intent_v2, verify_cancel_intent_v2_message_auth,
     verify_capability_v2, verify_execute_intent_v2_message_auth, BrokerRequestV2, BrokerResponseV2,
-    BrokerSecret, BrokerWireIntentV2, CapabilitySigningKey, CapabilityTokenV2, CapabilityVerifyKey,
-    PeerProcessBindV2, MAX_BROKER_REQUEST_BYTES,
+    BrokerSecret, BrokerWireIntentV2, CancelIntentV2, CapabilitySigningKey, CapabilityTokenV2,
+    CapabilityVerifyKey, PeerProcessBindV2, MAX_BROKER_REQUEST_BYTES,
 };
 use ownmesh_ipc::{windows_running_service_facts, WindowsPipePeerFacts};
 use serde::{Deserialize, Serialize};
@@ -117,25 +114,23 @@ impl WindowsReplayLedger for crate::ReplayLedger {
 pub trait WindowsBrokerRunner: Send + Sync {
     fn run(&self, request: &BrokerRequestV2) -> BrokerResponseV2;
 
-    /// Signal a matching in-flight request. Implementations must bind both
-    /// identifiers; a cancellation for another operation must never tear down
-    /// the wrong elevated tree.
+    /// Cancel an execution identified by the service itself (e.g. on disconnect).
     fn cancel(&self, _request_id: &str, _nonce: &str) -> bool {
         false
     }
 
-    /// Fence every in-flight request before the hosting SCM service exits.
-    /// Production runners must make a later `run` observe this fence too, so
-    /// a request which was accepted just as shutdown began cannot create an
-    /// orphaned privileged process tree.
+    /// Cancel only if every wire target field and the OS peer match.
+    fn cancel_intent(&self, _intent: &CancelIntentV2, _peer: &PeerProcessBindV2) -> bool {
+        false
+    }
+
+    /// Fence current and subsequent executions during SCM shutdown.
     fn cancel_all(&self) -> usize {
         0
     }
 }
 
-/// Dedicated Windows v2 data-plane handler. It is intentionally not reachable
-/// from `run_broker` yet: elevated lifecycle must first prove the DACL custody
-/// of its trust record, replay ledger, key material, and staged executable.
+/// Windows data plane, entered only after the SCM lifecycle verifies custody.
 pub struct WindowsProductionBrokerServer<A, L, R> {
     listener: ownmesh_ipc::LocalListener,
     authorizer: Arc<A>,
@@ -275,6 +270,8 @@ where
                 BrokerWireIntentV2::Cancel(cancel) => {
                     verify_cancel_intent_v2_message_auth(&self.secret, &cancel, crate::now_unix())
                         .map_err(|error| error.to_string())?;
+                    self.authorizer.reauthorize_before_spawn(&peer)?;
+                    let peer_bind = windows_peer_bind(&peer)?;
                     let request = BrokerRequestV2 {
                         protocol_version: cancel.protocol_version,
                         request_id: cancel.request_id.clone(),
@@ -313,20 +310,20 @@ where
                         .lock()
                         .map_err(|_| "Windows replay ledger lock poisoned".to_string())?
                         .mark_spawned(&request.nonce, &digest)?;
-                    let cancelled = self
-                        .runner
-                        .cancel(&cancel.target_request_id, &cancel.target_nonce);
+                    let cancelled = self.runner.cancel_intent(&cancel, &peer_bind);
                     self.ledger
                         .lock()
                         .map_err(|_| "Windows replay ledger lock poisoned".to_string())?
                         .complete(&request.nonce, &digest)?;
                     Ok(BrokerResponseV2 {
                         request_id: cancel.request_id,
-                        ok: true,
+                        ok: cancelled,
                         exit_code: None,
                         stdout: String::new(),
                         stderr: String::new(),
-                        error: None,
+                        error: (!cancelled).then(|| {
+                            "cancel target or OS peer did not match an active execution".into()
+                        }),
                         timed_out: false,
                         cancelled,
                         truncated: false,

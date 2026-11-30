@@ -554,24 +554,24 @@ pub fn check_unix_peer(stream: &tokio::net::UnixStream) -> Result<PeerCheck, Str
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn authorize_unix_peer(
-    stream: &tokio::net::UnixStream,
+    stream: &impl std::os::fd::AsFd,
     policy: &TrustedPeerPolicy,
 ) -> Result<AuthorizedPeer, String> {
     #[cfg(target_os = "macos")]
     {
         let facts =
             ownmesh_ipc::macos_unix_peer_facts(stream).map_err(|error| error.to_string())?;
-        return policy.authorize_macos_socket_peer(&facts);
+        policy.authorize_macos_socket_peer(&facts)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let check = check_unix_peer(stream)?;
-        let socket_peer = check.peer_bind();
-        let authorized = policy.authorize_process(socket_peer.pid)?;
-        if authorized.peer_bind() != &socket_peer {
-            return Err("socket peer identity changed during authorization (fail-closed)".into());
+        let cred = rustix::net::sockopt::socket_peercred(stream)
+            .map_err(|error| format!("SO_PEERCRED failed (fail-closed): {error}"))?;
+        let authorized = policy.authorize_process(cred.pid.as_raw_pid())?;
+        if authorized.peer_bind().uid != cred.uid.as_raw() {
+            return Err("socket peer UID changed during authorization (fail-closed)".into());
         }
         Ok(authorized)
     }

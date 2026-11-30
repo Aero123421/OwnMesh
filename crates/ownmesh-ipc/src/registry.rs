@@ -21,6 +21,11 @@
 //! a convenience for cooperative clients, not a security boundary: arbitrary
 //! malware running as the same OS user can read and reuse it.
 
+#[cfg(target_os = "macos")]
+mod macos_alias;
+
+#[cfg(target_os = "macos")]
+use self::macos_alias::is_trusted_macos_alias;
 use crate::auth::{
     canonicalize_principal_key, constant_time_eq, generate_token, normalize_principal_part,
     RedactedSecret,
@@ -28,6 +33,7 @@ use crate::auth::{
 use crate::error::{IpcError, IpcResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -124,10 +130,51 @@ struct RegistryEntrySer {
 pub(crate) struct CredentialRegistry {
     path: PathBuf,
     entries: Vec<RegistryEntry>,
+    index: EntryIndex,
     /// Held for this registry's lifetime; prevents parent replacement on Windows.
     _custody: StateCustody,
     /// Held for this registry's lifetime; prevents any second registry writer.
     _lock: RegistryFileLock,
+}
+
+#[derive(Debug, Default)]
+struct EntryIndex {
+    ids: HashMap<String, usize>,
+    verifiers: HashMap<VerifierKey, usize>,
+}
+
+// Index the one-way SHA-256 verifier, never the presented bearer secret.
+#[derive(PartialEq, Eq, Hash)]
+struct VerifierKey(String);
+
+impl std::fmt::Debug for VerifierKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl EntryIndex {
+    fn build(entries: &[RegistryEntry]) -> IpcResult<Self> {
+        let mut index = Self::default();
+        for (i, entry) in entries.iter().enumerate() {
+            if index.ids.insert(entry.client_id.clone(), i).is_some() {
+                return Err(IpcError::Protocol(
+                    "credential registry contains duplicate client ids".into(),
+                ));
+            }
+            if !entry.revoked
+                && index
+                    .verifiers
+                    .insert(VerifierKey(entry.verifier.expose().to_owned()), i)
+                    .is_some()
+            {
+                return Err(IpcError::Protocol(
+                    "credential registry contains duplicate active secrets".into(),
+                ));
+            }
+        }
+        Ok(index)
+    }
 }
 
 #[derive(Debug)]
@@ -328,6 +375,7 @@ impl CredentialRegistry {
         let mut reg = Self {
             path,
             entries: Vec::new(),
+            index: EntryIndex::default(),
             _custody: custody,
             _lock: lock,
         };
@@ -356,9 +404,11 @@ impl CredentialRegistry {
     #[must_use]
     pub(crate) fn active_entry(&self, client_id: &str) -> Option<&RegistryEntry> {
         let client_id = canonicalize_principal_key(client_id);
-        self.entries
-            .iter()
-            .find(|entry| entry.client_id == client_id && !entry.revoked)
+        self.index
+            .ids
+            .get(&client_id)
+            .map(|&i| &self.entries[i])
+            .filter(|e| !e.revoked)
     }
 
     /// Re-read from disk, replacing in-memory state.
@@ -370,6 +420,7 @@ impl CredentialRegistry {
         reject_symlink_or_reparse_if_present(&self.path)?;
         if !self.path.exists() {
             self.entries.clear();
+            self.index = EntryIndex::default();
             return Ok(());
         }
         // Ownership + regular-file type are validated on the opened handle before
@@ -425,23 +476,6 @@ impl CredentialRegistry {
                     "active credential '{client_id}' has an invalid verifier"
                 )));
             }
-            if loaded
-                .iter()
-                .any(|entry: &RegistryEntry| entry.client_id == client_id)
-            {
-                return Err(IpcError::Protocol(format!(
-                    "credential registry contains duplicate client id '{client_id}'"
-                )));
-            }
-            if !serialized.revoked
-                && loaded
-                    .iter()
-                    .any(|entry: &RegistryEntry| !entry.revoked && entry.verifier_matches(verifier))
-            {
-                return Err(IpcError::Protocol(
-                    "credential registry contains duplicate active secrets".into(),
-                ));
-            }
             loaded.push(RegistryEntry {
                 client_id,
                 principal_key,
@@ -452,7 +486,28 @@ impl CredentialRegistry {
                 revoked: serialized.revoked,
             });
         }
+        self.index = EntryIndex::build(&loaded)?;
         self.entries = loaded;
+        Ok(())
+    }
+
+    fn persist_mutation(&mut self, snapshot: Vec<RegistryEntry>) -> IpcResult<()> {
+        let index = match EntryIndex::build(&self.entries) {
+            Ok(index) => index,
+            Err(err) => {
+                self.entries = snapshot;
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.persist() {
+            // A post-replacement error can leave the commit visible. Reconcile
+            // the entries and indexes together before serving another lookup.
+            if self.reload().is_err() {
+                self.entries = snapshot;
+            }
+            return Err(err);
+        }
+        self.index = index;
         Ok(())
     }
 
@@ -483,44 +538,33 @@ impl CredentialRegistry {
                 "credential bound OS user must be non-empty".into(),
             ));
         }
-        if self
-            .entries
-            .iter()
-            .any(|e| e.client_id == client_id && !e.revoked)
-        {
+        let existing = self.index.ids.get(&client_id).copied();
+        if existing.is_some_and(|i| !self.entries[i].revoked) {
             return Err(IpcError::Unauthorized(format!(
                 "client credential '{client_id}' already provisioned"
             )));
         }
-        let generation = self
-            .entries
-            .iter()
-            .find(|entry| entry.client_id == client_id)
-            .map_or(Ok(initial_generation()), |entry| {
-                entry.generation.checked_add(1).ok_or_else(|| {
-                    IpcError::Protocol(format!("credential generation overflow for '{client_id}'"))
-                })
-            })?;
+        let generation = existing.map_or(Ok(initial_generation()), |i| {
+            self.entries[i].generation.checked_add(1).ok_or_else(|| {
+                IpcError::Protocol(format!("credential generation overflow for '{client_id}'"))
+            })
+        })?;
         let snapshot = self.entries.clone();
         // Replace a revoked tombstone while preserving a never-reused generation.
-        self.entries.retain(|e| e.client_id != client_id);
-        self.entries.push(RegistryEntry {
+        let entry = RegistryEntry {
             client_id,
             principal_key,
             bound_user_id,
             generation,
             verifier: RedactedSecret::new(credential_verifier(&secret)),
             revoked: false,
-        });
-        if let Err(err) = self.persist() {
-            // A post-replacement directory-fsync error means the commit may already
-            // be visible. Reconcile from disk; only use the snapshot if disk itself
-            // cannot be read.
-            if self.reload().is_err() {
-                self.entries = snapshot;
-            }
-            return Err(err);
+        };
+        if let Some(i) = existing {
+            self.entries[i] = entry;
+        } else {
+            self.entries.push(entry);
         }
+        self.persist_mutation(snapshot)?;
         Ok(secret)
     }
 
@@ -584,26 +628,23 @@ impl CredentialRegistry {
     /// Fails when the client is missing/revoked or persistence fails.
     pub(crate) fn rotate(&mut self, client_id: &str) -> IpcResult<String> {
         let client_id = canonicalize_principal_key(client_id);
-        let snapshot = self.entries.clone();
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.client_id == client_id && !e.revoked)
+        let &i = self
+            .index
+            .ids
+            .get(&client_id)
+            .filter(|&&i| !self.entries[i].revoked)
             .ok_or_else(|| {
                 IpcError::Unauthorized(format!("no active credential for client '{client_id}'"))
             })?;
+        let snapshot = self.entries.clone();
+        let entry = &mut self.entries[i];
         let generation = entry.generation.checked_add(1).ok_or_else(|| {
             IpcError::Protocol(format!("credential generation overflow for '{client_id}'"))
         })?;
         let secret = generate_token();
         entry.generation = generation;
         entry.verifier = RedactedSecret::new(credential_verifier(&secret));
-        if let Err(err) = self.persist() {
-            if self.reload().is_err() {
-                self.entries = snapshot;
-            }
-            return Err(err);
-        }
+        self.persist_mutation(snapshot)?;
         Ok(secret)
     }
 
@@ -614,32 +655,23 @@ impl CredentialRegistry {
     /// Fails when the client is missing or persistence fails.
     pub(crate) fn revoke(&mut self, client_id: &str) -> IpcResult<()> {
         let client_id = canonicalize_principal_key(client_id);
+        let &i = self.index.ids.get(&client_id).ok_or_else(|| {
+            IpcError::Unauthorized(format!("no credential for client '{client_id}'"))
+        })?;
         let snapshot = self.entries.clone();
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.client_id == client_id)
-            .ok_or_else(|| {
-                IpcError::Unauthorized(format!("no credential for client '{client_id}'"))
-            })?;
+        let entry = &mut self.entries[i];
         entry.revoked = true;
         // Drop verifier material so a revoked record cannot match by value.
         entry.verifier = RedactedSecret::new(String::new());
-        if let Err(err) = self.persist() {
-            if self.reload().is_err() {
-                self.entries = snapshot;
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.persist_mutation(snapshot)
     }
 
-    /// Look up a non-revoked entry by presented secret (constant-time scan).
-    ///
-    /// Does **not** use the secret as a [`std::collections::HashMap`] key.
+    /// Look up a non-revoked entry by the presented secret's verifier.
     #[must_use]
     pub(crate) fn find_by_secret(&self, presented: &str) -> Option<&RegistryEntry> {
-        find_entry_by_secret(&self.entries, presented)
+        let verifier = VerifierKey(credential_verifier(presented));
+        let entry = &self.entries[*self.index.verifiers.get(&verifier)?];
+        (!entry.revoked && entry.verifier_matches(&verifier.0)).then_some(entry)
     }
 
     /// Atomic durable write (`tmp` + `sync_all` + rename) with owner-only mode.
@@ -694,25 +726,6 @@ pub(crate) fn managed_principal(client_id: &str) -> String {
 
 fn credential_verifier(secret: &str) -> String {
     format!("{:x}", Sha256::digest(secret.as_bytes()))
-}
-
-/// Scan `entries` with constant-time verifier compares (no HashMap-by-secret).
-pub(crate) fn find_entry_by_secret<'a>(
-    entries: &'a [RegistryEntry],
-    presented: &str,
-) -> Option<&'a RegistryEntry> {
-    let presented_verifier = credential_verifier(presented);
-    let mut found: Option<&RegistryEntry> = None;
-    for entry in entries {
-        // Always compare so match position does not short-circuit the loop.
-        let matches = !entry.revoked
-            && !entry.verifier.expose().is_empty()
-            && entry.verifier_matches(&presented_verifier);
-        if matches {
-            found = Some(entry);
-        }
-    }
-    found
 }
 
 /// Read the fixed owner-file management credential.
@@ -1818,7 +1831,7 @@ fn current_process_user_sid_string() -> IpcResult<String> {
 /// on existing children when the parent DACL is replaced (a non-inheritable protected
 /// parent DACL would strip inherited child ACEs and deny access to `workspace/`, etc.).
 #[cfg(windows)]
-fn current_process_owner_only_sddl(directory: bool) -> IpcResult<String> {
+pub(crate) fn current_process_owner_only_sddl(directory: bool) -> IpcResult<String> {
     let sid = current_process_user_sid_string()?;
     if directory {
         Ok(format!("O:{sid}D:P(A;OICI;FA;;;{sid})\0"))
@@ -2564,10 +2577,8 @@ fn parent_custody_metadata(path: &Path) -> IpcResult<fs::Metadata> {
 #[cfg(target_os = "macos")]
 fn parent_custody_metadata(path: &Path) -> IpcResult<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() && is_trusted_macos_var_alias(path)? {
-        // Inspect the fixed system target rather than symlink mode bits. macOS
-        // spells temporary directories below /var even though /var itself is the
-        // root-controlled compatibility alias to /private/var.
+    if metadata.file_type().is_symlink() && is_trusted_macos_alias(path)? {
+        // Inspect the fixed system target rather than symlink mode bits.
         return Ok(fs::metadata(path)?);
     }
     Ok(metadata)
@@ -2606,7 +2617,7 @@ fn reject_symlink_or_reparse_if_present(path: &Path) -> IpcResult<()> {
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     };
     #[cfg(target_os = "macos")]
-    if is_link && is_trusted_macos_var_alias(path)? {
+    if is_link && is_trusted_macos_alias(path)? {
         return Ok(());
     }
     if is_link {
@@ -2616,29 +2627,6 @@ fn reject_symlink_or_reparse_if_present(path: &Path) -> IpcResult<()> {
         )));
     }
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn is_trusted_macos_var_alias(path: &Path) -> IpcResult<bool> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    if path != Path::new("/var") {
-        return Ok(false);
-    }
-    let link_target = fs::read_link(path)?;
-    if link_target != Path::new("private/var") && link_target != Path::new("/private/var") {
-        return Ok(false);
-    }
-    if fs::canonicalize(path)? != Path::new("/private/var") {
-        return Ok(false);
-    }
-    for trusted_directory in [Path::new("/private"), Path::new("/private/var")] {
-        let metadata = fs::symlink_metadata(trusted_directory)?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.permissions().mode() & 0o022 != 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -2974,14 +2962,14 @@ mod tests {
     }
 
     #[test]
-    fn find_by_secret_ignores_hashmap_style_direct_keying() {
-        // Ensure API surface is scan-based: wrong-length secrets do not panic.
+    fn verifier_index_rejects_invalid_secrets_without_exposing_verifiers() {
         let dir = tempdir().unwrap();
         let mut reg = CredentialRegistry::open(dir.path()).unwrap();
         let secret = reg.provision("a", "u").unwrap();
         assert!(reg.find_by_secret(&secret).is_some());
         assert!(reg.find_by_secret("short").is_none());
         assert!(reg.find_by_secret(&format!("{secret}x")).is_none());
+        assert!(!format!("{reg:?}").contains(&credential_verifier(&secret)));
     }
 
     #[test]
@@ -3041,7 +3029,8 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
-        assert!(is_trusted_macos_var_alias(Path::new("/var")).unwrap());
+        assert!(is_trusted_macos_alias(Path::new("/var")).unwrap());
+        assert!(is_trusted_macos_alias(Path::new("/tmp")).unwrap());
 
         let dir = tempdir().unwrap();
         let registry = CredentialRegistry::open(dir.path()).unwrap();

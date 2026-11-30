@@ -34,6 +34,23 @@ pub async fn read_frame<R>(reader: &mut R) -> IpcResult<Vec<u8>>
 where
     R: AsyncRead + Unpin,
 {
+    let mut body = Vec::new();
+    read_frame_into(reader, &mut body).await?;
+    Ok(body)
+}
+
+pub(crate) async fn read_frame_into(
+    reader: &mut (impl AsyncRead + Unpin),
+    body: &mut Vec<u8>,
+) -> IpcResult<()> {
+    let len = read_frame_length(reader, MAX_FRAME_BYTES).await?;
+    read_frame_body(reader, len, body).await
+}
+
+pub(crate) async fn read_frame_length(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: u32,
+) -> IpcResult<u32> {
     let mut len_buf = [0_u8; 4];
     reader.read_exact(&mut len_buf).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -43,14 +60,22 @@ where
         }
     })?;
     let len = u32::from_be_bytes(len_buf);
-    if len > MAX_FRAME_BYTES {
+    if len > limit {
         return Err(IpcError::Framing(format!(
-            "frame length {len} exceeds max {MAX_FRAME_BYTES}"
+            "frame length {len} exceeds max {limit}"
         )));
     }
-    let mut body = vec![0_u8; len as usize];
+    Ok(len)
+}
+
+pub(crate) async fn read_frame_body(
+    reader: &mut (impl AsyncRead + Unpin),
+    len: u32,
+    body: &mut Vec<u8>,
+) -> IpcResult<()> {
+    body.resize(len as usize, 0);
     if len > 0 {
-        reader.read_exact(&mut body).await.map_err(|err| {
+        reader.read_exact(body).await.map_err(|err| {
             if err.kind() == std::io::ErrorKind::UnexpectedEof {
                 IpcError::Disconnected("peer closed connection while reading frame body".into())
             } else {
@@ -58,7 +83,7 @@ where
             }
         })?;
     }
-    Ok(body)
+    Ok(())
 }
 
 /// Incremental decoder for buffered transports / tests.

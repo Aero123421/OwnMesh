@@ -18,10 +18,26 @@
     clippy::too_many_lines
 )]
 
-use crate::{dunce_canonicalize, FsError, FsResult, WorkspaceRoot};
+use crate::{strip_workspace_root, validate_workspace_path, FsError, FsResult, WorkspaceRoot};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(windows)]
+use std::io::Write;
+use std::io::{Read, Seek, SeekFrom};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+mod unix_at;
+#[cfg(windows)]
+mod windows_delete;
+#[cfg(windows)]
+mod windows_rename;
+
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+pub(crate) use unix::{delete_enforced, open_dir_enforced, retain_root, stat_enforced};
+#[cfg(windows)]
+pub(crate) use windows_delete::delete_enforced;
 
 /// Maximum components accepted for a single relative workspace path.
 const MAX_COMPONENTS: usize = 128;
@@ -34,18 +50,7 @@ pub(crate) fn relative_components(rel: &Path) -> FsResult<Vec<std::ffi::OsString
     if rel.as_os_str().is_empty() {
         return Ok(Vec::new());
     }
-    if rel.to_string_lossy().contains('\0') {
-        return Err(FsError::InvalidPath(rel.display().to_string()));
-    }
-    #[cfg(windows)]
-    if rel.components().any(|component| {
-        matches!(
-            component,
-            Component::Normal(name) if name.to_string_lossy().contains(':')
-        )
-    }) {
-        return Err(FsError::InvalidPath(rel.display().to_string()));
-    }
+    validate_workspace_path(rel, true)?;
     if rel.is_absolute() {
         return Err(FsError::InvalidPath(format!(
             "absolute path not permitted in restricted custody walk: {}",
@@ -79,19 +84,14 @@ pub(crate) fn relative_components(rel: &Path) -> FsResult<Vec<std::ffi::OsString
     Ok(out)
 }
 
-fn path_is_under_root(path: &Path, root: &Path) -> bool {
-    path == root || path.starts_with(root)
-}
-
-fn strip_extended_prefix(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{stripped}"))
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
+fn restricted_relative(ws: &WorkspaceRoot, path: &Path) -> FsResult<PathBuf> {
+    let rel = if path.is_absolute() {
+        strip_workspace_root(path, ws.root())
+            .ok_or_else(|| FsError::EscapesWorkspace(path.to_path_buf()))?
     } else {
         path
-    }
+    };
+    Ok(relative_components(rel)?.into_iter().collect())
 }
 
 /// Final path of an open handle (platform-native). Used to revalidate custody
@@ -106,12 +106,16 @@ pub(crate) fn final_path_of_handle(file: &File) -> std::io::Result<PathBuf> {
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
         let link = format!("/proc/self/fd/{fd}");
-        let path = fs::read_link(&link)?;
-        Ok(strip_extended_prefix(path))
+        fs::read_link(link)
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_vendor = "apple")]
     {
         final_path_unix_fcntl(file)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+    {
+        let _ = file;
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -156,54 +160,39 @@ fn final_path_windows(file: &File) -> std::io::Result<PathBuf> {
     }
     buf.truncate(written as usize);
     let os = std::ffi::OsString::from_wide(&buf);
-    Ok(strip_extended_prefix(PathBuf::from(os)))
+    Ok(crate::windows_path::strip_extended_prefix(PathBuf::from(
+        os,
+    )))
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_vendor = "apple")]
 fn final_path_unix_fcntl(file: &File) -> std::io::Result<PathBuf> {
-    use std::os::unix::io::AsRawFd;
-    // macOS / BSD: F_GETPATH (50 on Darwin).
-    const F_GETPATH: i32 = 50;
-    let mut buf = [0i8; 4096];
-    let rc = unsafe { fcntl_getpath(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
-    if rc != 0 {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buf = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes a NUL-terminated path into a PATH_MAX buffer.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
         return Err(std::io::Error::last_os_error());
     }
-    let bytes = buf
-        .iter()
-        .map(|&c| c.cast_unsigned())
-        .take_while(|&b| b != 0)
-        .collect::<Vec<_>>();
-    let path = std::str::from_utf8(&bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(PathBuf::from(path))
+    let path = std::ffi::CStr::from_bytes_until_nul(&buf).map_err(std::io::Error::other)?;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-unsafe fn fcntl_getpath(fd: i32, cmd: i32, buf: *mut i8) -> i32 {
-    extern "C" {
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    }
-    fcntl(fd, cmd, buf)
-}
-
+#[cfg(any(windows, all(test, target_os = "linux")))]
 fn ensure_handle_under_workspace(file: &File, ws: &WorkspaceRoot) -> FsResult<PathBuf> {
     let final_path = final_path_of_handle(file).map_err(|source| FsError::Io {
         path: Some(ws.root().to_path_buf()),
         source,
     })?;
-    let final_path = strip_extended_prefix(final_path);
-    let root = strip_extended_prefix(ws.root().to_path_buf());
-    // Compare against both the configured root and a canonicalized root when possible.
-    let root_cmp = dunce_canonicalize(&root).unwrap_or(root);
-    let final_cmp = dunce_canonicalize(&final_path).unwrap_or(final_path.clone());
-    if !path_is_under_root(&final_cmp, &root_cmp) {
-        return Err(FsError::EscapesWorkspace(final_cmp));
+    if strip_workspace_root(&final_path, ws.root()).is_none() {
+        return Err(FsError::EscapesWorkspace(final_path));
     }
-    Ok(final_cmp)
+    Ok(final_path)
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -219,17 +208,8 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn open_existing_nofollow(path: &Path, read: bool, write: bool) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = OpenOptions::new();
-        opts.read(read).write(write);
-        // O_NOFOLLOW: fail if the final component is a symlink.
-        opts.custom_flags(libc_o_nofollow());
-        opts.open(path)
-    }
-    #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -244,34 +224,8 @@ fn open_existing_nofollow(path: &Path, read: bool, write: bool) -> std::io::Resu
 }
 
 #[cfg(unix)]
-fn libc_o_nofollow() -> i32 {
-    // Linux 0400_000, macOS 0x100, FreeBSD 0x100 — rustix constant via cfg.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        0o400_000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        0x100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        0
-    }
+const fn libc_o_nofollow() -> i32 {
+    libc::O_NOFOLLOW
 }
 
 fn open_dir_nofollow(path: &Path) -> std::io::Result<File> {
@@ -280,7 +234,7 @@ fn open_dir_nofollow(path: &Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         OpenOptions::new()
             .read(true)
-            .custom_flags(libc_o_nofollow())
+            .custom_flags(libc_o_nofollow() | libc::O_DIRECTORY)
             .open(path)
     }
     #[cfg(windows)]
@@ -323,7 +277,7 @@ fn open_dir_nofollow_no_delete_share(path: &Path) -> std::io::Result<File> {
 /// handle-relative publication below.
 #[cfg(windows)]
 fn retain_workspace_ancestor_chain(ws: &WorkspaceRoot, parent_rel: &Path) -> FsResult<Vec<File>> {
-    let root = dunce_canonicalize(ws.root()).unwrap_or_else(|_| ws.root().to_path_buf());
+    let root = ws.root().to_path_buf();
     let mut path = root.clone();
     let mut retained = Vec::new();
     let root_handle = open_dir_nofollow_no_delete_share(&path).map_err(|source| FsError::Io {
@@ -332,6 +286,9 @@ fn retain_workspace_ancestor_chain(ws: &WorkspaceRoot, parent_rel: &Path) -> FsR
     })?;
     ensure_not_reparse_handle(&root_handle, &path)?;
     let root_final = ensure_handle_under_workspace(&root_handle, ws)?;
+    if !strip_workspace_root(&root_final, ws.root()).is_some_and(|p| p.as_os_str().is_empty()) {
+        return Err(FsError::EscapesWorkspace(root_final));
+    }
     if !root_handle
         .metadata()
         .map_err(|source| FsError::Io {
@@ -372,9 +329,10 @@ fn retain_workspace_ancestor_chain(ws: &WorkspaceRoot, parent_rel: &Path) -> FsR
 /// symlink authority. Each intermediate must be a real directory (not a
 /// reparse/symlink). The returned path is the joined lexical path under root;
 /// callers must still open + revalidate the handle final path.
+#[cfg(windows)]
 fn join_enforced_path(ws: &WorkspaceRoot, rel: &Path) -> FsResult<PathBuf> {
-    let comps = relative_components(rel)?;
-    let root = dunce_canonicalize(ws.root()).unwrap_or_else(|_| ws.root().to_path_buf());
+    let comps = relative_components(&restricted_relative(ws, rel)?)?;
+    let root = ws.root().to_path_buf();
     // Pin the workspace root directory handle for the walk.
     let root_handle = open_dir_nofollow(&root).map_err(|source| FsError::Io {
         path: Some(root.clone()),
@@ -434,6 +392,7 @@ fn join_enforced_path(ws: &WorkspaceRoot, rel: &Path) -> FsResult<PathBuf> {
     Ok(cur)
 }
 
+#[cfg(windows)]
 fn ensure_not_reparse_handle(file: &File, path: &Path) -> FsResult<()> {
     let meta = file.metadata().map_err(|source| FsError::Io {
         path: Some(path.to_path_buf()),
@@ -445,90 +404,12 @@ fn ensure_not_reparse_handle(file: &File, path: &Path) -> FsResult<()> {
     Ok(())
 }
 
-/// Workspace root device identity used to reject cross-mount opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RootIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(windows)]
-    volume_serial: u32,
-}
-
-fn root_identity(ws: &WorkspaceRoot) -> FsResult<RootIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let root_meta = fs::metadata(ws.root()).map_err(|source| FsError::Io {
-            path: Some(ws.root().to_path_buf()),
-            source,
-        })?;
-        Ok(RootIdentity {
-            dev: root_meta.dev(),
-        })
-    }
-    #[cfg(windows)]
-    {
-        // Open the root directory handle to read volume serial via ByHandle info.
-        let dir = open_dir_nofollow(ws.root()).map_err(|source| FsError::Io {
-            path: Some(ws.root().to_path_buf()),
-            source,
-        })?;
-        let serial = volume_serial_of_handle(&dir).map_err(|source| FsError::Io {
-            path: Some(ws.root().to_path_buf()),
-            source,
-        })?;
-        Ok(RootIdentity {
-            volume_serial: serial,
-        })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Err(FsError::InvalidPath(
-            "restricted custody root identity unsupported on this platform".into(),
-        ))
-    }
-}
-
-/// Reject cross-mount opens and multi-link hardlinks in restricted mode.
-///
-/// A hardlink whose final pathname is inside the workspace can still alias an
-/// outside inode. Without a portable "list all names for inode" API we fail
-/// closed on link count > 1. Mount escapes are rejected via device/volume id.
+#[cfg(windows)]
 fn ensure_no_cross_boundary_alias(file: &File, path: &Path, ws: &WorkspaceRoot) -> FsResult<()> {
-    let root_id = root_identity(ws)?;
-    let meta = file.metadata().map_err(|source| FsError::Io {
-        path: Some(path.to_path_buf()),
-        source,
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != root_id.dev {
-            return Err(FsError::CrossMount(path.to_path_buf()));
-        }
-        // nlink > 1 means the inode is reachable via another directory entry.
-        // That other name may be outside the workspace; fail closed.
-        if meta.nlink() > 1 {
-            return Err(FsError::CrossBoundaryHardlink(path.to_path_buf()));
-        }
+    let info = ensure_same_mount(file, path, ws)?;
+    if info.number_of_links > 1 {
+        return Err(FsError::CrossBoundaryHardlink(path.to_path_buf()));
     }
-
-    #[cfg(windows)]
-    {
-        let info = by_handle_file_info(file).map_err(|source| FsError::Io {
-            path: Some(path.to_path_buf()),
-            source,
-        })?;
-        if info.volume_serial != root_id.volume_serial {
-            return Err(FsError::CrossMount(path.to_path_buf()));
-        }
-        if info.number_of_links > 1 {
-            return Err(FsError::CrossBoundaryHardlink(path.to_path_buf()));
-        }
-    }
-
-    let _ = (&root_id, &meta);
     Ok(())
 }
 
@@ -805,31 +686,24 @@ fn file_link_information_buffer(
     Ok((buffer, total_u32))
 }
 
-fn ensure_same_mount(file: &File, path: &Path, ws: &WorkspaceRoot) -> FsResult<()> {
-    let root_id = root_identity(ws)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata().map_err(|source| FsError::Io {
-            path: Some(path.to_path_buf()),
-            source,
-        })?;
-        if meta.dev() != root_id.dev {
-            return Err(FsError::CrossMount(path.to_path_buf()));
-        }
+#[cfg(windows)]
+fn ensure_same_mount(file: &File, path: &Path, ws: &WorkspaceRoot) -> FsResult<ByHandleInfo> {
+    let root = open_dir_nofollow(ws.root()).map_err(|source| FsError::Io {
+        path: Some(ws.root().to_path_buf()),
+        source,
+    })?;
+    let volume = volume_serial_of_handle(&root).map_err(|source| FsError::Io {
+        path: Some(ws.root().to_path_buf()),
+        source,
+    })?;
+    let info = by_handle_file_info(file).map_err(|source| FsError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })?;
+    if info.volume_serial != volume {
+        return Err(FsError::CrossMount(path.to_path_buf()));
     }
-    #[cfg(windows)]
-    {
-        let info = by_handle_file_info(file).map_err(|source| FsError::Io {
-            path: Some(path.to_path_buf()),
-            source,
-        })?;
-        if info.volume_serial != root_id.volume_serial {
-            return Err(FsError::CrossMount(path.to_path_buf()));
-        }
-    }
-    let _ = root_id;
-    Ok(())
+    Ok(info)
 }
 
 /// Internal narrow exception for a transfer artifact that was published from a
@@ -857,13 +731,23 @@ fn open_regular_file_read_with_alias_policy(
         return Ok((file, path));
     }
 
-    // Absolute paths in restricted mode must still resolve inside the root.
-    let path = if rel.is_absolute() {
-        ws.resolve(rel)?
-    } else {
-        join_enforced_path(ws, rel)?
-    };
+    #[cfg(unix)]
+    {
+        unix::open_regular_file(ws, rel, allow_hardlinks)
+    }
+    #[cfg(windows)]
+    {
+        open_regular_file_windows(ws, rel, allow_hardlinks)
+    }
+}
 
+#[cfg(windows)]
+fn open_regular_file_windows(
+    ws: &WorkspaceRoot,
+    rel: &Path,
+    allow_hardlinks: bool,
+) -> FsResult<(File, PathBuf)> {
+    let path = join_enforced_path(ws, rel)?;
     let file = open_existing_nofollow(&path, true, false).map_err(|source| {
         if source.kind() == std::io::ErrorKind::NotFound {
             FsError::NotFound(path.clone())
@@ -893,6 +777,7 @@ fn open_regular_file_read_with_alias_policy(
 }
 
 /// Stat via opened handle identity (restricted) or path resolve (unrestricted).
+#[cfg(windows)]
 pub(crate) fn stat_enforced(
     ws: &WorkspaceRoot,
     rel: &Path,
@@ -905,11 +790,7 @@ pub(crate) fn stat_enforced(
         ));
     }
 
-    let path = if rel.is_absolute() {
-        ws.resolve(rel)?
-    } else {
-        join_enforced_path(ws, rel)?
-    };
+    let path = join_enforced_path(ws, rel)?;
 
     // Use symlink_metadata first so we can report symlink nodes without following.
     let meta = fs::symlink_metadata(&path).map_err(|source| {
@@ -970,25 +851,12 @@ pub(crate) fn stat_enforced(
 }
 
 pub(crate) fn hash_open_file(file: &mut File, path: &Path) -> FsResult<String> {
-    use sha2::{Digest, Sha256};
     file.seek(SeekFrom::Start(0))
         .map_err(|source| FsError::Io {
             path: Some(path.to_path_buf()),
             source,
         })?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = file.read(&mut buf).map_err(|source| FsError::Io {
-            path: Some(path.to_path_buf()),
-            source,
-        })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    crate::hash_reader(file, path)
 }
 
 /// Read a bounded range from a custody-checked regular file handle.
@@ -1033,6 +901,98 @@ pub(crate) fn read_range_enforced(
     Ok((buf, total, truncated, final_path))
 }
 
+/// Retain the exact pre-image through publication and reject observed identity
+/// or content changes. Unix rename has no atomic compare-and-replace primitive.
+struct PatchPreimage {
+    file: File,
+    meta: fs::Metadata,
+    identity: OpenIdentity,
+}
+
+impl PatchPreimage {
+    fn open(result: FsResult<File>, path: &Path) -> FsResult<Option<Self>> {
+        let file = match result {
+            Ok(file) => file,
+            Err(FsError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let meta = patch_metadata(&file, path)?;
+        let identity = open_identity(&file, path)?;
+        Ok(Some(Self {
+            file,
+            meta,
+            identity,
+        }))
+    }
+
+    fn verify(before: Option<&Self>, reopened: FsResult<File>, path: &Path) -> FsResult<()> {
+        match (before, reopened) {
+            (None, Err(FsError::NotFound(_))) => Ok(()),
+            (Some(before), Ok(current)) if before.identity == open_identity(&current, path)? => {
+                let meta = patch_metadata(&current, path)?;
+                if meta.len() == before.meta.len()
+                    && meta
+                        .modified()
+                        .ok()
+                        .is_some_and(|time| before.meta.modified().ok() == Some(time))
+                    && !change_time_differs(&before.meta, &meta)
+                {
+                    return Ok(());
+                }
+                Err(Self::changed(path))
+            }
+            (_, Err(err)) if !matches!(err, FsError::NotFound(_)) => Err(err),
+            _ => Err(Self::changed(path)),
+        }
+    }
+
+    fn changed(path: &Path) -> FsError {
+        FsError::Patch(format!(
+            "pre-image changed before replacement: {}",
+            path.display()
+        ))
+    }
+}
+
+fn patch_metadata(file: &File, path: &Path) -> FsResult<fs::Metadata> {
+    file.metadata().map_err(|source| FsError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })
+}
+
+#[cfg(unix)]
+fn change_time_differs(before: &fs::Metadata, now: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (before.ctime(), before.ctime_nsec()) != (now.ctime(), now.ctime_nsec())
+}
+
+#[cfg(windows)]
+fn change_time_differs(_before: &fs::Metadata, _now: &fs::Metadata) -> bool {
+    // The retained pre-image denies write sharing on Windows.
+    false
+}
+
+pub(crate) fn write_file_with_options(
+    ws: &WorkspaceRoot,
+    rel: &Path,
+    data: &[u8],
+    options: crate::WriteOptions,
+) -> FsResult<PathBuf> {
+    replace_file_enforced(ws, rel, false, options, |_, _| Ok(data))
+}
+
+pub(crate) fn patch_file_enforced<T: AsRef<[u8]>>(
+    ws: &WorkspaceRoot,
+    rel: &Path,
+    transform: impl FnOnce(Option<&mut File>, &Path) -> FsResult<T>,
+) -> FsResult<PathBuf> {
+    replace_file_enforced(ws, rel, true, crate::WriteOptions::default(), transform)
+}
+
+#[cfg(unix)]
+use unix::replace_file_enforced;
+
 /// Ensure parent directory exists via component-wise mkdir + handle revalidation.
 ///
 /// Never uses a single `create_dir_all` over an untrusted multi-component path:
@@ -1040,13 +1000,8 @@ pub(crate) fn read_range_enforced(
 /// revalidated against the workspace root before descending. Returns the pinned
 /// parent path **and** a held directory handle so the caller can re-check identity
 /// immediately before rename (narrows TOCTOU vs drop-then-path-ops).
-#[allow(dead_code)] // retained API for callers that only need the pinned path
-pub(crate) fn ensure_parent_enforced(ws: &WorkspaceRoot, file_path: &Path) -> FsResult<PathBuf> {
-    let (path, _dir) = ensure_parent_held(ws, file_path)?;
-    Ok(path)
-}
-
-fn ensure_parent_held(ws: &WorkspaceRoot, file_path: &Path) -> FsResult<(PathBuf, File)> {
+#[cfg(windows)]
+fn ensure_parent_held(ws: &WorkspaceRoot, file_path: &Path) -> FsResult<(PathBuf, Vec<File>)> {
     let parent = file_path.parent().ok_or_else(|| {
         FsError::InvalidPath(format!("file path has no parent: {}", file_path.display()))
     })?;
@@ -1054,345 +1009,167 @@ fn ensure_parent_held(ws: &WorkspaceRoot, file_path: &Path) -> FsResult<(PathBuf
 }
 
 /// Component-wise ensure `dir_path` exists under the workspace; return pinned path + handle.
-fn ensure_dir_tree_held(ws: &WorkspaceRoot, dir_path: &Path) -> FsResult<(PathBuf, File)> {
-    // Resolve dir_path relative to the workspace root when possible.
-    let root = strip_extended_prefix(ws.root().to_path_buf());
-    let root_cmp = dunce_canonicalize(&root).unwrap_or(root.clone());
-    let target = if dir_path.starts_with(&root_cmp) || dir_path.starts_with(ws.root()) {
-        dir_path.to_path_buf()
-    } else {
-        // Lexical join under root for relative parents produced by join_enforced_path.
-        ws.root().join(dir_path)
-    };
+#[cfg(windows)]
+fn ensure_dir_tree_held(ws: &WorkspaceRoot, dir_path: &Path) -> FsResult<(PathBuf, Vec<File>)> {
+    let comps = relative_components(&restricted_relative(ws, dir_path)?)?;
 
-    let rel = target
-        .strip_prefix(&root_cmp)
-        .or_else(|_| target.strip_prefix(ws.root()))
-        .unwrap_or(Path::new(""));
-    let comps = relative_components(rel)?;
-
-    let root_dir = open_dir_nofollow(ws.root()).map_err(|source| FsError::Io {
-        path: Some(ws.root().to_path_buf()),
-        source,
-    })?;
-    ensure_not_reparse_handle(&root_dir, ws.root())?;
-    let mut cur = ensure_handle_under_workspace(&root_dir, ws)?;
-    // Keep the current directory handle open while descending.
-    let mut held = root_dir;
+    let mut held = retain_workspace_ancestor_chain(ws, Path::new(""))?;
+    let mut cur = ws.root().to_path_buf();
 
     for comp in comps {
         let next = cur.join(&comp);
-        match open_dir_nofollow(&next) {
-            Ok(dir) => {
-                ensure_not_reparse_handle(&dir, &next)?;
-                let meta = dir.metadata().map_err(|source| FsError::Io {
-                    path: Some(next.clone()),
-                    source,
-                })?;
-                if !meta.is_dir() {
-                    return Err(FsError::NotADirectory(next));
-                }
-                cur = ensure_handle_under_workspace(&dir, ws)?;
-                held = dir;
-            }
+        let io_error = |source| FsError::Io {
+            path: Some(next.clone()),
+            source,
+        };
+        let dir = match open_dir_nofollow_no_delete_share(&next) {
+            Ok(dir) => dir,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Single-component create only — never multi-level create_dir_all.
-                fs::create_dir(&next).map_err(|source| FsError::Io {
-                    path: Some(next.clone()),
-                    source,
-                })?;
-                let dir = open_dir_nofollow(&next).map_err(|source| FsError::Io {
-                    path: Some(next.clone()),
-                    source,
-                })?;
-                ensure_not_reparse_handle(&dir, &next)?;
-                let meta = dir.metadata().map_err(|source| FsError::Io {
-                    path: Some(next.clone()),
-                    source,
-                })?;
-                if !meta.is_dir() || is_reparse_or_symlink(&meta) {
-                    return Err(FsError::SymlinkOrReparse(next));
+                match fs::create_dir(&next) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(io_error(err)),
                 }
-                cur = ensure_handle_under_workspace(&dir, ws)?;
-                held = dir;
+                open_dir_nofollow_no_delete_share(&next).map_err(io_error)?
             }
-            Err(source) => {
-                return Err(FsError::Io {
-                    path: Some(next),
-                    source,
-                });
-            }
+            Err(err) => return Err(io_error(err)),
+        };
+        ensure_not_reparse_handle(&dir, &next)?;
+        if !patch_metadata(&dir, &next)?.is_dir() {
+            return Err(FsError::NotADirectory(next));
         }
+        cur = ensure_handle_under_workspace(&dir, ws)?;
+        held.push(dir);
     }
     Ok((cur, held))
 }
 
-/// Write bytes via exclusive temp + rename with parent handle held across the side effect.
-pub(crate) fn write_file_enforced(
+#[cfg(windows)]
+fn open_write_target(ws: &WorkspaceRoot, path: &Path, read: bool) -> FsResult<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut options = OpenOptions::new();
+    if read {
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    } else {
+        options
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE);
+    }
+    let file = options
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound(path.to_path_buf())
+            } else {
+                FsError::Io {
+                    path: Some(path.to_path_buf()),
+                    source,
+                }
+            }
+        })?;
+    ensure_not_reparse_handle(&file, path)?;
+    if !patch_metadata(&file, path)?.is_file() {
+        return Err(FsError::NotAFile(path.to_path_buf()));
+    }
+    let final_path = ensure_handle_under_workspace(&file, ws)?;
+    ensure_no_cross_boundary_alias(&file, &final_path, ws)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn replace_file_enforced<T: AsRef<[u8]>>(
     ws: &WorkspaceRoot,
     rel: &Path,
-    data: &[u8],
+    check_preimage: bool,
+    options: crate::WriteOptions,
+    transform: impl FnOnce(Option<&mut File>, &Path) -> FsResult<T>,
 ) -> FsResult<PathBuf> {
-    let path = if rel.is_absolute() {
-        ws.resolve(rel)?
-    } else {
-        join_enforced_path(ws, rel)?
-    };
-    let (parent_final, parent_handle) = ensure_parent_held(ws, &path)?;
-
-    let token = {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(path.to_string_lossy().as_bytes());
-        hasher.update(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos().to_le_bytes())
-                .unwrap_or([0; 16]),
-        );
-        hasher.update((data.len() as u64).to_le_bytes());
-        hex::encode(hasher.finalize())
-    };
-    let tmp_name = format!(".ownmesh-{}.tmp", token.get(..16).unwrap_or(token.as_str()));
-    let tmp = parent_final.join(&tmp_name);
-
-    {
-        // Create exclusive temp; open without following reparse.
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc_o_nofollow());
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut f = opts.open(&tmp).map_err(|source| FsError::Io {
-            path: Some(tmp.clone()),
-            source,
-        })?;
-        ensure_not_reparse_handle(&f, &tmp)?;
-        // Temp must reside under the workspace (parent already checked; re-check handle).
-        let _ = ensure_handle_under_workspace(&f, ws)?;
-        f.write_all(data).map_err(|source| FsError::Io {
-            path: Some(tmp.clone()),
-            source,
-        })?;
-        f.sync_all().ok();
-    }
-
-    // Revalidate the *held* parent handle immediately before rename so a racing
-    // replacement of an intermediate directory is observed when the OS updates
-    // the handle's final path (and fail closed before publishing).
-    if let Err(err) = ensure_not_reparse_handle(&parent_handle, &parent_final) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    let parent_now = match ensure_handle_under_workspace(&parent_handle, ws) {
-        Ok(p) => p,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-    };
-    // Prefer the live parent path for the destination name.
-    let dest_name = path.file_name().map_or_else(|| path.clone(), PathBuf::from);
-    let dest = parent_now.join(dest_name);
-
-    // Unix: renameat via /proc self paths still uses path strings from held final
-    // paths; Windows uses the same parent_now-derived destination. Holding the
-    // parent handle across this call is the portable custody narrow.
-    let rename_result = rename_nofollow_under_parent(&tmp, &dest, &parent_handle, ws);
-    if let Err(source) = rename_result {
-        let _ = fs::remove_file(&tmp);
-        return Err(FsError::Io {
-            path: Some(dest.clone()),
-            source,
-        });
-    }
-
-    // Revalidate the published path: open nofollow and require final path under root.
-    match open_existing_nofollow(&dest, true, false) {
-        Ok(published) => {
-            if let Err(err) = ensure_not_reparse_handle(&published, &dest) {
-                let _ = fs::remove_file(&dest);
-                return Err(err);
-            }
-            match ensure_handle_under_workspace(&published, ws) {
-                Ok(final_path) => {
-                    if let Err(err) = ensure_no_cross_boundary_alias(&published, &final_path, ws) {
-                        let _ = fs::remove_file(&dest);
-                        return Err(err);
-                    }
-                    Ok(final_path)
-                }
-                Err(err) => {
-                    let _ = fs::remove_file(&dest);
-                    Err(err)
-                }
-            }
-        }
-        Err(source) => Err(FsError::Io {
-            path: Some(dest),
-            source,
-        }),
-    }
-}
-
-/// Rename after parent-handle revalidation. Uses `renameat` on Linux when the
-/// parent directory file descriptor is available; falls back to path rename with
-/// the already-pinned parent_final-derived paths elsewhere.
-fn rename_nofollow_under_parent(
-    tmp: &Path,
-    dest: &Path,
-    parent_handle: &File,
-    ws: &WorkspaceRoot,
-) -> std::io::Result<()> {
-    // Final custody gate on the parent before the side effect.
-    let _ = ensure_handle_under_workspace(parent_handle, ws)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
-
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let dirfd = parent_handle.as_raw_fd();
-        let tmp_name = tmp.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "tmp has no file name")
-        })?;
-        let dest_name = dest.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "dest has no file name")
-        })?;
-        let tmp_c = std::ffi::CString::new(tmp_name.as_encoded_bytes()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "tmp name contains NUL")
-        })?;
-        let dest_c = std::ffi::CString::new(dest_name.as_encoded_bytes()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "dest name contains NUL")
-        })?;
-        // renameat(dirfd, tmp, dirfd, dest)
-        let rc = unsafe { libc_renameat(dirfd, tmp_c.as_ptr(), dirfd, dest_c.as_ptr()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = parent_handle;
-        fs::rename(tmp, dest)
-    }
-}
-
-#[cfg(target_os = "linux")]
-unsafe fn libc_renameat(
-    olddirfd: i32,
-    oldpath: *const LibcChar,
-    newdirfd: i32,
-    newpath: *const LibcChar,
-) -> i32 {
-    extern "C" {
-        fn renameat(
-            olddirfd: i32,
-            oldpath: *const LibcChar,
-            newdirfd: i32,
-            newpath: *const LibcChar,
-        ) -> i32;
-    }
-    renameat(olddirfd, oldpath, newdirfd, newpath)
-}
-
-#[cfg(target_os = "linux")]
-type LibcChar = libc::c_char;
-
-/// Delete a path after handle identity revalidation in restricted mode.
-pub(crate) fn delete_enforced(ws: &WorkspaceRoot, rel: &Path, recursive: bool) -> FsResult<()> {
-    let path = if rel.is_absolute() {
-        ws.resolve(rel)?
-    } else {
-        join_enforced_path(ws, rel)?
-    };
-
-    let meta = fs::symlink_metadata(&path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            FsError::NotFound(path.clone())
-        } else {
-            FsError::Io {
-                path: Some(path.clone()),
-                source,
-            }
-        }
+    let rel = restricted_relative(ws, rel)?;
+    let (parent, leaf) = rel.parent().zip(rel.file_name()).ok_or_else(|| {
+        FsError::InvalidPath("operation requires a child of the workspace".into())
     })?;
-
-    if is_reparse_or_symlink(&meta) {
-        // Removing a symlink node itself is safe (does not follow). Still require
-        // the lexical path to sit under the root.
-        let parent = path.parent().unwrap_or_else(|| ws.root());
-        if parent.exists() {
-            if let Ok(dir) = open_dir_nofollow(parent) {
-                let _ = ensure_handle_under_workspace(&dir, ws)?;
+    let path = ws.root().join(parent).join(leaf);
+    let (parent_final, ancestors) = ensure_parent_held(ws, &path)?;
+    let path = parent_final.join(leaf);
+    let target = open_write_target(ws, &path, check_preimage);
+    let mut before = if check_preimage {
+        PatchPreimage::open(target, &path)?
+    } else {
+        match target {
+            Ok(_) | Err(FsError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+        None
+    };
+    let data = transform(before.as_mut().map(|entry| &mut entry.file), &path)?;
+    let parent_handle = ancestors
+        .last()
+        .ok_or_else(|| FsError::InvalidPath("empty workspace ancestry".into()))?;
+    let (mut temp_file, temp_path) = tempfile::Builder::new()
+        .prefix(".ownmesh-")
+        .suffix(".tmp")
+        .make_in(&parent_final, windows_rename::create_temp)
+        .map_err(|source| FsError::Io {
+            path: Some(parent_final),
+            source,
+        })?
+        .into_parts();
+    let result = (|| {
+        let _ = ensure_handle_under_workspace(&temp_file, ws)?;
+        temp_file
+            .write_all(data.as_ref())
+            .map_err(|source| FsError::Io {
+                path: Some(temp_path.to_path_buf()),
+                source,
+            })?;
+        if options.durable {
+            temp_file.sync_data().map_err(|source| FsError::Io {
+                path: Some(temp_path.to_path_buf()),
+                source,
+            })?;
+        }
+        let target = open_write_target(ws, &path, check_preimage);
+        if check_preimage {
+            PatchPreimage::verify(before.as_ref(), target, &path)?;
+        } else {
+            match target {
+                Ok(_) | Err(FsError::NotFound(_)) => {}
+                Err(err) => return Err(err),
             }
         }
-        fs::remove_file(&path).map_err(|source| FsError::Io {
-            path: Some(path),
-            source,
-        })?;
-        return Ok(());
-    }
-
-    if meta.is_dir() {
-        let dir = open_dir_nofollow(&path).map_err(|source| FsError::Io {
-            path: Some(path.clone()),
-            source,
-        })?;
-        ensure_not_reparse_handle(&dir, &path)?;
-        let _ = ensure_handle_under_workspace(&dir, ws)?;
-        drop(dir);
-        if recursive {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_dir(&path)
-        }
+        // Rename the exact temp handle into the retained parent. Keep the
+        // write-denying pre-image alive across replacement.
+        windows_rename::rename(
+            &temp_file,
+            parent_handle,
+            leaf,
+            !check_preimage || before.is_some(),
+        )
         .map_err(|source| FsError::Io {
             path: Some(path),
             source,
         })?;
-        return Ok(());
-    }
-
-    // Regular file: open nofollow, revalidate, then remove by path (best-effort
-    // race: if replaced after open, remove_file of a symlink node is still OK).
-    let file = open_existing_nofollow(&path, true, false).map_err(|source| FsError::Io {
-        path: Some(path.clone()),
-        source,
-    })?;
-    ensure_not_reparse_handle(&file, &path)?;
-    let final_path = ensure_handle_under_workspace(&file, ws)?;
-    // Deny deleting multi-link inodes in restricted mode: the other name may be
-    // outside the workspace and the delete would mutate shared content identity.
-    ensure_no_cross_boundary_alias(&file, &final_path, ws)?;
-    drop(file);
-    fs::remove_file(&path).map_err(|source| FsError::Io {
-        path: Some(path),
-        source,
-    })
+        ensure_handle_under_workspace(&temp_file, ws)
+    })();
+    // Close the delete-denying temp handle before trying to clean its name.
+    drop(temp_file);
+    drop(temp_path);
+    result
 }
 
 /// Open + revalidate a directory handle under the workspace. The returned
 /// `File` MUST be held across any subsequent enumeration so a rename/symlink
 /// replacement of the directory name cannot retarget the listing.
+#[cfg(windows)]
 pub(crate) fn open_dir_enforced(ws: &WorkspaceRoot, rel: &Path) -> FsResult<(File, PathBuf)> {
-    let path = if rel.as_os_str().is_empty() {
-        dunce_canonicalize(ws.root()).unwrap_or_else(|_| ws.root().to_path_buf())
-    } else if rel.is_absolute() {
-        ws.resolve(rel)?
-    } else {
-        join_enforced_path(ws, rel)?
-    };
+    let path = join_enforced_path(ws, rel)?;
     let dir = open_dir_nofollow(&path).map_err(|source| {
         if source.kind() == std::io::ErrorKind::NotFound {
             FsError::NotFound(path.clone())
@@ -1417,7 +1194,7 @@ pub(crate) fn open_dir_enforced(ws: &WorkspaceRoot, rel: &Path) -> FsResult<(Fil
 
 /// List directory after opening + revalidating the directory handle.
 ///
-/// Prefer [`open_dir_enforced`] + [`read_dir_held`] when the handle must remain
+/// Prefer [`open_dir_enforced`] when the handle must remain
 /// open across the side-effect boundary. This path-only helper is for callers
 /// that only need a revalidated cwd path (e.g. git spawn).
 pub(crate) fn resolve_dir_enforced(ws: &WorkspaceRoot, rel: &Path) -> FsResult<PathBuf> {
@@ -1483,172 +1260,31 @@ pub(crate) struct HeldDirChild {
     pub size: Option<u64>,
 }
 
-/// Enumerate a directory through a retained handle. Never releases the caller's
-/// handle. On platforms without true handle-rooted readdir, enumerates via a
-/// handle-stable path (Linux `/proc/self/fd`) or path + post-identity check.
-pub(crate) fn read_dir_held(dir: &File, path: &Path) -> FsResult<Vec<HeldDirChild>> {
-    let before = open_identity(dir, path)?;
-    let children = read_dir_held_platform(dir, path)?;
-    // Handle must still name the same directory inode after enumeration.
-    let after = open_identity(dir, path)?;
-    if before != after {
+#[cfg(windows)]
+fn for_each_child(
+    dir: &File,
+    path: &Path,
+    visit: impl FnMut(HeldDirChild) -> FsResult<()>,
+) -> FsResult<()> {
+    for_each_child_windows(dir, visit)?;
+    // Refuse a listing from a directory that was rehomed during enumeration.
+    let probe =
+        open_dir_nofollow(path).map_err(|_| FsError::SymlinkOrReparse(path.to_path_buf()))?;
+    ensure_not_reparse_handle(&probe, path)?;
+    if open_identity(&probe, path)? != open_identity(dir, path)? {
         return Err(FsError::SymlinkOrReparse(path.to_path_buf()));
     }
-    // Path-name revalidation: if the directory name was replaced with a
-    // symlink/junction while we held the old handle, refuse to return entries
-    // that may have been collected from the replacement via any path-based hop.
-    match open_dir_nofollow(path) {
-        Ok(probe) => {
-            if ensure_not_reparse_handle(&probe, path).is_err() {
-                return Err(FsError::SymlinkOrReparse(path.to_path_buf()));
-            }
-            let probe_id = open_identity(&probe, path)?;
-            if probe_id != before {
-                return Err(FsError::SymlinkOrReparse(path.to_path_buf()));
-            }
-        }
-        Err(_) => {
-            // Name no longer opens as a real directory — fail closed.
-            return Err(FsError::SymlinkOrReparse(path.to_path_buf()));
-        }
-    }
-    Ok(children)
+    Ok(())
 }
 
-fn read_dir_held_platform(dir: &File, path: &Path) -> FsResult<Vec<HeldDirChild>> {
-    #[cfg(windows)]
-    {
-        let _ = path;
-        read_dir_held_windows(dir)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // /proc/self/fd/N is a magic path that always refers to the open file
-        // description, so readdir is handle-rooted while `dir` stays open.
-        use std::os::unix::io::AsRawFd;
-        let magic = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        read_dir_path_children(&magic, path)
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        // fdopendir consumes a dup'd fd; original `dir` remains held by caller.
-        read_dir_held_unix_fdopendir(dir, path)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = dir;
-        read_dir_path_children(path, path)
-    }
-}
-
-#[cfg(any(target_os = "linux", not(any(unix, windows))))]
-fn read_dir_path_children(enum_path: &Path, display_path: &Path) -> FsResult<Vec<HeldDirChild>> {
-    let rd = fs::read_dir(enum_path).map_err(|source| FsError::Io {
-        path: Some(display_path.to_path_buf()),
-        source,
-    })?;
-    let mut out = Vec::new();
-    for entry in rd {
-        let entry = entry.map_err(|source| FsError::Io {
-            path: Some(display_path.to_path_buf()),
-            source,
-        })?;
-        let ft = entry.file_type().map_err(|source| FsError::Io {
-            path: Some(entry.path()),
-            source,
-        })?;
-        let meta = entry.metadata().ok();
-        out.push(HeldDirChild {
-            name: entry.file_name(),
-            is_dir: ft.is_dir(),
-            is_symlink: ft.is_symlink(),
-            size: meta.and_then(|m| if m.is_file() { Some(m.len()) } else { None }),
-        });
-    }
-    Ok(out)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn read_dir_held_unix_fdopendir(dir: &File, path: &Path) -> FsResult<Vec<HeldDirChild>> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStringExt;
-    use std::os::unix::io::AsRawFd;
-
-    // Dup so fdopendir/closedir own a distinct descriptor.
-    let raw = dir.as_raw_fd();
-    let dup = unsafe { libc::dup(raw) };
-    if dup < 0 {
-        return Err(FsError::Io {
-            path: Some(path.to_path_buf()),
-            source: std::io::Error::last_os_error(),
-        });
-    }
-    let stream = unsafe { libc::fdopendir(dup) };
-    if stream.is_null() {
-        let err = std::io::Error::last_os_error();
-        unsafe {
-            let _ = libc::close(dup);
-        }
-        return Err(FsError::Io {
-            path: Some(path.to_path_buf()),
-            source: err,
-        });
-    }
-    let mut out = Vec::new();
-    loop {
-        // readdir is not thread-safe; ownmeshd serializes FS ops per request.
-        let ent = unsafe { libc::readdir(stream) };
-        if ent.is_null() {
-            break;
-        }
-        let d_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-        let bytes = d_name.to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        let name = std::ffi::OsString::from_vec(bytes.to_vec());
-        let child_path = path.join(&name);
-        let (is_dir, is_symlink, size) = {
-            let dtype = unsafe { (*ent).d_type };
-            if dtype == libc::DT_DIR {
-                (true, false, None)
-            } else if dtype == libc::DT_LNK {
-                (false, true, None)
-            } else if dtype == libc::DT_REG {
-                let sz = fs::symlink_metadata(&child_path).ok().map(|m| m.len());
-                (false, false, sz)
-            } else if dtype == libc::DT_UNKNOWN || dtype == 0 {
-                match fs::symlink_metadata(&child_path) {
-                    Ok(m) => {
-                        let ft = m.file_type();
-                        (
-                            ft.is_dir(),
-                            ft.is_symlink(),
-                            if ft.is_file() { Some(m.len()) } else { None },
-                        )
-                    }
-                    Err(_) => (false, false, None),
-                }
-            } else {
-                (false, false, None)
-            }
-        };
-        let _ = child_path;
-        out.push(HeldDirChild {
-            name,
-            is_dir,
-            is_symlink,
-            size,
-        });
-    }
-    unsafe {
-        let _ = libc::closedir(stream);
-    }
-    Ok(out)
-}
+#[cfg(unix)]
+use unix::for_each_child;
 
 #[cfg(windows)]
-fn read_dir_held_windows(dir: &File) -> FsResult<Vec<HeldDirChild>> {
+fn for_each_child_windows(
+    dir: &File,
+    mut visit: impl FnMut(HeldDirChild) -> FsResult<()>,
+) -> FsResult<()> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{
@@ -1661,7 +1297,6 @@ fn read_dir_held_windows(dir: &File) -> FsResult<Vec<HeldDirChild>> {
 
     #[allow(clippy::cast_possible_truncation)]
     let handle = dir.as_raw_handle() as HANDLE;
-    let mut out = Vec::new();
     // 64 KiB buffer is enough for many entries per syscall without unbounded alloc.
     let mut buf = vec![0u8; 64 * 1024];
     let mut restart = true;
@@ -1740,13 +1375,13 @@ fn read_dir_held_windows(dir: &File) -> FsResult<Vec<HeldDirChild>> {
                 } else {
                     None
                 };
-                out.push(HeldDirChild {
+                visit(HeldDirChild {
                     name,
                     // Treat reparse points as symlinks, not traversable dirs.
                     is_dir: is_dir && !is_reparse,
                     is_symlink: is_reparse,
                     size,
-                });
+                })?;
             }
             if header.NextEntryOffset == 0 {
                 break;
@@ -1757,7 +1392,7 @@ fn read_dir_held_windows(dir: &File) -> FsResult<Vec<HeldDirChild>> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Recursive handle-held walk for restricted listings. Does not follow
@@ -1777,13 +1412,19 @@ where
         dir: &File,
         path: &Path,
         recursive: bool,
+        depth: usize,
         on_entry: &mut F,
     ) -> FsResult<()>
     where
         F: FnMut(crate::DirEntryInfo) -> FsResult<()>,
     {
-        let children = read_dir_held(dir, path)?;
-        for child in children {
+        if strip_workspace_root(path, ws.root()).is_none() {
+            return Err(FsError::EscapesWorkspace(path.to_path_buf()));
+        }
+        if depth >= MAX_COMPONENTS {
+            return Err(FsError::EntryLimit);
+        }
+        for_each_child(dir, path, |child| {
             let child_path = path.join(&child.name);
             let info = crate::DirEntryInfo {
                 name: child.name.to_string_lossy().into_owned(),
@@ -1794,24 +1435,31 @@ where
             };
             on_entry(info)?;
             if recursive && child.is_dir && !child.is_symlink {
-                // Open child with nofollow and revalidate under workspace before descent.
-                let child_dir = open_dir_nofollow(&child_path).map_err(|source| FsError::Io {
-                    path: Some(child_path.clone()),
-                    source,
-                })?;
-                ensure_not_reparse_handle(&child_dir, &child_path)?;
-                let child_final = ensure_handle_under_workspace(&child_dir, ws)?;
-                walk_level(ws, &child_dir, &child_final, true, on_entry)?;
+                #[cfg(unix)]
+                let child_dir = unix::open_child_dir(dir, Path::new(&child.name), &child_path)?;
+                #[cfg(windows)]
+                let (child_dir, child_path) = open_dir_enforced(ws, &child_path)?;
+                walk_level(ws, &child_dir, &child_path, true, depth + 1, on_entry)?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
-    walk_level(ws, dir, path, recursive, &mut on_entry)
+    walk_level(ws, dir, path, recursive, 0, &mut on_entry)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_file_enforced(ws: &WorkspaceRoot, rel: &Path, data: &[u8]) -> FsResult<PathBuf> {
+        write_file_with_options(ws, rel, data, crate::WriteOptions::default())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_matches_the_target_abi() {
+        assert_eq!(libc_o_nofollow(), libc::O_NOFOLLOW);
+    }
     use tempfile::tempdir;
 
     #[test]
@@ -1985,7 +1633,7 @@ mod tests {
                     err,
                     FsError::SymlinkOrReparse(_)
                         | FsError::EscapesWorkspace(_)
-                        | FsError::Io { .. }
+                        | FsError::NotADirectory(_)
                 ),
                 "symlink parent must fail closed: {err:?}"
             );

@@ -6,7 +6,7 @@ use crate::auth::{
 use crate::client::ClientIdentity;
 use crate::endpoint::Endpoint;
 use crate::error::{IpcError, IpcResult};
-use crate::frame::{read_frame, write_frame};
+use crate::frame::{read_frame_body, read_frame_into, read_frame_length, write_frame};
 use crate::registry::{canonical_client_id, managed_principal, MANAGEMENT_CLIENT_ID};
 use crate::rpc::{
     app_error, methods, CredentialClientParams, CredentialProvisionParams, CredentialSecretResult,
@@ -18,8 +18,15 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
-use tokio::sync::watch;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Semaphore};
+use tokio::time::timeout;
+
+const MAX_CONNECTIONS: usize = 64;
+const MAX_PRE_HELLO_FRAME_BYTES: u32 = 64 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Handler callback type used by the server for application methods.
 ///
@@ -38,10 +45,11 @@ pub type MethodHandler = Arc<
 /// Shared revoked-principal set checked on hello and every subsequent dispatch.
 ///
 /// Keys are **mapped principal keys** (from OS peer / server-managed credentials),
-/// never raw self-reported HELLO names.
+/// never raw self-reported HELLO names. Existing keys are normalized when
+/// the server is constructed; all subsequent writers must normalize keys
+/// with [`canonicalize_principal_key`] before inserting them.
 pub type RevokedClients = Arc<RwLock<HashSet<String>>>;
 
-#[derive(Clone)]
 struct BoundClient {
     identity: ClientIdentity,
     auth: AuthResolution,
@@ -101,6 +109,12 @@ impl IpcServer {
     /// Construct a server (does not bind yet).
     #[must_use]
     pub fn new(cfg: ServerConfig, handler: MethodHandler) -> Self {
+        if let Ok(mut revoked) = cfg.revoked_clients.write() {
+            *revoked = revoked
+                .iter()
+                .map(|key| canonicalize_principal_key(key))
+                .collect();
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             cfg,
@@ -150,11 +164,20 @@ impl IpcServer {
     ///
     /// # Errors
     ///
-    /// Returns bind failures. Per-connection errors are logged and swallowed.
+    /// Returns bind or service readiness reporting failures. Per-connection errors
+    /// are logged and swallowed.
     pub async fn serve(self: Arc<Self>) -> IpcResult<()> {
-        let listener = LocalListener::bind(self.cfg.endpoint.clone()).await?;
+        let listener = LocalListener::bind(self.cfg.endpoint.clone())
+            .await
+            .inspect_err(|_error| {
+                #[cfg(windows)]
+                crate::windows_service::report_bind_failure();
+            })?;
+        #[cfg(windows)]
+        crate::windows_service::report_running()?;
         tracing::info!(endpoint = %listener.endpoint().display(), "ipc server listening");
 
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut shutdown_rx = self.shutdown_rx.clone();
         loop {
             tokio::select! {
@@ -166,8 +189,10 @@ impl IpcServer {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok(conn) => {
+                            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else { continue };
                             let server = Arc::clone(&self);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Err(err) = server.handle_connection(conn).await {
                                     tracing::warn!(error = %err, code = err.code(), "ipc connection closed with error");
                                 }
@@ -187,50 +212,84 @@ impl IpcServer {
     }
 
     async fn handle_connection(self: Arc<Self>, mut conn: ServerConnection) -> IpcResult<()> {
-        // Read one bounded frame before capturing identity. Windows named-pipe
-        // impersonation is connection-bound to the last message read; Unix peer
-        // credentials were already captured at accept. No frame contents are trusted yet.
-        let first_frame = match read_frame(&mut conn).await {
-            Ok(frame) => frame,
+        let mut shutdown = self.shutdown_rx.clone();
+        let hello = tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            result = timeout(HANDSHAKE_TIMEOUT, self.handshake(&mut conn)) => result.map_err(|_| IpcError::Timeout)?,
+        };
+        let (os_peer, mut client) = match hello {
+            Ok(bound) => bound,
             Err(IpcError::Disconnected(_)) => return Ok(()),
             Err(err) => return Err(err),
         };
-        // Capture OS peer once; never trust later self-reported identity fields.
-        let os_peer = conn.peer_identity()?;
-        if let Err(err) = self.cfg.auth.verify_os_peer(&os_peer) {
-            tracing::warn!(error = %err, "rejecting connection: OS peer not permitted");
-            return Err(err);
-        }
-
-        let mut client: Option<BoundClient> = None;
-        let mut pending_frame = Some(first_frame);
-
+        let mut frame = Vec::new();
         loop {
-            let frame = if let Some(frame) = pending_frame.take() {
-                frame
-            } else {
-                match read_frame(&mut conn).await {
-                    Ok(f) => f,
-                    Err(IpcError::Disconnected(_)) => return Ok(()),
-                    Err(err) => return Err(err),
-                }
+            let read = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+                result = timeout(IDLE_TIMEOUT, read_frame_into(&mut conn, &mut frame)) => result.map_err(|_| IpcError::Timeout)?,
             };
-            let req = match RpcRequest::from_bytes(&frame) {
-                Ok(r) => r,
-                Err(err) => {
-                    let resp = RpcResponse::failure(
-                        crate::rpc::RequestId::String("null".into()),
-                        app_error::INVALID_PARAMS,
-                        err.to_string(),
-                    );
-                    write_frame(&mut conn, &resp.to_bytes()?).await?;
-                    continue;
+            match read {
+                Ok(()) => {
+                    self.respond(&mut conn, &frame, &mut client, &os_peer)
+                        .await?;
+                    // Keep ordinary RPC capacity, not arbitrarily large buffers on idle connections.
+                    if frame.capacity() > MAX_PRE_HELLO_FRAME_BYTES as usize {
+                        frame = Vec::new();
+                    }
                 }
-            };
-
-            let response = self.dispatch(req, &mut client, &os_peer).await;
-            write_frame(&mut conn, &response.to_bytes()?).await?;
+                Err(IpcError::Disconnected(_)) => return Ok(()),
+                Err(err) => return Err(err),
+            }
         }
+    }
+
+    async fn handshake(
+        &self,
+        conn: &mut ServerConnection,
+    ) -> IpcResult<(OsPeerIdentity, Option<BoundClient>)> {
+        #[cfg(unix)]
+        let peer = self.verified_peer(conn)?;
+        let mut len = read_frame_length(conn, MAX_PRE_HELLO_FRAME_BYTES).await?;
+        // Windows needs a pipe read before impersonation. Read only the four
+        // length bytes before attesting and authorizing the peer, never a body.
+        #[cfg(windows)]
+        let peer = self.verified_peer(conn)?;
+        let mut client = None;
+        let mut frame = Vec::new();
+        loop {
+            read_frame_body(conn, len, &mut frame).await?;
+            self.respond(conn, &frame, &mut client, &peer).await?;
+            if client.is_some() {
+                return Ok((peer, client));
+            }
+            len = read_frame_length(conn, MAX_PRE_HELLO_FRAME_BYTES).await?;
+        }
+    }
+
+    fn verified_peer(&self, conn: &mut ServerConnection) -> IpcResult<OsPeerIdentity> {
+        let peer = conn.peer_identity()?;
+        self.cfg.auth.verify_os_peer(&peer)?;
+        Ok(peer)
+    }
+
+    async fn respond(
+        &self,
+        conn: &mut ServerConnection,
+        frame: &[u8],
+        client: &mut Option<BoundClient>,
+        peer: &OsPeerIdentity,
+    ) -> IpcResult<()> {
+        let response = match RpcRequest::from_bytes(frame) {
+            Ok(req) => self.dispatch(req, client, peer).await,
+            Err(err) => RpcResponse::failure(
+                crate::rpc::RequestId::String("null".into()),
+                app_error::INVALID_PARAMS,
+                err.to_string(),
+            ),
+        };
+        timeout(WRITE_TIMEOUT, write_frame(conn, &response.to_bytes()?))
+            .await
+            .map_err(|_| IpcError::Timeout)?
     }
 
     async fn dispatch(
@@ -271,7 +330,7 @@ impl IpcServer {
             };
         }
 
-        let Some(identity) = client.clone() else {
+        let Some(identity) = client.as_ref() else {
             return RpcResponse::failure(
                 id,
                 app_error::UNAUTHORIZED,
@@ -327,9 +386,7 @@ impl IpcServer {
         }
 
         let handler = Arc::clone(&self.handler);
-        let method = req.method.clone();
-        let params = req.params.clone();
-        match handler(method, params, identity.identity).await {
+        match handler(req.method, req.params, identity.identity.clone()).await {
             Ok(value) => RpcResponse::success(id, value),
             Err(IpcError::Remote { code, message }) => RpcResponse::failure(id, code, message),
             Err(err) if err.code() == "ipc_unauthorized" => {
@@ -442,19 +499,15 @@ impl IpcServer {
         ))
     }
 
+    // The caller always passes the canonical principal resolved by AuthGate.
     fn is_revoked(&self, principal_key: &str) -> bool {
-        let principal_key = canonicalize_principal_key(principal_key);
         if principal_key.is_empty() {
             return true;
         }
         self.cfg
             .revoked_clients
             .read()
-            .map(|guard| {
-                guard
-                    .iter()
-                    .any(|stored| canonicalize_principal_key(stored) == principal_key)
-            })
+            .map(|guard| guard.contains(principal_key))
             // Revocation state failure is authorization failure, never allow.
             .unwrap_or(true)
     }
@@ -501,239 +554,4 @@ pub fn reject_unknown_handler() -> MethodHandler {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::client::{ClientOptions, IpcClient};
-    use crate::endpoint::IpcBus;
-    use crate::rpc::methods as m;
-    use std::time::Duration;
-    /// Owner-only tempdir: `tempfile` respects the process umask, and the
-    /// daemon custody attestation rejects group/world-writable ancestors, so
-    /// tests pin mode 0700 to stay umask-independent.
-    fn tempdir() -> std::io::Result<tempfile::TempDir> {
-        let dir = tempfile::tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(dir)
-    }
-
-    #[tokio::test]
-    async fn second_hello_cannot_switch_bound_identity() {
-        use crate::frame::{read_frame, write_frame};
-        use crate::rpc::{HelloParams, RpcRequest, RpcResponse};
-        use crate::transport::connect;
-
-        let dir = tempdir().unwrap();
-        let endpoint = Endpoint::default_for(dir.path(), IpcBus::Daemon);
-        let auth = AuthGate::local_user();
-        let cred_a = auth
-            .issue_client_credential("agent-a", auth.own_user_id())
-            .unwrap();
-        let cred_b = auth
-            .issue_client_credential("agent-b", auth.own_user_id())
-            .unwrap();
-        let server = Arc::new(IpcServer::new(
-            ServerConfig::new(endpoint.clone(), auth, "test", "0.0.1"),
-            reject_unknown_handler(),
-        ));
-        let serve = Arc::clone(&server);
-        let handle = tokio::spawn(async move {
-            let _ = serve.serve().await;
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Attack path: raw second HELLO on the same connection must not rebind.
-        let mut conn = connect(&endpoint).await.expect("connect");
-        let hello_a = RpcRequest::new(
-            m::HELLO,
-            Some(json!(HelloParams {
-                token: String::new(),
-                client_name: "label-a".into(),
-                owner: Some("spoofed-owner-a".into()),
-                client_version: Some("1.0.0".into()),
-                client_credential: Some(cred_a),
-            })),
-        );
-        write_frame(&mut conn, &hello_a.to_bytes().unwrap())
-            .await
-            .unwrap();
-        let first = RpcResponse::from_bytes(&read_frame(&mut conn).await.unwrap()).unwrap();
-        let first_val = first.into_result().expect("first hello ok");
-        assert_eq!(first_val["principal"], "client:agent-a");
-
-        let hello_b = RpcRequest::new(
-            m::HELLO,
-            Some(json!(HelloParams {
-                token: String::new(),
-                client_name: "label-b-as-admin".into(),
-                owner: Some("spoofed-owner-b".into()),
-                client_version: Some("9.9.9".into()),
-                client_credential: Some(cred_b.clone()),
-            })),
-        );
-        write_frame(&mut conn, &hello_b.to_bytes().unwrap())
-            .await
-            .unwrap();
-        let second = RpcResponse::from_bytes(&read_frame(&mut conn).await.unwrap()).unwrap();
-        match second.into_result() {
-            Err(IpcError::Remote { code, message }) => {
-                assert_eq!(code, app_error::UNAUTHORIZED);
-                assert!(
-                    message.to_ascii_lowercase().contains("already bound"),
-                    "{message}"
-                );
-            }
-            other => panic!("second hello must fail closed, got {other:?}"),
-        }
-
-        // Bound identity remains agent-a for subsequent methods on this conn.
-        let ping_req = RpcRequest::new(m::PING, None);
-        write_frame(&mut conn, &ping_req.to_bytes().unwrap())
-            .await
-            .unwrap();
-        let ping_resp = RpcResponse::from_bytes(&read_frame(&mut conn).await.unwrap()).unwrap();
-        ping_resp
-            .into_result()
-            .expect("ping under original principal");
-
-        // A fresh connection may authenticate as agent-b.
-        let client_b = IpcClient::new(
-            server.config().endpoint.clone(),
-            dir.path(),
-            ClientIdentity::new("label-b", "1.0.0"),
-            ClientOptions {
-                max_reconnect_attempts: 0,
-                ..ClientOptions::default()
-            },
-        )
-        .with_client_credential(cred_b);
-        client_b.ping().await.expect("other principal on new conn");
-
-        server.request_shutdown();
-        let _ = handle.await;
-    }
-
-    #[tokio::test]
-    async fn self_reported_name_does_not_become_principal() {
-        let dir = tempdir().unwrap();
-        let endpoint = Endpoint::default_for(dir.path(), IpcBus::Daemon);
-        let handler: MethodHandler = Arc::new(|_m, _p, client| {
-            Box::pin(async move { Ok(json!({ "principal": client.client_name })) })
-        });
-        let server = Arc::new(IpcServer::new(
-            ServerConfig::new(endpoint.clone(), AuthGate::local_user(), "test", "0.0.1"),
-            handler,
-        ));
-        let serve = Arc::clone(&server);
-        let handle = tokio::spawn(async move {
-            let _ = serve.serve().await;
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let client = IpcClient::new(
-            endpoint,
-            dir.path(),
-            ClientIdentity::new("i-am-root", "1.0.0"),
-            ClientOptions {
-                max_reconnect_attempts: 0,
-                ..ClientOptions::default()
-            },
-        );
-        let got = client.call("echo.who", None).await.expect("call");
-        let principal = got["principal"].as_str().unwrap();
-        assert_ne!(principal, "i-am-root");
-        assert!(
-            principal.starts_with("user:"),
-            "expected OS-derived principal, got {principal}"
-        );
-
-        server.request_shutdown();
-        let _ = handle.await;
-    }
-
-    #[tokio::test]
-    async fn revoked_principal_rejected_on_hello_and_dispatch() {
-        let dir = tempdir().unwrap();
-        let revoked: RevokedClients = Arc::new(RwLock::new(HashSet::new()));
-        let endpoint = Endpoint::default_for(dir.path(), IpcBus::Daemon);
-        let auth = AuthGate::local_user();
-        let cred = auth
-            .issue_client_credential("agent-a", auth.own_user_id())
-            .unwrap();
-        let handler: MethodHandler = Arc::new(|_m, _p, client| {
-            Box::pin(async move { Ok(json!({ "client": client.client_name })) })
-        });
-        let server = Arc::new(IpcServer::new(
-            ServerConfig::new(endpoint.clone(), auth, "test", "0.0.1")
-                .with_revoked_clients(Arc::clone(&revoked)),
-            handler,
-        ));
-        let serve = Arc::clone(&server);
-        let handle = tokio::spawn(async move {
-            let _ = serve.serve().await;
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let client = IpcClient::new(
-            endpoint.clone(),
-            dir.path(),
-            ClientIdentity::new("ignored-label", "1.0.0"),
-            ClientOptions {
-                max_reconnect_attempts: 0,
-                ..ClientOptions::default()
-            },
-        )
-        .with_client_credential(cred.clone());
-        let ok = client
-            .call("echo.who", None)
-            .await
-            .expect("pre-revoke call");
-        assert_eq!(ok["client"], "client:agent-a");
-
-        revoked.write().unwrap().insert("client:agent-a".into());
-
-        let denied = client
-            .call("echo.who", None)
-            .await
-            .expect_err("post-revoke dispatch");
-        match denied {
-            IpcError::Remote { code, .. } => assert_eq!(code, app_error::TOKEN_REVOKED),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        client.disconnect().await;
-        let hello_denied = client
-            .call(m::STATUS, None)
-            .await
-            .expect_err("revoked hello");
-        match hello_denied {
-            IpcError::Remote { code, .. } => assert_eq!(code, app_error::TOKEN_REVOKED),
-            IpcError::Unauthorized(_) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // Alias bypass: reconnect with a different self-reported name + same credential.
-        let alias = IpcClient::new(
-            endpoint,
-            dir.path(),
-            ClientIdentity::new("totally-different-alias", "9.9.9"),
-            ClientOptions {
-                max_reconnect_attempts: 0,
-                ..ClientOptions::default()
-            },
-        )
-        .with_client_credential(cred);
-        let alias_denied = alias.status().await.expect_err("alias must stay revoked");
-        match alias_denied {
-            IpcError::Remote { code, .. } => assert_eq!(code, app_error::TOKEN_REVOKED),
-            IpcError::Unauthorized(_) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-
-        server.request_shutdown();
-        let _ = handle.await;
-    }
-}
+mod tests;

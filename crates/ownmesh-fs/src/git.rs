@@ -3,15 +3,13 @@
 //! Runs the `git` CLI against a workspace-resolved repository path. Write-side
 //! git operations (add/commit/push) are intentionally out of scope.
 
-use crate::{FsError, FsResult, WorkspaceRoot};
+use crate::git_process::{run_git_capped, run_git_in_context, GIT_STDOUT_HARD_CAP};
+use crate::git_spool;
+use crate::{dunce_canonicalize, strip_workspace_root, FsError, FsResult, WorkspaceRoot};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 /// One porcelain status entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,7 +51,7 @@ pub struct GitStatusPage {
     pub truncated: bool,
 }
 
-/// Paginated unified-diff page (line-offset cursor).
+/// Paginated unified-diff page with an opaque snapshot cursor.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitDiffPage {
     pub repo_root: String,
@@ -64,7 +62,7 @@ pub struct GitDiffPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<u64>,
     pub exhausted: bool,
-    /// True when the combined diff text was truncated by `max_bytes` before paging.
+    /// True when more captured lines remain or Git hit the `max_bytes` ceiling.
     pub truncated: bool,
 }
 
@@ -87,7 +85,7 @@ pub struct GitDiffOpts {
     pub pathspec: Option<String>,
     /// Staged (`--cached`) diff when true.
     pub staged: bool,
-    /// Line offset cursor (0-based).
+    /// Opaque continuation from a previous diff page. Omit for a fresh capture.
     pub cursor: Option<u64>,
     pub limit: usize,
     /// Hard cap on raw diff bytes fetched from git.
@@ -110,13 +108,6 @@ fn default_diff_limit(n: usize) -> usize {
     }
 }
 
-/// Hard ceiling for a single git stdout capture (status or diff). Larger
-/// outputs must be retrieved via cursor pages; never `read_to_end` unbounded.
-const GIT_STDOUT_HARD_CAP: usize = 2 * 1024 * 1024;
-const GIT_STDERR_HARD_CAP: usize = 64 * 1024;
-/// Wall-clock ceiling for a single git subprocess (fail closed; kill on exceed).
-const GIT_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Run read-only `git status --porcelain=v1 -b` with entry pagination.
 ///
 /// # Errors
@@ -124,13 +115,14 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Returns an error when the repository path is invalid or outside the enforced
 /// workspace, or when a `git` subprocess cannot be run successfully.
 pub fn git_status(ws: &WorkspaceRoot, opts: &GitStatusOpts) -> FsResult<GitStatusPage> {
-    let repo = resolve_repo_context(ws, &opts.path)?;
+    let repo = resolve_repo_context(ws, &opts.path, false)?;
     // Cap status capture well under the hard ceiling; porcelain is line-oriented.
     let (output, byte_truncated) = run_git_capped_in_context(
         &repo,
         &["status", "--porcelain=v1", "-b", "--untracked-files=all"],
         512 * 1024,
     )?;
+    let output = String::from_utf8_lossy(&output);
     // Drop a trailing partial line when the byte cap cut mid-record so paging
     // never surfaces a corrupt porcelain row as a real path.
     let text = if byte_truncated && !output.ends_with('\n') {
@@ -139,7 +131,7 @@ pub fn git_status(ws: &WorkspaceRoot, opts: &GitStatusOpts) -> FsResult<GitStatu
             None => "",
         }
     } else {
-        output.as_str()
+        &output
     };
     let (branch, upstream, entries) = parse_porcelain_v1(text);
     // A truncated capture cannot prove cleanliness.
@@ -180,21 +172,9 @@ pub fn git_status(ws: &WorkspaceRoot, opts: &GitStatusOpts) -> FsResult<GitStatu
 /// This shares the no-hooks/no-fsmonitor, timeout and capped-child handling
 /// used by the other read-only Git helpers.
 pub fn git_head_oid(ws: &WorkspaceRoot, path: &Path) -> FsResult<String> {
-    let repo = resolve_repo_context(ws, path)?;
-    let (output, truncated) =
-        run_git_capped_in_context(&repo, &["rev-parse", "--verify", "HEAD"], 128)?;
-    let oid = output.trim();
-    if truncated
-        || !matches!(oid.len(), 40 | 64)
-        || !oid
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        return Err(FsError::InvalidPath(
-            "invalid bounded git HEAD object id".into(),
-        ));
-    }
-    Ok(oid.to_owned())
+    resolve_repo_context(ws, path, true)?
+        .head
+        .ok_or_else(invalid_head)
 }
 
 /// Run read-only `git diff` (or `--cached`) with line pagination.
@@ -210,289 +190,56 @@ pub fn git_head_oid(ws: &WorkspaceRoot, path: &Path) -> FsResult<String> {
 /// Returns an error when the repository path is invalid or outside the enforced
 /// workspace, or when a `git` subprocess cannot be run successfully.
 pub fn git_diff(ws: &WorkspaceRoot, opts: &GitDiffOpts) -> FsResult<GitDiffPage> {
-    let repo = resolve_repo_context(ws, &opts.path)?;
-    let mut args: Vec<String> = vec!["diff".into(), "--no-color".into(), "--no-ext-diff".into()];
-    if opts.staged {
-        args.push("--cached".into());
-    }
-    if let Some(ps) = &opts.pathspec {
-        args.push("--".into());
-        args.push(ps.clone());
-    }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let repo = resolve_repo_context(ws, &opts.path, false)?;
     let max_bytes = if opts.max_bytes == 0 {
         256 * 1024
     } else {
         opts.max_bytes.min(GIT_STDOUT_HARD_CAP)
     };
-    let start = cursor_to_index(opts.cursor);
-    let limit = default_diff_limit(opts.limit);
-
-    // Capture once into a durable line spool keyed by repo+args+byte budget so
-    // later cursors page the same snapshot. Re-running git and re-capturing only
-    // a prefix made cursors past that prefix return empty pages with another
-    // continuation cursor (zero forward progress).
-    let spool = load_or_build_diff_spool(&repo, &arg_refs, max_bytes)?;
-    let total_lines = spool.lines.len();
-    let byte_truncated = spool.truncated;
-
-    if start > total_lines || (start == total_lines && start > 0 && !byte_truncated) {
-        // Cursor past known snapshot with proven EOF → empty exhausted page.
-        // Cursor == total with truncated capture → visible stuck truncated state
-        // (no silent claim of completeness; no fabricated progress).
-        let exhausted = !byte_truncated;
-        return Ok(GitDiffPage {
-            repo_root: repo.root.to_string_lossy().into_owned(),
-            staged: opts.staged,
-            lines: Vec::new(),
-            next_cursor: (!exhausted).then(|| u64::try_from(start).unwrap_or(u64::MAX)),
-            exhausted,
-            truncated: byte_truncated,
-        });
-    }
-
-    let end = start.saturating_add(limit).min(total_lines);
-    let page_lines = spool.lines[start..end].to_vec();
-    let next_index = end;
-    let more_in_spool = next_index < total_lines;
-    // More content may exist beyond the byte cap even when the spool page ends.
-    let more_after_page = more_in_spool || (next_index >= total_lines && byte_truncated);
-    let exhausted = !more_after_page;
-    let next_cursor = (!exhausted).then(|| u64::try_from(next_index).unwrap_or(u64::MAX));
+    let request = git_spool::Request {
+        workspace: ws.root().to_path_buf(),
+        restricted: ws.enforce,
+        repo: repo.root.clone(),
+        git_dir: repo.git_dir.clone(),
+        common_dir: repo.common_dir.clone(),
+        staged: opts.staged,
+        pathspec: opts.pathspec.clone(),
+        max_bytes,
+    };
+    let (id, start, snapshot) = if let Some(cursor) = opts.cursor.filter(|&cursor| cursor != 0) {
+        git_spool::load(cursor, &request)?
+    } else {
+        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+        if opts.staged {
+            args.push("--cached");
+        }
+        if let Some(ps) = &opts.pathspec {
+            args.extend(["--", ps]);
+        }
+        let (raw, truncated) = run_git_capped_in_context(&repo, &args, max_bytes)?;
+        (0, 0, Arc::new(git_spool::Snapshot::new(&raw, truncated)))
+    };
+    let end = (start + default_diff_limit(opts.limit)).min(snapshot.len());
+    let lines = snapshot.lines(start, end);
+    let exhausted = end == snapshot.len() && !snapshot.truncated;
+    let next_cursor = if exhausted {
+        None
+    } else {
+        let id = if id == 0 {
+            git_spool::save(request, snapshot)?
+        } else {
+            id
+        };
+        Some(git_spool::cursor(id, end))
+    };
     Ok(GitDiffPage {
         repo_root: repo.root.to_string_lossy().into_owned(),
         staged: opts.staged,
-        lines: page_lines,
+        lines,
         next_cursor,
         exhausted,
-        truncated: byte_truncated || more_after_page,
+        truncated: !exhausted,
     })
-}
-
-/// Bounded durable git-diff line snapshot for stable offset pagination.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DiffSpool {
-    lines: Vec<String>,
-    truncated: bool,
-    /// SHA-256 of the raw captured bytes (integrity / debugging).
-    content_sha256: String,
-}
-
-fn diff_spool_dir() -> PathBuf {
-    // Per-user private state directory (not the shared world-writable temp root).
-    let base = std::env::var_os("OWNMESH_STATE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs_state_home().map(|h| h.join("OwnMesh").join("state")))
-        .unwrap_or_else(|| {
-            let mut p = std::env::temp_dir();
-            p.push(format!("ownmesh-{}", whoami_fallback()));
-            p.push("state");
-            p
-        });
-    base.join("git-diff-spool")
-}
-
-fn dirs_state_home() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-    }
-}
-
-fn whoami_fallback() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| format!("uid-{}", std::process::id()))
-}
-
-fn diff_spool_path(repo: &RepoContext, args: &[&str], max_bytes: usize) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(repo.cwd.to_string_lossy().as_bytes());
-    hasher.update([0]);
-    hasher.update(repo.root.to_string_lossy().as_bytes());
-    hasher.update([0]);
-    hasher.update(repo.git_dir.to_string_lossy().as_bytes());
-    hasher.update([0]);
-    for a in args {
-        hasher.update(a.as_bytes());
-        hasher.update([0]);
-    }
-    hasher.update(max_bytes.to_le_bytes());
-    // Bind to the creating process owner identity so cross-user path prediction
-    // alone cannot point at another principal's spool without also matching the dir.
-    hasher.update(whoami_fallback().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    diff_spool_dir().join(format!("{digest}.json"))
-}
-
-fn ensure_private_spool_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(dir)?;
-        let mut perms = meta.permissions();
-        perms.set_mode(0o700);
-        std::fs::set_permissions(dir, perms)?;
-    }
-    Ok(())
-}
-
-const DIFF_SPOOL_TTL_SECS: u64 = 15 * 60;
-const MAX_DIFF_SPOOLS: usize = 64;
-const MAX_DIFF_SPOOL_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-
-fn cleanup_diff_spools(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut files: Vec<(std::path::PathBuf, u64, u64)> = Vec::new();
-    for ent in rd.flatten() {
-        let path = ent.path();
-        let is_spool = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext == "json" || ext.starts_with("json."));
-        if !is_spool {
-            continue;
-        }
-        // Drop leftover temp files aggressively.
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.starts_with("json."))
-        {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        if now.saturating_sub(modified) > DIFF_SPOOL_TTL_SECS {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        files.push((path, modified, meta.len()));
-    }
-    // Newest first; drop oldest beyond count and total byte quotas.
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut kept_bytes = 0u64;
-    for (idx, (path, _, len)) in files.into_iter().enumerate() {
-        if idx >= MAX_DIFF_SPOOLS || kept_bytes.saturating_add(len) > MAX_DIFF_SPOOL_TOTAL_BYTES {
-            let _ = std::fs::remove_file(path);
-        } else {
-            kept_bytes = kept_bytes.saturating_add(len);
-        }
-    }
-}
-
-fn load_or_build_diff_spool(
-    repo: &RepoContext,
-    args: &[&str],
-    max_bytes: usize,
-) -> FsResult<DiffSpool> {
-    let path = diff_spool_path(repo, args, max_bytes);
-    if let Some(parent) = path.parent() {
-        let _ = ensure_private_spool_dir(parent);
-        cleanup_diff_spools(parent);
-    }
-
-    // Only trust an existing spool when it is a regular file we can open exclusively
-    // enough to hash, and the embedded content hash matches the line payload.
-    // Stat/ceiling BEFORE allocation so a huge attacker-controlled spool cannot
-    // force unbounded `read()` into daemon memory.
-    let spool_byte_ceiling = GIT_STDOUT_HARD_CAP.saturating_add(256 * 1024);
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        let oversize = usize::try_from(meta.len()).map_or(true, |n| n > spool_byte_ceiling);
-        if meta.file_type().is_symlink() || !meta.is_file() || oversize {
-            let _ = std::fs::remove_file(&path);
-        } else if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.len() <= spool_byte_ceiling {
-                if let Ok(spool) = serde_json::from_slice::<DiffSpool>(&bytes) {
-                    let mut hasher = Sha256::new();
-                    for (i, line) in spool.lines.iter().enumerate() {
-                        if i > 0 {
-                            hasher.update(b"\n");
-                        }
-                        hasher.update(line.as_bytes());
-                    }
-                    let recomputed = hex::encode(hasher.finalize());
-                    if spool.lines.len() <= 500_000
-                        && spool.lines.iter().map(String::len).sum::<usize>()
-                            <= GIT_STDOUT_HARD_CAP.saturating_mul(2)
-                        && spool.content_sha256 == recomputed
-                    {
-                        return Ok(spool);
-                    }
-                }
-            }
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-
-    let (raw, byte_truncated) = run_git_capped_in_context(repo, args, max_bytes)?;
-    // Keep only complete lines when truncated mid-line so paging stays stable.
-    let text = if byte_truncated && !raw.ends_with('\n') {
-        match raw.rfind('\n') {
-            Some(idx) => &raw[..=idx],
-            None => "",
-        }
-    } else {
-        raw.as_str()
-    };
-    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let mut hasher = Sha256::new();
-    for (i, line) in lines.iter().enumerate() {
-        if i > 0 {
-            hasher.update(b"\n");
-        }
-        hasher.update(line.as_bytes());
-    }
-    let content_sha256 = hex::encode(hasher.finalize());
-    let spool = DiffSpool {
-        lines,
-        truncated: byte_truncated,
-        content_sha256,
-    };
-    if let Ok(encoded) = serde_json::to_vec(&spool) {
-        // Exclusive random temp then rename into place (no predictable preseed window
-        // on the final name beyond the final rename).
-        let mut rand_tok = Sha256::new();
-        rand_tok.update(spool.content_sha256.as_bytes());
-        rand_tok.update(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos().to_le_bytes())
-                .unwrap_or([0; 16]),
-        );
-        rand_tok.update(std::process::id().to_le_bytes());
-        let tok = hex::encode(rand_tok.finalize());
-        let tmp = path.with_extension(format!("json.{}.tmp", &tok[..16]));
-        if std::fs::write(&tmp, &encoded).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-    Ok(spool)
 }
 
 fn cursor_to_index(cursor: Option<u64>) -> usize {
@@ -504,12 +251,17 @@ fn cursor_to_index(cursor: Option<u64>) -> usize {
 /// pathspec base, never the authority for choosing an index.
 #[derive(Debug)]
 struct RepoContext {
-    cwd: PathBuf,
     root: PathBuf,
     git_dir: PathBuf,
+    common_dir: PathBuf,
+    head: Option<String>,
 }
 
-fn resolve_repo_context(ws: &WorkspaceRoot, rel: &Path) -> FsResult<RepoContext> {
+fn resolve_repo_context(
+    ws: &WorkspaceRoot,
+    rel: &Path,
+    verify_head: bool,
+) -> FsResult<RepoContext> {
     let path = if ws.enforce {
         crate::custody::resolve_dir_enforced(ws, rel)?
     } else if rel.as_os_str().is_empty() {
@@ -520,277 +272,116 @@ fn resolve_repo_context(ws: &WorkspaceRoot, rel: &Path) -> FsResult<RepoContext>
     if !ws.enforce && !path.exists() {
         return Err(FsError::NotFound(path));
     }
-    // Capture the repository identity from the caller path before using the
-    // top-level as response metadata or a pathspec base.  In linked-worktree
-    // layouts, the reported top-level alone is not a safe substitute for this
-    // original git-dir/index context.
-    let toplevel = run_git(&path, &["rev-parse", "--show-toplevel"])?;
-    let root = PathBuf::from(toplevel.trim());
-    let git_dir = PathBuf::from(run_git(&path, &["rev-parse", "--absolute-git-dir"])?.trim());
-    if !git_dir.is_absolute() {
-        return Err(FsError::InvalidPath(
-            "git reported a non-absolute git directory".into(),
-        ));
+    // Discover Git's chosen index and shared object directory from the caller's
+    // context. A linked worktree's top-level need not select the same index.
+    let mut args = vec![
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        "--git-common-dir",
+    ];
+    if verify_head {
+        args.extend(["--verify", "HEAD"]);
     }
-    // Re-validate response metadata against the workspace boundary.  The
-    // original caller path was custody-checked above in restricted mode, and
-    // its discovered git-dir remains bound to subsequent commands.
-    if ws.enforce {
-        // Git toplevel is absolute; require it to sit under the workspace root.
-        let checked = ws.resolve(&root)?;
-        let _ = crate::custody::resolve_dir_enforced(ws, &checked)?;
-        return Ok(RepoContext {
-            cwd: path,
-            root: checked,
-            git_dir,
-        });
+    let (output, truncated) = run_git_capped(&path, &args, 64 * 1024)?;
+    let malformed = || FsError::InvalidPath("invalid git repository discovery output".into());
+    if truncated {
+        return Err(malformed());
     }
-    let checked = ws.resolve(&root)?;
-    // A relative Git request is workspace-relative even in Full Access mode.
-    // Do not let repository-local `core.worktree` configuration silently
-    // retarget that request to a different registered (or arbitrary) tree.
-    // Absolute Full Access requests retain their existing explicit escape hatch.
-    if !rel.is_absolute() && !checked.starts_with(ws.root()) {
-        return Err(FsError::GitWorktreeOutsideWorkspace);
+    let mut records = output.split(|&b| b == b'\n');
+    let root = git_path(records.next().ok_or_else(malformed)?)?;
+    let git_dir = git_path(records.next().ok_or_else(malformed)?)?;
+    let common_dir = git_path(records.next().ok_or_else(malformed)?)?;
+    let head = if verify_head {
+        Some(parse_oid(records.next().ok_or_else(malformed)?)?)
+    } else {
+        None
+    };
+    if records.next() != Some(b"")
+        || records.next().is_some()
+        || !root.is_absolute()
+        || !git_dir.is_absolute()
+        || !common_dir.is_absolute()
+    {
+        return Err(malformed());
     }
+    let checked_dir = |dir: &Path| {
+        let checked = dunce_canonicalize(dir).map_err(|source| FsError::Io {
+            path: Some(dir.to_path_buf()),
+            source,
+        })?;
+        // Absolute Full Access requests retain their explicit escape hatch.
+        if (ws.enforce || !rel.is_absolute()) && strip_workspace_root(&checked, ws.root()).is_none()
+        {
+            return Err(FsError::GitWorktreeOutsideWorkspace);
+        }
+        if ws.enforce {
+            return crate::custody::resolve_dir_enforced(ws, &checked);
+        }
+        Ok(checked)
+    };
+    let root = checked_dir(&root)?;
+    let git_dir = checked_dir(&git_dir)?;
+    let common_dir = checked_dir(&common_dir)?;
     Ok(RepoContext {
-        cwd: path,
-        root: checked,
+        root,
         git_dir,
+        common_dir,
+        head,
     })
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> FsResult<String> {
-    let (out, truncated) = run_git_capped(cwd, args, GIT_STDOUT_HARD_CAP)?;
-    if truncated {
-        return Err(FsError::Io {
-            path: Some(cwd.to_path_buf()),
-            source: std::io::Error::other(format!(
-                "git {} output exceeded {} byte capture ceiling",
-                args.first().unwrap_or(&""),
-                GIT_STDOUT_HARD_CAP
-            )),
-        });
-    }
-    Ok(out)
+fn invalid_head() -> FsError {
+    FsError::InvalidPath("invalid bounded git HEAD object id".into())
 }
 
-/// Run a Git operation bound to the git dir and worktree discovered from the
-/// original caller path.  We may run from the reported top-level to preserve
-/// repository-relative pathspec behavior, but do not rely on that directory to
-/// choose the git dir or index: those are bound explicitly below.
+fn parse_oid(bytes: &[u8]) -> FsResult<String> {
+    let oid = std::str::from_utf8(bytes)
+        .map_err(|_| invalid_head())?
+        .trim_end_matches('\r');
+    if !matches!(oid.len(), 40 | 64)
+        || !oid
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid_head());
+    }
+    Ok(oid.to_owned())
+}
+
+fn git_path(bytes: &[u8]) -> FsResult<PathBuf> {
+    #[cfg(windows)]
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(FsError::InvalidPath("invalid Git path".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(windows)]
+    {
+        std::str::from_utf8(bytes)
+            .map(PathBuf::from)
+            .map_err(|err| FsError::InvalidPath(format!("invalid Git path: {err}")))
+    }
+}
+
 fn run_git_capped_in_context(
     repo: &RepoContext,
     args: &[&str],
     max_stdout: usize,
-) -> FsResult<(String, bool)> {
-    let git_dir = repo.git_dir.to_string_lossy();
-    let work_tree = repo.root.to_string_lossy();
-    let mut context_args = Vec::with_capacity(args.len() + 4);
-    context_args.extend([
-        "--git-dir",
-        git_dir.as_ref(),
-        "--work-tree",
-        work_tree.as_ref(),
-    ]);
-    context_args.extend_from_slice(args);
-    run_git_capped(&repo.root, &context_args, max_stdout)
-}
-
-/// Spawn git with piped stdout/stderr, concurrent capped drains, and a hard timeout.
-/// Returns `(lossy_utf8_stdout, truncated)` where truncated means more stdout bytes
-/// were available than returned (visible to callers; never silent).
-///
-/// Drains stdout and stderr on separate threads so a process that fills stderr before
-/// stdout cannot deadlock the pipes. On timeout the child process tree is killed.
-fn run_git_capped(cwd: &Path, args: &[&str], max_stdout: usize) -> FsResult<(String, bool)> {
-    let max_stdout = max_stdout.clamp(1, GIT_STDOUT_HARD_CAP);
-    // Point global/system config at a guaranteed-empty path so untrusted
-    // includeIf/fsmonitor/hooks from the operator home directory cannot run.
-    #[cfg(windows)]
-    let empty_config = "NUL";
-    #[cfg(not(windows))]
-    let empty_config = "/dev/null";
-    // Force-disable repo-local fsmonitor/hooks helpers even when the target
-    // repository enables them — read-only status/diff must not exec unapproved
-    // helpers from .git/config.
-    let mut git_argv: Vec<&str> = vec![
-        "-c",
-        "core.fsmonitor=",
-        "-c",
-        "core.fsmonitorHookVersion=",
-        "-c",
-        "fsmonitor.allowRemote=false",
-        "-c",
-        "core.useBuiltinFSMonitor=false",
+) -> FsResult<(Vec<u8>, bool)> {
+    let mut context_args = vec![
+        OsStr::new("--git-dir"),
+        repo.git_dir.as_os_str(),
+        OsStr::new("--work-tree"),
+        repo.root.as_os_str(),
     ];
-    git_argv.extend_from_slice(args);
-    let mut child = Command::new("git")
-        .args(&git_argv)
-        .current_dir(cwd)
-        // Reduce untrusted-repo execution surface for read-only captures.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", empty_config)
-        .env("GIT_CONFIG_SYSTEM", empty_config)
-        .env("GIT_PROTOCOL_FROM_USER", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| FsError::Io {
-            path: Some(cwd.to_path_buf()),
-            source,
-        })?;
-
-    let stdout = child.stdout.take().ok_or_else(|| FsError::Io {
-        path: Some(cwd.to_path_buf()),
-        source: std::io::Error::other("git stdout pipe missing"),
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| FsError::Io {
-        path: Some(cwd.to_path_buf()),
-        source: std::io::Error::other("git stderr pipe missing"),
-    })?;
-
-    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool)>();
-    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
-
-    thread::spawn(move || {
-        let _ = out_tx.send(read_capped(stdout, max_stdout));
-    });
-    thread::spawn(move || {
-        let (buf, _truncated) = read_capped(stderr, GIT_STDERR_HARD_CAP);
-        let _ = err_tx.send(buf);
-    });
-
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let mut out_buf = None;
-    let mut err_buf = None;
-    let mut timed_out = false;
-
-    // Wait for both drains or timeout; kill child on timeout so pipes unblock.
-    while out_buf.is_none() || err_buf.is_none() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            timed_out = true;
-            kill_git_child(&mut child);
-            break;
-        }
-        if out_buf.is_none() {
-            match out_rx.recv_timeout(Duration::from_millis(50).min(remaining)) {
-                Ok(v) => out_buf = Some(v),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    out_buf = Some((Vec::new(), false));
-                }
-            }
-        }
-        if err_buf.is_none() {
-            match err_rx.recv_timeout(
-                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
-            ) {
-                Ok(v) => err_buf = Some(v),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    err_buf = Some(Vec::new());
-                }
-            }
-        }
-    }
-
-    // Collect any late drain results after kill (bounded wait).
-    if out_buf.is_none() {
-        out_buf = out_rx.recv_timeout(Duration::from_secs(2)).ok();
-    }
-    if err_buf.is_none() {
-        err_buf = err_rx.recv_timeout(Duration::from_secs(2)).ok();
-    }
-
-    let status = if timed_out {
-        let _ = child.try_wait();
-        None
-    } else {
-        Some(child.wait().map_err(|source| FsError::Io {
-            path: Some(cwd.to_path_buf()),
-            source,
-        })?)
-    };
-
-    if timed_out {
-        return Err(FsError::Io {
-            path: Some(cwd.to_path_buf()),
-            source: std::io::Error::other(format!(
-                "git {} exceeded {}s wall-clock capture timeout and was killed",
-                args.first().unwrap_or(&""),
-                GIT_TIMEOUT.as_secs()
-            )),
-        });
-    }
-
-    let (out_buf, truncated) = out_buf.unwrap_or_default();
-    let err_buf = err_buf.unwrap_or_default();
-    let status = status.expect("status set when not timed out");
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&err_buf);
-        return Err(FsError::Io {
-            path: Some(cwd.to_path_buf()),
-            source: std::io::Error::other(format!(
-                "git {} failed ({}): {}",
-                args.first().unwrap_or(&""),
-                status,
-                stderr.trim()
-            )),
-        });
-    }
-    Ok((String::from_utf8_lossy(&out_buf).into_owned(), truncated))
-}
-
-fn read_capped(mut pipe: impl Read, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
-    let mut tmp = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        if buf.len() >= max_bytes {
-            truncated = true;
-            let mut discard = [0_u8; 8192];
-            while pipe.read(&mut discard).unwrap_or(0) > 0 {}
-            break;
-        }
-        let want = (max_bytes - buf.len()).min(tmp.len());
-        match pipe.read(&mut tmp[..want]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-        }
-    }
-    (buf, truncated)
-}
-
-fn kill_git_child(child: &mut Child) {
-    let pid = child.id();
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    context_args.extend(args.iter().map(OsStr::new));
+    run_git_in_context(&repo.root, &repo.common_dir, &context_args, max_stdout)
 }
 
 fn parse_porcelain_v1(text: &str) -> (Option<String>, Option<String>, Vec<GitStatusEntry>) {
@@ -835,6 +426,7 @@ mod tests {
     use crate::WorkspaceRoot;
     use std::fmt::Write as _;
     use std::fs;
+    use std::process::Command;
     use tempfile::tempdir;
 
     fn init_repo(dir: &Path) {
@@ -984,10 +576,9 @@ mod tests {
 
         let ws = WorkspaceRoot::new(dir.path(), true).unwrap();
         let requested = PathBuf::from("primary");
-        let repo = resolve_repo_context(&ws, &requested).unwrap();
+        let repo = resolve_repo_context(&ws, &requested, false).unwrap();
         // `--show-toplevel` is metadata; it must not replace the original
         // caller context used to select the git dir and index.
-        assert_eq!(repo.cwd, crate::dunce_canonicalize(&primary).unwrap());
         assert_eq!(repo.root, crate::dunce_canonicalize(&linked).unwrap());
         assert_eq!(
             repo.git_dir,
@@ -1204,9 +795,8 @@ R  old.txt -> new.txt
         // Force a small capture by calling run_git_capped through a local helper path:
         // git_status uses 512 KiB; instead assert the truncated field plumbing via
         // a direct capped capture that mirrors the status argv.
-        let repo = resolve_repo_context(&ws, Path::new("")).unwrap();
         let (output, truncated) = run_git_capped(
-            &repo.cwd,
+            ws.root(),
             &["status", "--porcelain=v1", "-b", "--untracked-files=all"],
             2_048,
         )
@@ -1217,6 +807,7 @@ R  old.txt -> new.txt
             output.len()
         );
         // Re-parse the way git_status does and ensure clean/exhausted stay false.
+        let output = String::from_utf8(output).unwrap();
         let text = if truncated && !output.ends_with('\n') {
             match output.rfind('\n') {
                 Some(idx) => &output[..=idx],
