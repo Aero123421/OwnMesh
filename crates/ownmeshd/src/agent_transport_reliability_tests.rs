@@ -31,7 +31,12 @@ pub(super) fn test_config(dir: &Path, device: &DeviceId, issuer: &str) -> AgentT
     }
 }
 
-fn inbound_raw(device: &DeviceId, seq: u64, message_id: &str, message_type: &str) -> String {
+pub(super) fn inbound_raw(
+    device: &DeviceId,
+    seq: u64,
+    message_id: &str,
+    message_type: &str,
+) -> String {
     let envelope = Envelope {
         protocol: PROTOCOL_DEVICE_V1.into(),
         message_id: MessageId::parse(message_id).unwrap(),

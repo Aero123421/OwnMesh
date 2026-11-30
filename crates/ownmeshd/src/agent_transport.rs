@@ -1672,7 +1672,14 @@ async fn wait_for_type(
 ) -> Result<Envelope, String> {
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         loop {
-            match receive_frame(socket, config, state).await? {
+            let frame = receive_frame(socket, config, state).await?;
+            let (InboundFrame::New { envelope, .. } | InboundFrame::Duplicate(envelope)) = &frame;
+            // Containment may interrupt the handshake; surface the exact
+            // sentinel so `run()` enforces it instead of reconnecting.
+            if let Some(signal) = containment::Signal::from_frame_type(&envelope.message_type) {
+                return Err(signal.error().to_owned());
+            }
+            match frame {
                 InboundFrame::Duplicate(_) => {}
                 InboundFrame::New { envelope, .. } if envelope.message_type == expected => {
                     return Ok(envelope);
@@ -2120,6 +2127,14 @@ fn parse_and_record_inbound(
     if envelope.device_id != config.device_id {
         return Err("control-plane envelope device_id mismatch".into());
     }
+    // Out-of-band containment (`seq: 0`) is honoured without touching the
+    // replay cursor: it neither advances `last_server_seq` nor is persisted.
+    if envelope.seq == 0 && containment::Signal::from_frame_type(&envelope.message_type).is_some() {
+        return Ok(InboundFrame::New {
+            raw: raw.to_owned(),
+            envelope,
+        });
+    }
     if envelope.seq > MAX_SAFE_JSON_INTEGER {
         return Err("control-plane envelope seq exceeds JSON safe-integer range".into());
     }
@@ -2199,16 +2214,13 @@ async fn handle_live_frame(
         InboundFrame::New { raw, envelope } => (Some(raw), envelope),
         InboundFrame::Duplicate(envelope) => (None, envelope),
     };
+    if let Some(signal) = containment::Signal::from_frame_type(&envelope.message_type) {
+        return Err(signal.error().to_owned());
+    }
     match envelope.message_type.as_str() {
         "pong" => {
             config.edge.observe_pong(&envelope.payload);
             Ok(())
-        }
-        "control.wipe" | "control.lockdown" => {
-            let signal = containment::Signal::from_frame_type(&envelope.message_type);
-            Err(signal
-                .map_or("unknown control frame", |s| s.error())
-                .to_owned())
         }
         "workspace.registry.ack" => validate_workspace_registry_ack(&envelope.payload),
         "ping" => {

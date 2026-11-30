@@ -7,8 +7,12 @@
 //! | WebSocket close `4403`          | device contained   | persist tombstone, exit 78          |
 //! | HTTP `410 Gone` on connect      | device tombstoned  | persist tombstone, exit 78          |
 //! | `control.wipe` frame            | wipe ordered       | persist tombstone, exit 78          |
+//! | `control.revoke` frame          | device revoked     | persist tombstone, exit 78          |
 //! | WebSocket close `4008`          | global lockdown    | persist `lockdown.flag`, stop remote|
 //! | `control.lockdown` frame        | global lockdown    | persist `lockdown.flag`, stop remote|
+//!
+//! The frames may arrive out of band with `seq: 0` (even mid-handshake); such
+//! a frame is honoured without advancing or persisting the replay cursor.
 //!
 //! None of these ever reconnects. Exit status 78 matches the systemd unit's
 //! `RestartPreventExitStatus=78`. Both flags are written with
@@ -58,15 +62,17 @@ pub(super) enum Signal {
     CloseLockdown,
     HttpGone,
     WipeFrame,
+    RevokeFrame,
     LockdownFrame,
 }
 
 impl Signal {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::CloseContained,
         Self::CloseLockdown,
         Self::HttpGone,
         Self::WipeFrame,
+        Self::RevokeFrame,
         Self::LockdownFrame,
     ];
 
@@ -78,6 +84,7 @@ impl Signal {
             Self::CloseLockdown => "OWNMESH_E_GLOBAL_LOCKDOWN: WebSocket closed with 4008",
             Self::HttpGone => "OWNMESH_E_DEVICE_GONE: connect returned HTTP 410",
             Self::WipeFrame => "OWNMESH_E_DEVICE_WIPED: control.wipe received",
+            Self::RevokeFrame => "OWNMESH_E_DEVICE_REVOKED: control.revoke received",
             Self::LockdownFrame => "OWNMESH_E_GLOBAL_LOCKDOWN: control.lockdown received",
         }
     }
@@ -105,6 +112,7 @@ impl Signal {
     pub(super) fn from_frame_type(message_type: &str) -> Option<Self> {
         match message_type {
             "control.wipe" => Some(Self::WipeFrame),
+            "control.revoke" => Some(Self::RevokeFrame),
             "control.lockdown" => Some(Self::LockdownFrame),
             _ => None,
         }
@@ -113,9 +121,11 @@ impl Signal {
     const fn exit(self) -> ContainmentExit {
         match self {
             Self::CloseLockdown | Self::LockdownFrame => ContainmentExit::Lockdown,
-            Self::CloseContained | Self::HttpGone | Self::WipeFrame => ContainmentExit::Wiped {
-                exit_code: EXIT_WIPED,
-            },
+            Self::CloseContained | Self::HttpGone | Self::WipeFrame | Self::RevokeFrame => {
+                ContainmentExit::Wiped {
+                    exit_code: EXIT_WIPED,
+                }
+            }
         }
     }
 }
@@ -213,11 +223,12 @@ mod tests {
     }
 
     #[test]
-    fn close_4403_and_http_410_and_wipe_frame_exit_78_and_tombstone() {
+    fn close_4403_http_410_wipe_and_revoke_frames_exit_78_and_tombstone() {
         for signal in [
             Signal::from_close_code(4403).unwrap(),
             Signal::from_http_status(410).unwrap(),
             Signal::from_frame_type("control.wipe").unwrap(),
+            Signal::from_frame_type("control.revoke").unwrap(),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (exit, persisted) = enforce(dir.path(), &device(), signal);

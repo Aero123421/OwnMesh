@@ -7,6 +7,9 @@
 //! on the final root, so a long-expired shipped `1.root.json` still chains
 //! forward safely. Timestamp and snapshot metadata are then verified against
 //! the final root with monotonic versions and expiry (freeze protection).
+//! Every role's version must be at least 1, and when `timestamp.json` lists
+//! the snapshot's `length` / `hashes.sha256`, the raw snapshot bytes must
+//! match them before any signature is checked (§5.5.2).
 //!
 //! Signatures cover OLPC canonical JSON of `signed` (sorted keys, no
 //! whitespace, integers only). Key IDs must equal the SHA-256 of the
@@ -166,6 +169,7 @@ impl TrustedRoot {
         if parsed.kind != "root" {
             return Err(malformed("root", "_type must be root"));
         }
+        require_positive_version("root", parsed.version)?;
         let mut keys = BTreeMap::new();
         for (keyid, key) in &parsed.keys {
             keys.insert(keyid.clone(), parse_ed25519_key(keyid, key)?);
@@ -291,6 +295,10 @@ pub struct TimestampInfo {
     pub version: u64,
     /// Snapshot version the timestamp commits to.
     pub snapshot_version: u64,
+    /// Snapshot file length, when the timestamp lists it.
+    pub snapshot_length: Option<u64>,
+    /// Snapshot file SHA-256, when the timestamp lists `hashes`.
+    pub snapshot_sha256: Option<[u8; 32]>,
 }
 
 /// Verify `timestamp.json` (TUF §5.4): threshold, no rollback below
@@ -306,23 +314,49 @@ pub fn verify_timestamp(
     now_unix: i64,
 ) -> TufResult<TimestampInfo> {
     let signed = verify_versioned(root, "timestamp", bytes, previous_version, now_unix)?;
-    let snapshot_version = signed
+    let entry = signed
         .meta
         .get("snapshot.json")
-        .and_then(|entry| entry.get("version"))
+        .ok_or_else(|| malformed("timestamp", "missing meta.snapshot.json"))?;
+    let snapshot_version = entry
+        .get("version")
         .and_then(Value::as_u64)
         .ok_or_else(|| malformed("timestamp", "missing meta.snapshot.json.version"))?;
+    // Present-but-malformed length or hashes fail closed.
+    let snapshot_length = entry
+        .get("length")
+        .map(|length| {
+            length
+                .as_u64()
+                .ok_or_else(|| malformed("timestamp", "invalid meta.snapshot.json.length"))
+        })
+        .transpose()?;
+    let snapshot_sha256 = entry
+        .get("hashes")
+        .map(|hashes| {
+            hashes
+                .get("sha256")
+                .and_then(Value::as_str)
+                .and_then(|digest| hex::decode(digest).ok())
+                .and_then(|raw| <[u8; 32]>::try_from(raw.as_slice()).ok())
+                .ok_or_else(|| malformed("timestamp", "invalid meta.snapshot.json.hashes.sha256"))
+        })
+        .transpose()?;
     Ok(TimestampInfo {
         version: signed.version,
         snapshot_version,
+        snapshot_length,
+        snapshot_sha256,
     })
 }
 
-/// Verify `snapshot.json` (TUF §5.5) against a verified timestamp.
+/// Verify `snapshot.json` (TUF §5.5) against a verified timestamp: the raw
+/// `bytes` must match the timestamp's listed length and SHA-256 first.
 ///
 /// # Errors
 ///
-/// Returns [`TufError`] on bad signatures, version mismatch, rollback, or freeze.
+/// Returns [`TufError`] on a length/hash mismatch, bad signatures, version
+/// mismatch, rollback, or freeze.
 pub fn verify_snapshot(
     root: &TrustedRoot,
     bytes: &[u8],
@@ -330,6 +364,24 @@ pub fn verify_snapshot(
     previous_version: Option<u64>,
     now_unix: i64,
 ) -> TufResult<u64> {
+    if timestamp
+        .snapshot_length
+        .is_some_and(|length| u64::try_from(bytes.len()) != Ok(length))
+    {
+        return Err(malformed(
+            "snapshot",
+            "length does not match timestamp meta",
+        ));
+    }
+    if timestamp
+        .snapshot_sha256
+        .is_some_and(|digest| <[u8; 32]>::from(Sha256::digest(bytes)) != digest)
+    {
+        return Err(malformed(
+            "snapshot",
+            "sha256 does not match timestamp meta",
+        ));
+    }
     let signed = verify_versioned(root, "snapshot", bytes, previous_version, now_unix)?;
     if signed.version != timestamp.snapshot_version {
         return Err(TufError::Version {
@@ -355,6 +407,7 @@ fn verify_versioned(
     if signed.kind != role {
         return Err(malformed(role, format!("_type must be {role}")));
     }
+    require_positive_version(role, signed.version)?;
     if let Some(previous) = previous_version {
         if signed.version < previous {
             return Err(TufError::Version {
@@ -371,6 +424,18 @@ fn verify_versioned(
         });
     }
     Ok(signed)
+}
+
+/// TUF metadata versions start at 1.
+fn require_positive_version(role: &'static str, version: u64) -> TufResult<()> {
+    if version == 0 {
+        return Err(TufError::Version {
+            role,
+            expected: ">= 1".into(),
+            found: 0,
+        });
+    }
+    Ok(())
 }
 
 fn parse_envelope(bytes: &[u8], role: &'static str) -> TufResult<(SignedEnvelope, Vec<u8>)> {
@@ -483,8 +548,15 @@ fn parse_utc_timestamp(role: &'static str, raw: &str) -> TufResult<i64> {
     };
     let (year, month, day) = (field(0, 4)?, field(5, 2)?, field(8, 2)?);
     let (hour, minute, second) = (field(11, 2)?, field(14, 2)?, field(17, 2)?);
-    let in_range = (1..=12).contains(&month) && (1..=31).contains(&day);
-    if !in_range || hour > 23 || minute > 59 || second > 60 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(bad()),
+    };
+    if !(1..=month_days).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return Err(bad());
     }
     // Howard Hinnant's days_from_civil.

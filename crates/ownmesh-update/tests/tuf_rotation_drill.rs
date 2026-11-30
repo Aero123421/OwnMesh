@@ -234,6 +234,142 @@ fn timestamp_and_snapshot_enforce_freeze_and_rollback_protection() {
 }
 
 #[test]
+fn version_zero_metadata_is_refused_for_every_role() {
+    let zero_root = sign(&root_signed(0, FUTURE, &[&key(1)], 1), &[&key(1)]);
+    assert!(matches!(
+        TrustedRoot::from_initial(&zero_root),
+        Err(TufError::Version {
+            role: "root",
+            found: 0,
+            ..
+        })
+    ));
+    let root = walk(&rotation_chain(FUTURE)).unwrap();
+    let zero_timestamp = versioned(
+        "timestamp",
+        0,
+        FUTURE,
+        &json!({ "snapshot.json": { "version": 1 } }),
+    );
+    assert!(matches!(
+        verify_timestamp(&root, &zero_timestamp, None, NOW),
+        Err(TufError::Version {
+            role: "timestamp",
+            found: 0,
+            ..
+        })
+    ));
+    let info = verify_timestamp(
+        &root,
+        &versioned(
+            "timestamp",
+            1,
+            FUTURE,
+            &json!({ "snapshot.json": { "version": 0 } }),
+        ),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_snapshot(
+            &root,
+            &versioned("snapshot", 0, FUTURE, &json!({})),
+            &info,
+            None,
+            NOW
+        ),
+        Err(TufError::Version {
+            role: "snapshot",
+            found: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn expires_must_be_a_real_calendar_day() {
+    let root_expiring = |expires: &str| {
+        TrustedRoot::from_initial(&sign(&root_signed(1, expires, &[&key(1)], 1), &[&key(1)]))
+    };
+    for bad in [
+        "2030-02-31T00:00:00Z",
+        "2030-02-29T00:00:00Z",
+        "2100-02-29T00:00:00Z",
+        "2030-04-31T00:00:00Z",
+        "2030-13-01T00:00:00Z",
+        "2030-01-00T00:00:00Z",
+    ] {
+        assert!(
+            matches!(
+                root_expiring(bad),
+                Err(TufError::Malformed { role: "root", .. })
+            ),
+            "{bad}"
+        );
+    }
+    for leap_day in ["2028-02-29T00:00:00Z", "2000-02-29T00:00:00Z"] {
+        assert_eq!(root_expiring(leap_day).unwrap().expires(), leap_day);
+    }
+}
+
+#[test]
+fn snapshot_must_match_timestamp_length_and_sha256() {
+    let root = walk(&rotation_chain(FUTURE)).unwrap();
+    let snapshot = versioned("snapshot", 7, FUTURE, &json!({}));
+    let tampered = versioned(
+        "snapshot",
+        7,
+        FUTURE,
+        &json!({ "targets.json": { "version": 1 } }),
+    );
+    let digest = hex::encode(Sha256::digest(&snapshot));
+    let timestamp_with = |meta: Value| {
+        let bytes = versioned("timestamp", 9, FUTURE, &json!({ "snapshot.json": meta }));
+        verify_timestamp(&root, &bytes, None, NOW)
+    };
+
+    let pinned = timestamp_with(json!({
+        "version": 7,
+        "length": snapshot.len(),
+        "hashes": { "sha256": digest },
+    }))
+    .unwrap();
+    assert_eq!(pinned.snapshot_length, Some(snapshot.len() as u64));
+    assert_eq!(verify_snapshot(&root, &snapshot, &pinned, None, NOW), Ok(7));
+    // Validly signed by the snapshot role, but not the file the timestamp named.
+    let error = verify_snapshot(&root, &tampered, &pinned, None, NOW).unwrap_err();
+    assert!(error.to_string().contains("length"), "{error}");
+
+    let hash_only =
+        timestamp_with(json!({ "version": 7, "hashes": { "sha256": "00".repeat(32) } })).unwrap();
+    let error = verify_snapshot(&root, &snapshot, &hash_only, None, NOW).unwrap_err();
+    assert!(error.to_string().contains("sha256"), "{error}");
+
+    let length_only =
+        timestamp_with(json!({ "version": 7, "length": snapshot.len() + 1 })).unwrap();
+    assert!(verify_snapshot(&root, &snapshot, &length_only, None, NOW).is_err());
+
+    for bad in [
+        json!({ "version": 7, "length": "12" }),
+        json!({ "version": 7, "hashes": {} }),
+        json!({ "version": 7, "hashes": { "sha256": "zz" } }),
+        json!({ "version": 7, "hashes": { "sha512": digest } }),
+    ] {
+        assert!(
+            matches!(
+                timestamp_with(bad.clone()),
+                Err(TufError::Malformed {
+                    role: "timestamp",
+                    ..
+                })
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn canonical_json_sorts_keys_escapes_and_rejects_floats() {
     let value = json!({"b": 1, "a": ["x\"y", true, null], "_type": "root"});
     assert_eq!(

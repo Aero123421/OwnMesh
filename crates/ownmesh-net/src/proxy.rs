@@ -9,7 +9,7 @@
 use crate::error::NetError;
 use base64::Engine as _;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use url::Url;
 
@@ -160,13 +160,14 @@ impl ProxyConfig {
     ///
     /// The returned text contains `Proxy-Authorization` when configured: send
     /// it, never log it.
-    #[must_use]
-    pub fn connect_request(&self, target_host: &str, target_port: u16) -> String {
-        let authority = if target_host.contains(':') {
-            format!("[{target_host}]:{target_port}")
-        } else {
-            format!("{target_host}:{target_port}")
-        };
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::InvalidProxy`] when the target is not a plain host
+    /// name or IP literal (CRLF/header injection, userinfo, paths, brackets
+    /// around a non-IPv6 host) or the port is `0`.
+    pub fn connect_request(&self, target_host: &str, target_port: u16) -> Result<String, NetError> {
+        let authority = connect_authority(target_host, target_port)?;
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(authorization) = &self.authorization {
             request.push_str("Proxy-Authorization: ");
@@ -174,7 +175,7 @@ impl ProxyConfig {
             request.push_str("\r\n");
         }
         request.push_str("\r\n");
-        request
+        Ok(request)
     }
 
     /// Send `CONNECT` over an already-dialed proxy `stream` and wait for `200`.
@@ -184,6 +185,7 @@ impl ProxyConfig {
     ///
     /// # Errors
     ///
+    /// [`NetError::InvalidProxy`] for an unsafe target (nothing is sent),
     /// [`NetError::ProxyAuthRequired`] on `407`, [`NetError::ProxyConnectFailed`]
     /// on any other non-2xx, [`NetError::Io`] on transport failures.
     pub async fn establish_tunnel<S>(
@@ -195,7 +197,7 @@ impl ProxyConfig {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let request = self.connect_request(target_host, target_port);
+        let request = self.connect_request(target_host, target_port)?;
         stream
             .write_all(request.as_bytes())
             .await
@@ -223,6 +225,36 @@ impl ProxyConfig {
             }),
         }
     }
+}
+
+/// `host:port` / `[ipv6]:port` authority for `CONNECT`; never echoes the
+/// rejected host (it may carry injected control characters).
+fn connect_authority(target_host: &str, target_port: u16) -> Result<String, NetError> {
+    let invalid = || NetError::InvalidProxy("unsafe CONNECT target".into());
+    if target_port == 0 {
+        return Err(invalid());
+    }
+    let bare = target_host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(target_host);
+    let unsafe_byte = |b: u8| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'?' | b'#' | b'@' | b'[' | b']' | b'\\')
+    };
+    if bare.is_empty() || bare.bytes().any(unsafe_byte) {
+        return Err(invalid());
+    }
+    if bare.contains(':') {
+        let ip: Ipv6Addr = bare.parse().map_err(|_| invalid())?;
+        return Ok(format!("[{ip}]:{target_port}"));
+    }
+    if bare.len() != target_host.len() {
+        // Brackets are only valid around an IPv6 literal.
+        return Err(invalid());
+    }
+    Ok(format!("{bare}:{target_port}"))
 }
 
 fn parse_status(header: &[u8]) -> Option<u16> {
@@ -263,19 +295,33 @@ fn parse_no_proxy(raw: &str) -> Result<Vec<NoProxyRule>, NetError> {
             rules.push(NoProxyRule::Cidr(network, prefix));
             continue;
         }
-        let bare = entry.trim_matches(['[', ']']);
-        if let Ok(ip) = bare.parse::<IpAddr>() {
+        let host = strip_no_proxy_port(entry);
+        if let Ok(ip) = host.parse::<IpAddr>() {
             rules.push(NoProxyRule::Ip(ip));
             continue;
         }
-        // Drop an optional `:port`; NO_PROXY matching is host-based.
-        let host = entry.rsplit_once(':').map_or(entry, |(host, _)| host);
-        let domain = host.trim_start_matches("*.").trim_start_matches('.');
-        rules.push(NoProxyRule::Domain(
-            domain.trim_end_matches('.').to_ascii_lowercase(),
-        ));
+        let domain = host
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.');
+        if !domain.is_empty() {
+            rules.push(NoProxyRule::Domain(domain.to_ascii_lowercase()));
+        }
     }
     Ok(rules)
+}
+
+/// Drop an optional `:port` (`NO_PROXY` matching is host-based): `[v6]:port`
+/// and `[v6]` lose their brackets, `host:port` / `v4:port` lose the port, and
+/// a bare IPv6 literal (several colons) is kept whole.
+fn strip_no_proxy_port(entry: &str) -> &str {
+    if let Some(rest) = entry.strip_prefix('[') {
+        return rest.split_once(']').map_or(rest, |(host, _)| host);
+    }
+    match entry.split_once(':') {
+        Some((host, port)) if !port.contains(':') => host,
+        _ => entry,
+    }
 }
 
 fn cidr_contains(network: IpAddr, prefix: u8, ip: IpAddr) -> bool {
@@ -380,14 +426,85 @@ mod tests {
             "{debug}"
         );
         assert!(debug.contains("<redacted>"));
-        let request = proxy.connect_request("cp.example", 443);
+        let request = proxy.connect_request("cp.example", 443).unwrap();
         assert!(request.starts_with("CONNECT cp.example:443 HTTP/1.1\r\nHost: cp.example:443\r\n"));
         // base64("alice:s@fe")
         assert!(request.contains("Proxy-Authorization: Basic YWxpY2U6c0BmZQ==\r\n"));
         assert!(request.ends_with("\r\n\r\n"));
-        assert!(proxy
-            .connect_request("::1", 443)
-            .starts_with("CONNECT [::1]:443 "));
+        for v6 in ["::1", "[::1]"] {
+            let request = proxy.connect_request(v6, 443).unwrap();
+            assert!(
+                request.starts_with("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n"),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_targets_with_injection_or_bad_shape_are_refused() {
+        let proxy = ProxyConfig::resolve(Some("http://proxy:3128"), &ProxyEnv::default())
+            .unwrap()
+            .unwrap();
+        for host in [
+            "cp.example\r\nX-Injected: 1",
+            "cp.example\n",
+            "cp.example\0",
+            "cp.example\t",
+            "cp example",
+            "",
+            "[]",
+            "user@cp.example",
+            "cp.example/path",
+            "cp.example?q",
+            "cp.example#frag",
+            "[[::1]]",
+            "[cp.example]",
+            "[::1",
+            "::1]",
+            "a:b",
+            "cp.example:443",
+        ] {
+            let error = proxy.connect_request(host, 443).unwrap_err();
+            assert_eq!(error.code(), "OWNMESH_E_PROXY_CONFIG", "{host:?}");
+            assert!(!error.to_string().contains('\n'), "{host:?}");
+        }
+        assert!(proxy.connect_request("cp.example", 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn unsafe_tunnel_target_sends_nothing() {
+        let proxy = ProxyConfig::resolve(Some("http://proxy:3128"), &ProxyEnv::default())
+            .unwrap()
+            .unwrap();
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let result = proxy
+            .establish_tunnel(&mut client, "cp.example\r\nX-Injected: 1", 443)
+            .await;
+        assert!(matches!(result, Err(NetError::InvalidProxy(_))));
+        drop(client);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn no_proxy_ports_are_stripped_and_empty_domains_dropped() {
+        let rules = parse_no_proxy(
+            "10.0.0.1:8080,[::1]:8080,[fd00::2],fe80::1,internal.test:8443,.,*.,:8080,*.corp.example",
+        )
+        .unwrap();
+        let ip = |text: &str| NoProxyRule::Ip(text.parse().unwrap());
+        assert_eq!(
+            rules,
+            [
+                ip("10.0.0.1"),
+                ip("::1"),
+                ip("fd00::2"),
+                ip("fe80::1"),
+                NoProxyRule::Domain("internal.test".into()),
+                NoProxyRule::Domain("corp.example".into()),
+            ]
+        );
     }
 
     async fn tunnel_with_response(response: &'static [u8]) -> Result<(), NetError> {

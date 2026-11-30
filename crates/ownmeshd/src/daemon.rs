@@ -174,8 +174,9 @@ async fn run_async() -> Result<(), ExitCode> {
         }
     };
 
-    // A wipe/containment (4403, HTTP 410, control.wipe) stops the daemon with
-    // exit 78 instead of reconnecting; lockdown keeps local IPC serving.
+    // A wipe/containment (4403, HTTP 410, control.wipe, control.revoke) stops
+    // the daemon with exit 78 instead of reconnecting; lockdown keeps local IPC
+    // serving.
     tokio::select! {
         result = wait_for_shutdown() => result?,
         exit = agent_transport::wait_for_wipe(&mut transport_task) => {

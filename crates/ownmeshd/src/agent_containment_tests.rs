@@ -1,9 +1,10 @@
 //! Transport-level containment regressions: `4403`, `4008`, HTTP `410`, and
-//! `control.wipe` / `control.lockdown` end the Agent session with zero
-//! reconnect attempts, persist their flag, and report the required exit.
+//! `control.wipe` / `control.revoke` / `control.lockdown` end the Agent session
+//! with zero reconnect attempts, persist their flag, and report the required
+//! exit — including out-of-band `seq: 0` frames and frames sent mid-handshake.
 
 use super::containment::Signal;
-use super::reliability_tests::test_config;
+use super::reliability_tests::{inbound_raw, test_config};
 use super::tests::tempdir;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +17,15 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 enum Peer {
     Gone,
     Close(u16),
+    /// Send an out-of-band `seq: 0` frame of this type instead of `challenge`.
+    Frame(&'static str),
 }
+
+const CONTROL_FRAMES: [(&str, Signal); 3] = [
+    ("control.wipe", Signal::WipeFrame),
+    ("control.revoke", Signal::RevokeFrame),
+    ("control.lockdown", Signal::LockdownFrame),
+];
 
 /// Serve every connection with `peer` and count connection attempts.
 async fn containing_peer(peer: Peer) -> (String, Arc<AtomicUsize>) {
@@ -44,6 +53,15 @@ async fn containing_peer(peer: Peer) -> (String, Arc<AtomicUsize>) {
                         reason: "".into(),
                     };
                     let _ = socket.close(Some(frame)).await;
+                }
+                Peer::Frame(frame_type) => {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        continue;
+                    };
+                    let device = DeviceId::parse("dev_contained").unwrap();
+                    let raw = inbound_raw(&device, 0, "msg_oob_handshake", frame_type);
+                    let _ = socket.send(Message::Text(raw.into())).await;
+                    while let Some(Ok(_)) = socket.next().await {}
                 }
             }
         }
@@ -105,14 +123,86 @@ async fn close_4008_persists_lockdown_without_reconnect() {
     assert_eq!(again.load(Ordering::SeqCst), 0, "flag blocks the dial");
 }
 
-/// `control.wipe` / `control.lockdown` frames end the live session with the
-/// exact containment sentinel that `run()` classifies.
+/// A containment frame arriving mid-handshake (instead of `challenge`) ends
+/// `run()` with the containment exit, persists the flag, and never reconnects.
+#[tokio::test]
+async fn control_frames_mid_handshake_enforce_containment() {
+    for (frame_type, expected) in CONTROL_FRAMES {
+        let (exit, attempts, dir) = run_until_exit(Peer::Frame(frame_type)).await;
+        let (want, flag) = if expected == Signal::LockdownFrame {
+            (ContainmentExit::Lockdown, "lockdown.flag")
+        } else {
+            (ContainmentExit::Wiped { exit_code: 78 }, "wiped.flag")
+        };
+        assert_eq!(exit, Some(want), "{frame_type}");
+        assert_eq!(attempts, 1, "{frame_type} must never reconnect");
+        assert!(dir.path().join(flag).is_file(), "{frame_type}");
+    }
+}
+
+/// Out-of-band `seq: 0` containment is accepted against an advanced replay
+/// cursor without advancing, remembering, or persisting anything.
+#[test]
+fn seq_zero_containment_frames_bypass_the_cursor_without_mutating_it() {
+    let dir = tempdir().unwrap();
+    let device = DeviceId::parse("dev_out_of_band").unwrap();
+    let config = test_config(dir.path(), &device, "http://127.0.0.1:9");
+    for (frame_type, expected) in CONTROL_FRAMES {
+        let mut state = AgentTransportState::fresh(&config.issuer, &device);
+        state.last_server_seq = 5;
+        let raw = inbound_raw(&device, 0, "msg_oob", frame_type);
+        let Ok(InboundFrame::New { envelope, .. }) =
+            parse_and_record_inbound(&raw, &config, &mut state)
+        else {
+            panic!("{frame_type} with seq 0 must be accepted");
+        };
+        assert_eq!(
+            Signal::from_frame_type(&envelope.message_type),
+            Some(expected)
+        );
+        assert_eq!(state.last_server_seq, 5, "{frame_type} advanced the cursor");
+        assert!(!state.has_seen_message("msg_oob"), "{frame_type}");
+        assert!(!config.state_path.exists(), "{frame_type} persisted state");
+    }
+}
+
+/// The exemption is exactly `seq == 0` containment for this device.
+#[test]
+fn seq_zero_exemption_does_not_widen_replay_or_device_checks() {
+    let dir = tempdir().unwrap();
+    let device = DeviceId::parse("dev_out_of_band").unwrap();
+    let other = DeviceId::parse("dev_someone_else").unwrap();
+    let config = test_config(dir.path(), &device, "http://127.0.0.1:9");
+    let mut state = AgentTransportState::fresh(&config.issuer, &device);
+    state.last_server_seq = 5;
+    for (raw, want) in [
+        (inbound_raw(&device, 0, "msg_a", "ping"), "did not advance"),
+        (
+            inbound_raw(&device, 3, "msg_b", "control.wipe"),
+            "did not advance",
+        ),
+        (
+            inbound_raw(&other, 0, "msg_c", "control.revoke"),
+            "device_id mismatch",
+        ),
+    ] {
+        let Err(error) = parse_and_record_inbound(&raw, &config, &mut state) else {
+            panic!("{raw} must be rejected");
+        };
+        assert!(error.contains(want), "{error}");
+    }
+    assert_eq!(state.last_server_seq, 5);
+    assert!(!config.state_path.exists());
+}
+
+/// Containment frames end the live session with the exact sentinel that
+/// `run()` classifies, both in-band and out-of-band (`seq: 0`).
 #[tokio::test]
 async fn control_frames_end_the_live_session_with_containment() {
-    for (frame_type, expected) in [
-        ("control.wipe", Signal::WipeFrame),
-        ("control.lockdown", Signal::LockdownFrame),
-    ] {
+    for ((frame_type, expected), seq) in CONTROL_FRAMES
+        .into_iter()
+        .flat_map(|frame| [(frame, 6), (frame, 0)])
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
         let dir = tempdir().unwrap();
@@ -127,7 +217,7 @@ async fn control_frames_end_the_live_session_with_containment() {
                 "message_id": "msg_control",
                 "type": frame_type,
                 "device_id": server_device.as_str(),
-                "seq": 1,
+                "seq": seq,
                 "sent_at": Timestamp::now(),
                 "payload": {},
             });
@@ -138,6 +228,7 @@ async fn control_frames_end_the_live_session_with_containment() {
             let _ = socket.next().await;
         });
         let mut state = AgentTransportState::fresh(&config.issuer, &device);
+        state.last_server_seq = 5;
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (mut socket, _) = tokio_tungstenite::connect_async(config.ws_url.as_str())
             .await
@@ -153,6 +244,8 @@ async fn control_frames_end_the_live_session_with_containment() {
         .await
         .unwrap_err();
         assert_eq!(Signal::from_error(&error), Some(expected), "{frame_type}");
+        let cursor = if seq == 0 { 5 } else { seq };
+        assert_eq!(state.last_server_seq, cursor, "{frame_type} seq {seq}");
         drop(socket);
         server.await.unwrap();
     }

@@ -20,9 +20,10 @@
 # OWNMESH_MINISIGN_PUB may name an operator key file (offline mirrors, tests);
 # only its exact line-2 public key is used.
 #
-# Downloads use curl with HTTPS-only redirects and TLS 1.2+ to an exact host
-# allow-list (github.com, api.github.com, objects.githubusercontent.com,
-# release-assets.githubusercontent.com).
+# Downloads use curl over HTTPS with TLS 1.2+ and follow at most five redirects
+# manually; every hop must be HTTPS to an exact allow-listed host (github.com,
+# api.github.com, objects.githubusercontent.com,
+# release-assets.githubusercontent.com) before it is requested.
 
 set -eu
 
@@ -111,7 +112,8 @@ assert_safe_url() {
     *) fail "refusing non-https URL" ;;
   esac
   case "$url" in
-    *'@'*|*..*|*"$TAB"*|*' '*) fail "refusing URL with userinfo, .., or whitespace" ;;
+    *'@'*|*..*|*"$TAB"*|*' '*|*"$LINE_FEED"*|*"$CARRIAGE_RETURN"*)
+      fail "refusing URL with userinfo, .., or whitespace" ;;
   esac
   url_rest="${url#https://}"
   host_allowed "${url_rest%%/*}" || fail "refusing URL: host is not on the GitHub release allow-list"
@@ -177,12 +179,38 @@ fetch_asset() {
   https_download "$url" "$destination" || fail "download failed for $name (HTTP error or 404)"
 }
 
-# HTTPS-only (including every redirect hop), TLS 1.2+, bounded redirects.
-# wget cannot restrict redirect schemes, so curl is required.
+MAX_REDIRECT_HOPS=5
+
+# HTTPS-only, TLS 1.2+. curl never follows redirects itself: each hop's status
+# and absolute redirect target are read back, and assert_safe_url re-checks
+# the scheme and exact host allow-list before the next hop is requested
+# (matching Invoke-SafeDownload in ownmesh-installer.ps1). assert_safe_url
+# exits the installer on a refused hop; other failures return 1.
 https_download() {
-  command_exists curl || fail "curl is required (HTTPS-only redirects cannot be enforced with wget)"
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --silent \
-    --show-error --retry 3 --max-redirs 5 --output "$2" -- "$1"
+  command_exists curl || fail "curl is required (redirect hops cannot be validated with wget)"
+  dl_url="$1"
+  dl_hops=0
+  while :; do
+    assert_safe_url "$dl_url"
+    dl_meta="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --silent --show-error \
+      --retry 3 --output "$2" --write-out '%{http_code} %{redirect_url}' -- "$dl_url")" || return 1
+    dl_status="${dl_meta%% *}"
+    case "$dl_status" in
+      200) return 0 ;;
+      301 | 302 | 303 | 307 | 308) ;;
+      *)
+        printf 'ownmesh installer: unexpected HTTP status %s\n' "$dl_status" >&2
+        return 1
+        ;;
+    esac
+    dl_hops=$((dl_hops + 1))
+    if [ "$dl_hops" -gt "$MAX_REDIRECT_HOPS" ]; then
+      printf 'ownmesh installer: refusing more than %s redirects\n' "$MAX_REDIRECT_HOPS" >&2
+      return 1
+    fi
+    dl_url="${dl_meta#* }"
+    [ -n "$dl_url" ] || fail "refusing redirect without a Location header"
+  done
 }
 
 sha256_file() {
@@ -883,8 +911,6 @@ for bin in $REQUIRED_BINARIES; do
   fi
 done
 
-maybe_add_to_path
-
 if ! INSTALLED_VERSION="$("$INSTALL_DIR/ownmesh" --version 2>/dev/null)"; then
   if rollback_install; then
     "$INSTALL_DIR/ownmesh" service start >/dev/null 2>&1 || true
@@ -918,6 +944,9 @@ if [ "$SERVICE_WAS_RUNNING" -eq 1 ]; then
   fi
 fi
 IN_REPLACE=0
+# PATH/profile changes only after the binary and daemon health checks pass, so
+# a rolled-back install never leaves a shell profile modified.
+maybe_add_to_path
 rm -rf "$BACKUP_DIR"
 say "Installed $INSTALLED_VERSION to $INSTALL_DIR/ownmesh"
 for bin in $REQUIRED_BINARIES; do

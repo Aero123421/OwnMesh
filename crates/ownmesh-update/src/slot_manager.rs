@@ -173,13 +173,15 @@ impl SlotManager {
         Ok(self.root.join(SLOTS_DIR).join(format!("v{version}")))
     }
 
-    /// Write `binaries` into a fresh `slots/vX.Y.Z/` and activate it as a
-    /// trial. The previously committed slot is retained as N-1; older slots
-    /// are pruned.
+    /// Write `binaries` (mode `0755` on Unix) into a fresh `slots/vX.Y.Z/`
+    /// and activate it as a trial. The previously committed slot is retained
+    /// as N-1; older slots are pruned.
     ///
     /// # Errors
     ///
-    /// Returns [`SlotError::Quarantined`] for a quarantined version, or IO errors.
+    /// Returns [`SlotError::Quarantined`] for a quarantined version, and
+    /// [`SlotError::Io`] for an unsafe binary name, a symlink at the slot
+    /// path, or a filesystem failure.
     pub fn install_trial(
         &mut self,
         version: &str,
@@ -189,18 +191,28 @@ impl SlotManager {
             return Err(SlotError::Quarantined(version.to_owned()));
         }
         let dir = self.slot_dir(version)?;
-        let staging = dir.with_file_name(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&staging).map_err(|err| io_err(&staging, &err))?;
-        for (name, bytes) in binaries {
-            if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(SlotError::Io(format!("refusing slot file name '{name}'")));
-            }
-            let target = staging.join(name);
-            ownmesh_persist::write_atomically(&target, bytes)
-                .map_err(|err| io_err(&target, &err))?;
+        if let Some(name) = binaries.keys().find(|name| !is_safe_binary_name(name)) {
+            return Err(SlotError::Io(format!("refusing slot file name {name:?}")));
         }
-        if dir.exists() {
+        // Never follow or replace a planted link at the slot path.
+        let replace_existing = match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SlotError::Io(format!(
+                    "refusing symlinked slot directory {}",
+                    dir.display()
+                )));
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(io_err(&dir, &err)),
+        };
+        let staging = dir.with_file_name(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+        let staged = stage_binaries(&staging, binaries);
+        if staged.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        staged?;
+        if replace_existing {
             fs::remove_dir_all(&dir).map_err(|err| io_err(&dir, &err))?;
         }
         fs::rename(&staging, &dir).map_err(|err| io_err(&dir, &err))?;
@@ -327,6 +339,26 @@ impl SlotManager {
     }
 }
 
+/// A plain file name: no separators, traversal, drive/stream colon, or control
+/// characters.
+fn is_safe_binary_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+}
+
+fn stage_binaries(staging: &Path, binaries: &BTreeMap<String, Vec<u8>>) -> Result<(), SlotError> {
+    fs::create_dir_all(staging).map_err(|err| io_err(staging, &err))?;
+    for (name, bytes) in binaries {
+        crate::install_fs::write_binary_atomic_temp(&staging.join(name), bytes)
+            .map_err(|err| SlotError::Io(err.to_string()))?;
+    }
+    Ok(())
+}
+
 fn io_err(path: &Path, err: &std::io::Error) -> SlotError {
     SlotError::Io(format!("{}: {err}", path.display()))
 }
@@ -419,6 +451,78 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["v1.1.0", "v1.2.0"]);
+    }
+
+    #[test]
+    fn unsafe_binary_names_are_refused_before_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manager = SlotManager::open(tmp.path()).unwrap();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "../x",
+            "x..y",
+            ":",
+            "C:evil",
+            "own\nmesh",
+            "own\0d",
+            "tab\t",
+        ] {
+            let binaries = BTreeMap::from([(bad.to_owned(), b"x".to_vec())]);
+            assert!(
+                matches!(
+                    manager.install_trial("1.0.0", &binaries),
+                    Err(SlotError::Io(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(manager.active().is_none());
+        assert!(!tmp.path().join(SLOTS_DIR).exists(), "nothing staged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slot_binaries_are_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manager = SlotManager::open(tmp.path()).unwrap();
+        let dir = manager.install_trial("1.0.0", &bins("x")).unwrap();
+        let mode = fs::metadata(dir.join("ownmeshd"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "mode {mode:o}");
+        assert_eq!(mode & 0o777, 0o755, "mode {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_slot_directory_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep"), b"victim").unwrap();
+        let mut manager = SlotManager::open(tmp.path()).unwrap();
+        let slot = manager.slot_dir("1.0.0").unwrap();
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &slot).unwrap();
+        let error = manager.install_trial("1.0.0", &bins("x")).unwrap_err();
+        assert!(
+            matches!(error, SlotError::Io(ref m) if m.contains("symlink")),
+            "{error}"
+        );
+        assert!(fs::symlink_metadata(&slot)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(outside.path().join("keep")).unwrap(), b"victim");
+        assert!(manager.active().is_none());
+        // A dangling link fails closed too.
+        drop(outside);
+        assert!(manager.install_trial("1.0.0", &bins("x")).is_err());
     }
 
     #[test]
