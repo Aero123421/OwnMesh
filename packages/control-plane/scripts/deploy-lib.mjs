@@ -119,6 +119,23 @@ export function deploySecrets(userSecrets, domain) {
   return merged;
 }
 
+/**
+ * Run `cleanup`, then exit 130 (SIGINT) or 143 (SIGTERM). Node's default for
+ * these signals kills the process without firing `exit` hooks, which would
+ * leave the temporary secrets file on disk.
+ */
+export function cleanupOnSignal(cleanup, proc = process) {
+  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+    proc.once(signal, () => {
+      try {
+        cleanup();
+      } finally {
+        proc.exit(code);
+      }
+    });
+  }
+}
+
 /** Arguments for `wrangler deploy` (the secrets file path is created by the caller). */
 export function wranglerDeployArgs({ domain, secretsPath }) {
   return ["deploy", ...(domain ? ["--domain", domain] : []), ...(secretsPath ? ["--secrets-file", secretsPath] : [])];

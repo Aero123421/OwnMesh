@@ -13,7 +13,7 @@
  * (`audit_chain_checkpoints`, best effort) and, only when an `AUDIT_ARCHIVE`
  * bucket is bound, archives the NDJSON there. No bucket is required.
  */
-import { json, sha256Hex, stableStringify } from "./util.ts";
+import { constantTimeEqual, json, sha256Hex, stableStringify } from "./util.ts";
 
 export const AUDIT_GENESIS = "0".repeat(64);
 const MANIFEST_CONTEXT = "ownmesh.audit-manifest/v2\n";
@@ -170,7 +170,7 @@ export async function verifyAuditExport(secret: string, ndjson: string): Promise
   const { type: _manifestType, sig, ...manifest } = manifestLine as Record<string, unknown> & { sig?: unknown };
   void _manifestType;
   const expectedSig = await hmacHex(secret, MANIFEST_CONTEXT + stableStringify(manifest));
-  if (typeof sig !== "string" || sig !== expectedSig) return { ok: false, error: "manifest_signature" };
+  if (typeof sig !== "string" || !constantTimeEqual(sig, expectedSig)) return { ok: false, error: "manifest_signature" };
   const m = manifest as unknown as AuditManifest;
   const entries = parsed.slice(0, -1).map(({ type: _t, ...e }) => e as unknown as AuditLedgerEntry);
   if (parsed.slice(0, -1).some((line) => line.type !== "entry")) return { ok: false, error: "malformed_ndjson" };

@@ -96,6 +96,12 @@ test("AuditLedgerDO appends a monotonic chain and exports sealed NDJSON that det
   assert.equal((await verifyAuditExport(SECRET, edited)).ok, false);
   // Re-sealing requires the server secret.
   assert.deepEqual(await verifyAuditExport("wrong-secret", exported.body), { ok: false, error: "manifest_signature" });
+  // Truncated, case-flipped, or non-string manifest signatures are all refused.
+  const manifest = JSON.parse(lines.at(-1)!) as { sig: string };
+  for (const sig of [manifest.sig.slice(0, -2), manifest.sig.toUpperCase(), 7]) {
+    const forged = [...lines.slice(0, -1), JSON.stringify({ ...manifest, sig })].join("\n");
+    assert.deepEqual(await verifyAuditExport(SECRET, forged), { ok: false, error: "manifest_signature" });
+  }
 
   const checkpoint = db.prepare("SELECT seq, entry_hash, entry_count, r2_key FROM audit_chain_checkpoints").get() as Record<string, unknown>;
   assert.equal(checkpoint.seq, 4);

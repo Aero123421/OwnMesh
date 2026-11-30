@@ -437,11 +437,13 @@ export async function planR2Multipart(
 /** Hard deny: `.env*`, `*.pem`, `*.key`, and anything under `.ssh/` or `.aws/` (any segment, any case). */
 export function isSensitiveTransferPath(path: unknown): boolean {
   if (typeof path !== "string") return false;
-  return path.split(/[\\/]+/).some((raw) => {
-    const segment = raw.trim().toLowerCase();
+  // Windows resolves `id.key.`, `id.key `, and `id.key:$DATA` (an NTFS stream)
+  // to `id.key`, so every `:`-part is checked with trailing dots/spaces removed.
+  return path.split(/[\\/]+/).some((raw) => raw.split(":").some((part) => {
+    const segment = part.trim().replace(/[. ]+$/, "").toLowerCase();
     return segment.startsWith(".env") || segment.endsWith(".pem") || segment.endsWith(".key")
       || segment === ".ssh" || segment === ".aws";
-  });
+  }));
 }
 
 export type CopyArgsResult =

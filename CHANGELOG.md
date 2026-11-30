@@ -7,7 +7,9 @@
   revokes the device, its credentials, device-bound grants, and the OAuth
   refresh family that enrolled it in one D1 batch, then the DeviceRoom sends
   a signed `control.wipe`/`control.revoke` frame and closes with `4403`.
-  Reconnects get `410 Gone` with the HMAC-signed tombstone; devices confirm
+  Reconnects that present one of that device's own agent credentials get
+  `410 Gone` with the HMAC-signed tombstone (anyone else gets the plain
+  `403 device_not_active`); devices confirm
   with an Ed25519-signed `POST /v1/devices/:id/wipe-ack`. When credential
   revalidation hits a transient D1 error or quota exhaustion, sockets that D1
   verified in the last 5 minutes stay connected (Worker calls get `503`
@@ -17,9 +19,15 @@
   in Durable Object storage, so `POST /v2/admin/lockdown` works while D1 is
   down. It accepts the owner's fresh passkey or an offline Ed25519
   break-glass signature (`OWNMESH_BREAK_GLASS_PUBKEY`, nonce + 5-minute
-  window), closes registered rooms with `4008` (6 at a time), and answers
-  other traffic with `503 lockdown_active`. While it is active, admin routes
-  accept only break-glass or an owner session opened after the trigger. A TTL
+  window; the signed message binds the action, audience, reason, and the
+  exact `ttl_ms`), closes registered rooms with `4008` (6 at a time), and
+  answers other traffic with `503 lockdown_active`. Only sign-in, passkey
+  step-up, revoke-all-sessions, and `/v2/admin/*` stay reachable; passkey
+  management and recovery are closed. While it is active, admin routes,
+  step-up, and revoke-all accept only break-glass or an owner session opened
+  after the trigger. If the coordinator cannot be read, gated traffic gets
+  `503 lockdown_state_unavailable`. Lockdown, lift, containment, and wipe-ack
+  share the auth rate limiter. A TTL
   never ends a lockdown early, and lift is refused, until D1 has revoked every
   token family and owner session issued before the trigger.
 - `AuditLedgerDO` hash-chains security events (SHA-256 over
@@ -36,7 +44,8 @@
   attempt counter, 5-field signed JoinTokens, 256 KiB-1 MiB binary frames with
   an 8 MiB in-memory credit window, private/CGNAT/Tailscale-only direct
   candidates, and an opt-in R2 multipart descriptor. `ownmesh_copy` denies
-  `.env*`, `*.pem`, `*.key`, `.ssh/`, and `.aws/` paths (also on legacy
+  `.env*`, `*.pem`, `*.key`, `.ssh/`, and `.aws/` paths, including their
+  Windows trailing-dot/space and `:stream` aliases (also on legacy
   `ownmesh_transfer_plan`), accepts `on_conflict` `fail` or `overwrite` with
   `if_match_sha256` (`rename` is refused until agents support it), and
   transfer views report `total_bytes`, `bytes_transferred`, and

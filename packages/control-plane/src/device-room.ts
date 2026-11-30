@@ -2391,6 +2391,12 @@ export class DeviceRoom {
     /** #374: ride out transient D1 errors on already-authenticated sockets. */
     allowLease?: boolean;
   }): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
+    // A lease only carries sessions that are still registered; a removed one is never { ok: true }.
+    const leased = (): { ok: true } | { ok: false; error: string; status: number } => {
+      if (!opts?.allowLease) return { ok: false, error: "storage_unavailable", status: 503 };
+      if (opts.requireSessionId && !this.router.sessions.has(opts.requireSessionId)) return { ok: false, error: "authorization_revoked", status: 401 };
+      return { ok: true };
+    };
     if (!this.env.DB) {
       this.storageBroken = true;
       this.failClosedAll("storage unavailable", 1013);
@@ -2413,7 +2419,7 @@ export class DeviceRoom {
             Boolean(session?.auth_hash) &&
             (await store.validateDeviceSession(session!.auth_hash!, session!.role, this.deviceId));
         } catch (error) {
-          if (await this.authLease.covers(error)) return opts?.allowLease ? { ok: true } : { ok: false, error: "storage_unavailable", status: 503 };
+          if (await this.authLease.covers(error)) return leased();
           // D1/session lookup failure: fail closed for every live socket.
           this.storageBroken = true;
           this.failClosedAll("storage unavailable", 1013);
@@ -2437,7 +2443,7 @@ export class DeviceRoom {
       await this.authLease.flushAudit(store, device);
       return { ok: true };
     } catch (error) {
-      if (await this.authLease.covers(error)) return opts?.allowLease ? { ok: true } : { ok: false, error: "storage_unavailable", status: 503 };
+      if (await this.authLease.covers(error)) return leased();
       // store.getDevice / createStore throw must not leak from DO handlers.
       this.storageBroken = true;
       this.failClosedAll("storage unavailable", 1013);

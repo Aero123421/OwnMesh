@@ -142,3 +142,16 @@ test("only the explicit loopback dev bypass skips rate limiting", async () => {
   assert.equal(remote.status, 429);
   assert.equal(remoteKeys.length, 1);
 });
+
+test("SRE lockdown and containment mutations share the auth limiter", async () => {
+  for (const path of ["/v2/admin/lockdown", "/v2/admin/lockdown/lift", "/v1/devices/dev_abc/contain", "/v1/devices/dev_abc/wipe-ack"]) {
+    const captured: string[] = [];
+    const response = await worker.fetch(
+      new Request(`https://cp.test${path}`, { method: "POST", headers: { "cf-connecting-ip": "192.0.2.30" }, body: "{}" }),
+      { AUTH_RATE_LIMITER: limiter(captured, false) },
+      {} as ExecutionContext,
+    );
+    assert.equal(response.status, 429, path);
+    assert.equal(captured.length, 1, path);
+  }
+});

@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   botFightGuidance,
   classifyMcpProbe,
+  cleanupOnSignal,
   deploySecrets,
   issuerFromDeployOutput,
   parseDeployArgs,
@@ -115,6 +116,8 @@ const removeSecrets = () => {
 };
 // wrangler() exits the process on failure, which skips `finally`; the exit hook still runs.
 process.on("exit", removeSecrets);
+// SIGINT/SIGTERM kill Node without `exit` hooks; clean up first, then exit.
+cleanupOnSignal(removeSecrets);
 let deployOutput;
 try {
   let secretsPath;

@@ -159,6 +159,18 @@ test("sensitive-path hard deny matches any segment, any case, either separator",
   for (const p of ["src/env.ts", "docs/keynote.md", "out/a.bin", "pem/readme.txt"]) assert.equal(isSensitiveTransferPath(p), false, p);
 });
 
+test("sensitive-path hard deny survives Windows trailing dot/space and NTFS stream aliases", () => {
+  for (const p of [
+    "certs/server.pem.", "keys/id.key.", "keys/id.key ", ".ssh./id_rsa", ".aws./credentials", "keys/id.key:$DATA",
+    ".env.:$DATA", "C:\\Users\\me\\.ssh \\id_rsa", "notes.txt:id.key", "C:.env", "keys\\ID.KEY . .",
+  ]) {
+    assert.equal(isSensitiveTransferPath(p), true, JSON.stringify(p));
+    const denied = copyLegacyArguments("plan", { source_path: p, destination_path: "out/a.bin", idempotency_key: "k" });
+    assert.equal(denied.ok === false && denied.code, "sensitive_path_denied", JSON.stringify(p));
+  }
+  for (const p of ["C:\\Users\\me\\docs\\a.txt", "out/report.key.txt", "data:stream/a.bin"]) assert.equal(isSensitiveTransferPath(p), false, p);
+});
+
 test("copy on_conflict maps fail→create-only, overwrite→CAS, rename→explicit unsupported", () => {
   const plan = { source_path: "in/a.bin", destination_path: "out/a.bin", idempotency_key: "k" };
   assert.deepEqual(copyLegacyArguments("plan", plan), { ok: true, args: plan });

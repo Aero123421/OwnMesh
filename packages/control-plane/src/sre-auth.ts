@@ -32,6 +32,17 @@ export type AdminAuthOptions = {
   notBeforeMs?: number;
 };
 
+/**
+ * True only when the owner session exists and was provably opened at or after
+ * `notBeforeMs`. A missing row or an unparseable `created_at` fails closed.
+ */
+export async function sessionPostdates(store: ControlPlaneStore, sessionId: string, notBeforeMs: number): Promise<boolean> {
+  const record = await store.owner.getSession(sessionId, Date.now());
+  if (!record) return false;
+  const createdMs = Date.parse(record.created_at);
+  return Number.isFinite(createdMs) && createdMs >= notBeforeMs;
+}
+
 export async function authenticateAdmin(
   request: Request,
   store: ControlPlaneStore,
@@ -53,8 +64,7 @@ export async function authenticateAdmin(
   const session = await ownerSessionFromRequest(request, store, env, issuer);
   if (!session) return json({ error: "unauthorized" }, { status: 401, noStore: true });
   if (opts.notBeforeMs !== undefined) {
-    const record = await store.owner.getSession(session.sessionId, Date.now());
-    if (!record || Date.parse(record.created_at) < opts.notBeforeMs) {
+    if (!(await sessionPostdates(store, session.sessionId, opts.notBeforeMs))) {
       return json({ error: "session_predates_lockdown", next_action: "sign_in_again_with_passkey" }, { status: 403, noStore: true });
     }
   }

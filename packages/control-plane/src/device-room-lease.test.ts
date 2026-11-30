@@ -172,3 +172,51 @@ test("the lease is anchored to the last successful verification and expires afte
   await restored.revoke();
   assert.equal(await new DeviceAuthLease(kv, () => now + 2000).covers(new Error(TRANSIENT)), false);
 });
+
+test("a leased D1 outage never vouches for a session that the same recheck just removed", async () => {
+  installWebSocketGlobals();
+  const { adapter, store } = openSqlite();
+  const seeded = await seedDevice(store, "dev_lease_00007");
+  const survivorHash = await sha256Hex(seeded.agentToken);
+  // Only the survivor's credential lookup hits a transient D1 error.
+  const flaky: SqlDatabase = {
+    ...adapter,
+    prepare(query: string): SqlStatement {
+      const real = adapter.prepare(query);
+      return new Proxy(real, {
+        get(target, key) {
+          if (key === "bind") {
+            return (...args: unknown[]) => {
+              if (args.includes(survivorHash)) throw new Error(TRANSIENT);
+              return target.bind(...args);
+            };
+          }
+          const value = Reflect.get(target, key) as unknown;
+          return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+    },
+  };
+  const room = new DeviceRoom(mockState(), { DB: flaky as unknown as D1Database, SESSION_SECRET: ROOM_SECRET, OAUTH_ISSUER: ROOM_ISSUER });
+  await room.ready;
+  room.deviceId = "dev_lease_00007";
+  room.router.deviceId = "dev_lease_00007";
+  const revoked = mockSocket(attachment("agent", "dev_lease_00007", "ags_revoked", "e".repeat(64)));
+  const survivor = mockSocket(attachment("agent", "dev_lease_00007", "ags_survivor", survivorHash));
+  for (const [socket, sid] of [[revoked, "ags_revoked"], [survivor, "ags_survivor"]] as const) {
+    room.wsSessions.set(socket as unknown as WebSocket, sid);
+    room.router.registerSession(socket.attachment!);
+  }
+  await room.authLease.grant();
+  const recheck = (room as unknown as {
+    revalidateCredentials(opts: { requireSessionId?: string; allowLease?: boolean }): Promise<{ ok: boolean; error?: string; status?: number }>;
+  }).revalidateCredentials.bind(room);
+
+  const verdict = await recheck({ requireSessionId: "ags_revoked", allowLease: true });
+  assert.deepEqual(verdict, { ok: false, error: "authorization_revoked", status: 401 });
+  assert.deepEqual(revoked.closed, { code: 1008, reason: "authorization revoked" });
+  assert.equal(room.router.sessions.has("ags_revoked"), false);
+  // The lease still carries the registered survivor through the same outage.
+  assert.deepEqual(await recheck({ requireSessionId: "ags_survivor", allowLease: true }), { ok: true });
+  assert.equal(survivor.closed, null);
+});

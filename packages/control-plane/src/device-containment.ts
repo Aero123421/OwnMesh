@@ -18,7 +18,8 @@
  * with an Ed25519 signature (its enrolled key) over the canonical ack that
  * quotes the tombstone signature; `wipe_acked_at_ms` is recorded once.
  *
- * A contained device that reconnects receives 410 Gone with its tombstone.
+ * A contained device that reconnects with one of its own agent credentials
+ * receives 410 Gone with its tombstone; anyone else gets the plain 403.
  */
 import { appendAuditLedger } from "./audit-ledger.ts";
 import { authenticateAdmin, type AdminAuthOptions } from "./sre-auth.ts";
@@ -69,10 +70,17 @@ async function containmentRow(db: SqlDatabase, deviceId: string): Promise<Contai
   ).bind(deviceId).first<ContainmentRow>();
 }
 
-/** 410 Gone + signed tombstone for a contained device's reconnect, else null. */
-export async function containedWsResponse(env: ContainmentEnv, deviceId: string): Promise<Response | null> {
+/**
+ * 410 Gone + signed tombstone for a contained device's own agent reconnect,
+ * else null. Only a bearer whose hash matches one of this device's credential
+ * rows (revoked ones included) learns the containment metadata.
+ */
+export async function containedWsResponse(env: ContainmentEnv, deviceId: string, role: string, token: string): Promise<Response | null> {
   const db = sqlDb(env);
-  if (!db) return null;
+  if (!db || role !== "agent" || !token) return null;
+  const owned = await db.prepare(`SELECT 1 AS ok FROM device_credentials WHERE credential_hash = ? AND device_id = ?`)
+    .bind(await sha256Hex(token), deviceId).first<{ ok: number }>();
+  if (!owned) return null;
   const row = await containmentRow(db, deviceId);
   return row ? json({ error: "device_contained", tombstone: tombstoneOf(row) }, { status: 410, noStore: true }) : null;
 }

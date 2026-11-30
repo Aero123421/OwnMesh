@@ -17,7 +17,8 @@
 import { adminMetrics } from "./admin-metrics.ts";
 import { routeContainment, type ContainmentEnv } from "./device-containment.ts";
 import { lockdownActive, verifyBreakGlassSignature, type LockdownRecord } from "./lockdown-coordinator.ts";
-import { authenticateAdmin, type AdminAuthOptions } from "./sre-auth.ts";
+import { ownerSessionFromRequest } from "./owner-session.ts";
+import { authenticateAdmin, sessionPostdates, type AdminAuthOptions } from "./sre-auth.ts";
 import type { ControlPlaneStore } from "./store.ts";
 import { json, readRequestJsonLimited } from "./util.ts";
 
@@ -43,7 +44,8 @@ function coordinator(env: SreEnv): DurableObjectStub | null {
 
 /**
  * Current lockdown record (cached ≤ 1 s per isolate), or null when the
- * coordinator is not bound. Throws only when it has never been readable.
+ * coordinator is not bound. Throws whenever a coordinator read fails: a stale
+ * `active: false` must never outlive its cache window.
  */
 export async function lockdownState(env: SreEnv, opts: { fresh?: boolean } = {}): Promise<LockdownRecord | null> {
   const ns = env.LOCKDOWN_COORDINATOR;
@@ -59,29 +61,55 @@ export async function lockdownState(env: SreEnv, opts: { fresh?: boolean } = {})
     gateCache.set(ns, { at: now, record });
     return record;
   } catch (error) {
-    if (cached) return cached.record;
+    gateCache.delete(ns);
     throw error;
   }
 }
 
-/** Routes that stay reachable during lockdown so the owner can sign in and lift it. */
-function gateExempt(pathname: string): boolean {
-  return pathname === "/login" || pathname === "/logout" || pathname === "/recover"
-    || pathname === "/settings/passkeys" || pathname === "/auth/sessions/revoke-all"
-    || pathname.startsWith("/auth/passkey/") || pathname.startsWith("/v2/admin/");
-}
+const stateUnavailable = () => json({ error: "lockdown_state_unavailable" }, { status: 503, noStore: true, headers: { "retry-after": "5" } });
+const sessionPredates = () => json({ error: "session_predates_lockdown", next_action: "sign_in_again_with_passkey" }, { status: 403, noStore: true });
 
-/** 503 `lockdown_active` for everything but the exempt routes; fail closed when unknown. */
-export async function lockdownGate(env: SreEnv, url: URL): Promise<Response | null> {
-  if (!env.LOCKDOWN_COORDINATOR || gateExempt(url.pathname)) return null;
+/** Routes that stay reachable during lockdown: sign in, step up, revoke sessions, manage lockdown. */
+const GATE_EXEMPT = new Set([
+  "/login", "/logout", "/recover", "/auth/passkey/options", "/auth/passkey/verify",
+  "/auth/passkey/manage/step-up/options", "/auth/passkey/manage/step-up/verify", "/auth/sessions/revoke-all",
+]);
+/** Exempt routes that act on an existing session: during lockdown it must postdate the trigger. */
+const SESSION_BOUND_EXEMPT = new Set([
+  "/auth/passkey/manage/step-up/options", "/auth/passkey/manage/step-up/verify", "/auth/sessions/revoke-all",
+]);
+
+/**
+ * 503 `lockdown_active` for everything but the exempt routes; fail closed when
+ * unknown. Session-bound exempt routes refuse a session opened before the trigger.
+ */
+export async function lockdownGate(
+  request: Request,
+  env: SreEnv,
+  url: URL,
+  issuer: string,
+  lazyStore: () => ControlPlaneStore,
+): Promise<Response | null> {
+  const path = url.pathname;
+  const exempt = GATE_EXEMPT.has(path) || path.startsWith("/v2/admin/");
+  if (!env.LOCKDOWN_COORDINATOR || (exempt && !SESSION_BOUND_EXEMPT.has(path))) return null;
   let record: LockdownRecord | null;
   try {
     record = await lockdownState(env);
   } catch {
-    return json({ error: "lockdown_state_unavailable" }, { status: 503, noStore: true, headers: { "retry-after": "5" } });
+    return stateUnavailable();
   }
   if (!record || !lockdownActive(record)) return null;
-  return json({ error: "lockdown_active", epoch: record.epoch }, { status: 503, noStore: true, headers: { "retry-after": "60" } });
+  if (!exempt) return json({ error: "lockdown_active", epoch: record.epoch }, { status: 503, noStore: true, headers: { "retry-after": "60" } });
+  try {
+    const store = lazyStore();
+    const session = await ownerSessionFromRequest(request, store, env, issuer);
+    if (!session) return json({ error: "unauthorized" }, { status: 401, noStore: true });
+    const postdates = await sessionPostdates(store, session.sessionId, record.triggered_at_ms ?? Number.MAX_SAFE_INTEGER);
+    return postdates ? null : sessionPredates();
+  } catch {
+    return json({ error: "storage_unavailable" }, { status: 503, noStore: true });
+  }
 }
 
 /** Durable room registration before a socket is accepted, so fan-out can reach it. */
@@ -101,10 +129,16 @@ export async function registerLockdownRoom(env: SreEnv, deviceId: string): Promi
 async function forward(env: SreEnv, path: "/trigger" | "/lift", body: Record<string, unknown>): Promise<Response> {
   const stub = coordinator(env);
   if (!stub) return json({ error: "lockdown_coordinator_unbound" }, { status: 503, noStore: true });
-  const res = await stub.fetch(new Request(`https://lockdown${path}`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-  }));
-  if (env.LOCKDOWN_COORDINATOR) gateCache.delete(env.LOCKDOWN_COORDINATOR);
+  let res: Response;
+  try {
+    res = await stub.fetch(new Request(`https://lockdown${path}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+  } catch {
+    return json({ error: "lockdown_coordinator_unavailable" }, { status: 503, noStore: true });
+  } finally {
+    if (env.LOCKDOWN_COORDINATOR) gateCache.delete(env.LOCKDOWN_COORDINATOR);
+  }
   return new Response(res.body, { status: res.status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
@@ -127,7 +161,8 @@ async function handleLockdownPost(
     // Stateless pre-check here, so unsigned noise never reaches the global DO; the DO re-verifies and burns the nonce.
     const audience = new URL(issuer).origin;
     const reason = !lift && typeof body.reason === "string" ? body.reason.slice(0, 256) : "";
-    const verdict = await verifyBreakGlassSignature(env.OWNMESH_BREAK_GLASS_PUBKEY, lift ? "lift" : "lockdown", audience, body.break_glass, reason);
+    const ttl = lift ? undefined : body.ttl_ms;
+    const verdict = await verifyBreakGlassSignature(env.OWNMESH_BREAK_GLASS_PUBKEY, lift ? "lift" : "lockdown", audience, body.break_glass, reason, ttl);
     if (!verdict.ok) return json({ error: verdict.error }, { status: verdict.status, noStore: true });
     return forward(env, lift ? "/lift" : "/trigger", {
       ...passthrough, actor: "break_glass", audience: new URL(issuer).origin, break_glass: body.break_glass,
@@ -138,11 +173,13 @@ async function handleLockdownPost(
   if (actor instanceof Response) return actor;
   if (lift && actor.kind === "owner") {
     // A session that predates the lockdown is exactly what lockdown revokes.
-    const record = await lockdownState(env, { fresh: true });
-    const session = await store.owner.getSession(actor.session_id, Date.now());
-    if (record?.triggered_at_ms && (!session || Date.parse(session.created_at) < record.triggered_at_ms)) {
-      return json({ error: "session_predates_lockdown", next_action: "sign_in_again_with_passkey" }, { status: 403, noStore: true });
+    let record: LockdownRecord | null;
+    try {
+      record = await lockdownState(env, { fresh: true });
+    } catch {
+      return stateUnavailable();
     }
+    if (record?.triggered_at_ms && !(await sessionPostdates(store, actor.session_id, record.triggered_at_ms))) return sessionPredates();
   }
   return forward(env, lift ? "/lift" : "/trigger", { ...passthrough, actor: "owner" });
 }
@@ -187,7 +224,7 @@ export async function routeSre(
     const authorized = await readAuthorized(request, env, issuer, lazyStore, auth);
     if (authorized instanceof Response) return authorized;
     const record = await lockdownState(env, { fresh: true }).catch(() => undefined);
-    if (record === undefined) return json({ error: "lockdown_state_unavailable" }, { status: 503, noStore: true });
+    if (record === undefined) return stateUnavailable();
     return json({ bound: record !== null, active: record ? lockdownActive(record) : false, lockdown: record }, { noStore: true });
   }
   if (path === "/v2/admin/audit/export") {

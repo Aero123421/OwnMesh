@@ -20,10 +20,10 @@ const ISSUER = "https://cp.test";
 const ctx = { waitUntil: () => undefined } as unknown as ExecutionContext;
 let nonceSeq = 0;
 
-async function proof(key: Ed25519TestKey, action: "lockdown" | "lift", reason: string, opts: { ts?: number; audience?: string } = {}) {
+async function proof(key: Ed25519TestKey, action: "lockdown" | "lift", reason: string, opts: { ts?: number; audience?: string; ttl?: number } = {}) {
   const nonce = `nonce_${Date.now()}_${(nonceSeq += 1)}_abcdef`;
   const timestamp_ms = opts.ts ?? Date.now();
-  const signature = await key.sign(await breakGlassMessage(action, opts.audience ?? ISSUER, nonce, timestamp_ms, reason));
+  const signature = await key.sign(await breakGlassMessage(action, opts.audience ?? ISSUER, nonce, timestamp_ms, reason, opts.ttl));
   return { nonce, timestamp_ms, signature };
 }
 
@@ -69,7 +69,7 @@ async function fixture(pubkey?: string) {
     await coordinator.fetch(new Request("https://lockdown/register", { method: "POST", body: JSON.stringify({ device_id: id }) }));
   }
   __setTestStore(store);
-  return { store, db, env, sockets, ledger, preLockdown, setD1Down: (down: boolean) => { d1Down = down; } };
+  return { store, db, env, sockets, ledger, coordinator, preLockdown, setD1Down: (down: boolean) => { d1Down = down; } };
 }
 
 function post(env: object, path: string, body: unknown, headers: Record<string, string> = {}): Promise<Response> {
@@ -181,4 +181,79 @@ test("a lockdown TTL never reopens traffic while pre-trigger revocation is pendi
   assert.equal(lockdownActive({ ...base, revocation_pending: true }, 999_999), true, "pending revocation holds it closed");
   assert.equal(lockdownActive({ ...base, expires_at_ms: null }, Number.MAX_SAFE_INTEGER), true);
   assert.equal(lockdownActive({ ...base, active: false }, 0), false);
+});
+
+test("break-glass binds ttl_ms: injected, changed, or dropped TTLs are refused by the Worker and the DO", async () => {
+  const key = await ed25519Key();
+  const f = await fixture(key.publicHex);
+  try {
+    const expect = async (body: unknown, status: number, error: string) => {
+      const res = await post(f.env, "/v2/admin/lockdown", body);
+      assert.equal(res.status, status, error);
+      assert.equal(((await res.json()) as { error: string }).error, error);
+    };
+    // An indefinite signed lockdown cannot be turned into a self-expiring one, and vice versa.
+    await expect({ ttl_ms: 60_000, break_glass: await proof(key, "lockdown", "") }, 401, "break_glass_signature");
+    await expect({ ttl_ms: 3_600_000, break_glass: await proof(key, "lockdown", "", { ttl: 60_000 }) }, 401, "break_glass_signature");
+    await expect({ break_glass: await proof(key, "lockdown", "", { ttl: 60_000 }) }, 401, "break_glass_signature");
+    // Malformed TTLs are refused before any signature work.
+    for (const ttl of [59_999, 60_000.5, "60000", 31 * 86_400_000]) {
+      await expect({ ttl_ms: ttl, break_glass: await proof(key, "lockdown", "") }, 400, "invalid_ttl");
+    }
+
+    // The DO re-verifies on its own: a tampered TTL that bypasses the Worker pre-check is still refused,
+    // and an invalid TTL never burns the nonce.
+    const direct = (body: Record<string, unknown>) => f.coordinator.fetch(new Request("https://lockdown/trigger", {
+      method: "POST", body: JSON.stringify({ actor: "break_glass", audience: ISSUER, ...body }),
+    }));
+    const indefinite = await proof(key, "lockdown", "");
+    assert.equal((await direct({ ttl_ms: 60_000, break_glass: indefinite })).status, 401);
+    const unburned = await proof(key, "lockdown", "");
+    assert.equal((await direct({ ttl_ms: 1, break_glass: unburned })).status, 400);
+    assert.equal(((await (await post(f.env, "/v2/admin/lockdown", { break_glass: unburned })).json()) as { lockdown: LockdownRecord }).lockdown.expires_at_ms, null);
+
+    // The exact signed TTL is honoured.
+    const res = await post(f.env, "/v2/admin/lockdown", { ttl_ms: 120_000, break_glass: await proof(key, "lockdown", "", { ttl: 120_000 }) });
+    assert.equal(res.status, 200);
+    const { lockdown } = (await res.json()) as { lockdown: LockdownRecord };
+    assert.equal(lockdown.expires_at_ms! - lockdown.triggered_at_ms!, 120_000);
+  } finally {
+    __setTestStore(null);
+  }
+});
+
+test("a warm isolate never serves a stale inactive lockdown after the coordinator fails", async () => {
+  const f = await fixture(undefined);
+  const realNow = Date.now;
+  try {
+    let mode: "up" | "throw" | "500" = "up";
+    const env = {
+      ...f.env,
+      LOCKDOWN_COORDINATOR: namespaceOf(() => (mode === "up" ? f.coordinator : {
+        fetch: async () => {
+          if (mode === "throw") throw new Error("coordinator unreachable");
+          return new Response("{}", { status: 500 });
+        },
+      })),
+    };
+    const mcp = async () => worker.fetch(new Request(`${ISSUER}/mcp`, { method: "POST", body: "{}" }), env as never, ctx);
+    const warm = await mcp();
+    assert.notEqual(warm.status, 503, "the isolate caches active: false");
+    let skew = 0;
+    Date.now = () => realNow() + skew;
+    for (const failure of ["throw", "500"] as const) {
+      mode = failure;
+      skew += 2_000; // past the 1 s gate cache
+      for (let i = 0; i < 2; i += 1) {
+        const res = await mcp();
+        assert.equal(res.status, 503, failure);
+        assert.equal(((await res.json()) as { error: string }).error, "lockdown_state_unavailable", failure);
+      }
+    }
+    mode = "up";
+    assert.notEqual((await mcp()).status, 503, "traffic resumes once the coordinator answers");
+  } finally {
+    Date.now = realNow;
+    __setTestStore(null);
+  }
 });

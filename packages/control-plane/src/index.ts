@@ -137,7 +137,10 @@ function rateLimitClass(pathname: string, method: string): RateLimitClass | null
     pathname === "/oauth/revoke" ||
     pathname === "/oauth/device_authorization" ||
     pathname === "/oauth/device" ||
-    /^\/(auth|settings)\//.test(pathname)
+    pathname === "/v2/admin/lockdown" ||
+    pathname === "/v2/admin/lockdown/lift" ||
+    /^\/(auth|settings)\//.test(pathname) ||
+    /^\/v1\/devices\/[^/]+\/(contain|wipe-ack)$/.test(pathname)
   ) {
     return "auth";
   }
@@ -707,7 +710,7 @@ async function handleFetch(
     }
 
     // #374/#375: SRE admin + containment routes (break-glass never builds a store), then the kill-switch gate.
-    const sre = await routeSre(request, env, url, issuer, () => storeFor(env)) ?? await lockdownGate(env, url);
+    const sre = await routeSre(request, env, url, issuer, () => storeFor(env)) ?? await lockdownGate(request, env, url, issuer, () => storeFor(env));
     if (sre) return sre;
 
     let store: ControlPlaneStore;
@@ -932,7 +935,7 @@ async function handleFetch(
       if (!originAllowed(request, env, issuer)) return json({ error: "origin_not_allowed" }, { status: 403 });
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
       const device = await store.getDevice(deviceId);
-      if (!device || device.revoked || device.status !== "active") return (device?.revoked && await containedWsResponse(env, deviceId)) || json({ error: "device_not_active" }, { status: 403 });
+      if (!device || device.revoked || device.status !== "active") return (device?.revoked && await containedWsResponse(env, deviceId, role, token)) || json({ error: "device_not_active" }, { status: 403 });
       if (role === "agent") {
         const credential = token ? await store.getDeviceCredential(token) : null;
         if (!credential || credential.device_id !== deviceId || credential.tenant_id !== device.tenant_id || credential.principal_id !== device.principal_id) {

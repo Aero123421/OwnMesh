@@ -171,3 +171,37 @@ test("containment batch is all-or-nothing, and an unreachable room is reported f
     __setTestStore(null);
   }
 });
+
+test("a contained device's tombstone is disclosed only to that device's own agent credential", async () => {
+  const f = await fixture();
+  try {
+    const { deviceId, agentToken } = await enroll(f, "contained-host");
+    const other = await enroll(f, "bystander-host");
+    const contained = await contain(f, deviceId, { mode: "wipe" });
+    assert.equal(contained.status, 200);
+    const { tombstone } = (await contained.json()) as { tombstone: Tombstone };
+
+    const connect = (token: string | null, role = "agent") => worker.fetch(new Request(`${ISSUER}/v1/devices/${deviceId}/ws?role=${role}`, {
+      headers: { upgrade: "websocket", origin: ISSUER, ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    }), f.env as never, ctx);
+    for (const [label, res] of [
+      ["no bearer", await connect(null)],
+      ["forged bearer", await connect("x".repeat(40))],
+      ["another device's live credential", await connect(other.agentToken)],
+      ["admin bearer as client", await connect(f.admin.access_token, "client")],
+      ["own credential as client", await connect(agentToken, "client")],
+    ] as const) {
+      assert.equal(res.status, 403, label);
+      assert.deepEqual(await res.json(), { error: "device_not_active" }, `${label}: no containment metadata`);
+    }
+
+    const own = await connect(agentToken);
+    assert.equal(own.status, 410);
+    const body = (await own.json()) as { error: string; tombstone: Tombstone };
+    assert.equal(body.error, "device_contained");
+    assert.deepEqual(body.tombstone, tombstone);
+    assert.equal(await verifyTombstone(ROOM_SECRET, body.tombstone), true);
+  } finally {
+    __setTestStore(null);
+  }
+});

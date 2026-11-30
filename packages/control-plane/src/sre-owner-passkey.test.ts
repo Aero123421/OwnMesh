@@ -21,7 +21,7 @@ const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as Execut
 
 async function setup() {
   installWebSocketGlobals();
-  const { store } = sqliteStore();
+  const { store, db } = sqliteStore();
   const adapter = (store as unknown as { db: SqlDatabase }).db;
   await store.ensureBootstrap();
   const rooms = new Map<string, DeviceRoom>();
@@ -49,10 +49,17 @@ async function setup() {
   const auditNs = namespaceOf(() => ledger);
   const coordinatorState = kvState();
   const coordinator = new LockdownCoordinatorDO(coordinatorState, { SESSION_SECRET, DEVICE_ROOM: deviceRoom, AUDIT_LEDGER: auditNs, DB: coordinatorDb });
-  const env = await ownerEnv({ DB: adapter, DEVICE_ROOM: deviceRoom, AUDIT_LEDGER: auditNs, LOCKDOWN_COORDINATOR: namespaceOf(() => coordinator) });
+  let coordinatorDown = false;
+  const unreachable = { fetch: async (): Promise<Response> => { throw new Error("coordinator unreachable"); } };
+  const lockdownNs = namespaceOf(() => (coordinatorDown ? unreachable : coordinator));
+  const env = await ownerEnv({ DB: adapter, DEVICE_ROOM: deviceRoom, AUDIT_LEDGER: auditNs, LOCKDOWN_COORDINATOR: lockdownNs });
   __setTestStore(store);
   const fetcher: Fetch = (request) => worker.fetch(request, env as never, ctx);
-  return { store, roomFor, fetcher, coordinatorState, setCoordinatorD1Down: (down: boolean) => { coordinatorD1Down = down; } };
+  return {
+    store, db, roomFor, fetcher, coordinatorState,
+    setCoordinatorD1Down: (down: boolean) => { coordinatorD1Down = down; },
+    setCoordinatorDown: (down: boolean) => { coordinatorDown = down; },
+  };
 }
 
 function post(fetcher: Fetch, jar: CookieJar, path: string, body: unknown): Promise<Response> {
@@ -126,7 +133,7 @@ test("owner fresh passkey governs containment and lockdown; a pre-trigger sessio
     const staleContain = await post(f.fetcher, jar, "/v1/devices/dev_live_000001/contain", { mode: "wipe" });
     assert.equal(((await staleContain.json()) as { error: string }).error, "session_predates_lockdown");
 
-    // A fresh sign-in (owner routes stay open during lockdown) can read, export, and lift.
+    // A fresh sign-in (sign-in and step-up stay open during lockdown) can read, export, and lift.
     const freshJar = new CookieJar();
     const signedIn = await ceremony(f.fetcher, freshJar, authenticator, "/auth/passkey", "authenticate", { return_to: "/settings/passkeys" });
     assert.equal(signedIn.status, 200);
@@ -145,6 +152,62 @@ test("owner fresh passkey governs containment and lockdown; a pre-trigger sessio
     const after = (await (await get(f.fetcher, freshJar, "/v2/admin/lockdown")).json()) as { active: boolean };
     assert.equal(after.active, false);
   } finally {
+    __setTestStore(null);
+  }
+});
+
+async function errorOf(res: Response): Promise<[number, string]> {
+  return [res.status, ((await res.json()) as { error: string }).error];
+}
+
+test("during lockdown, passkey management is closed and pre-trigger or undatable sessions cannot step up", async () => {
+  const f = await setup();
+  const realNow = Date.now;
+  try {
+    const authenticator = await SoftAuthenticator.create();
+    const jar = new CookieJar();
+    const registered = await ceremony(f.fetcher, jar, authenticator, "/auth/passkey/register", "register", { owner_code: OWNER_CODE, return_to: "/settings/passkeys" });
+    assert.equal(registered.status, 200);
+    await stepUp(f.fetcher, jar, authenticator);
+    f.setCoordinatorD1Down(true);
+    const locked = await post(f.fetcher, jar, "/v2/admin/lockdown", { reason: "drill" });
+    assert.equal(((await locked.json()) as { lockdown: { revocation_pending: boolean } }).lockdown.revocation_pending, true);
+
+    // Passkey management and recovery-code minting are gated outright, even for the owner's cookie.
+    assert.deepEqual(await errorOf(await get(f.fetcher, jar, "/settings/passkeys")), [503, "lockdown_active"]);
+    for (const path of ["/auth/passkey/manage/add/options", "/auth/passkey/manage/add/verify", "/auth/passkey/manage/rename",
+      "/auth/passkey/manage/delete", "/auth/passkey/recovery/generate", "/auth/passkey/register/options"]) {
+      assert.deepEqual(await errorOf(await post(f.fetcher, jar, path, {})), [503, "lockdown_active"], path);
+    }
+    // Step-up and revoke-all stay reachable, but never for a session opened before the trigger.
+    for (const path of ["/auth/passkey/manage/step-up/options", "/auth/passkey/manage/step-up/verify", "/auth/sessions/revoke-all"]) {
+      assert.deepEqual(await errorOf(await post(f.fetcher, jar, path, {})), [403, "session_predates_lockdown"], path);
+      assert.deepEqual(await errorOf(await post(f.fetcher, new CookieJar(), path, {})), [401, "unauthorized"], `${path} without a session`);
+    }
+
+    // A post-trigger sign-in can step up.
+    const freshJar = new CookieJar();
+    assert.equal((await ceremony(f.fetcher, freshJar, authenticator, "/auth/passkey", "authenticate", {})).status, 200);
+    await stepUp(f.fetcher, freshJar, authenticator);
+
+    // A session whose created_at cannot be parsed is treated as pre-trigger everywhere.
+    const undatedJar = new CookieJar();
+    assert.equal((await ceremony(f.fetcher, undatedJar, authenticator, "/auth/passkey", "authenticate", {})).status, 200);
+    f.db.prepare(`UPDATE owner_sessions SET created_at = 'not-a-date' WHERE id = (SELECT id FROM owner_sessions ORDER BY rowid DESC LIMIT 1)`).run();
+    assert.deepEqual(await errorOf(await get(f.fetcher, undatedJar, "/v2/admin/lockdown")), [403, "session_predates_lockdown"]);
+    assert.deepEqual(await errorOf(await post(f.fetcher, undatedJar, "/auth/passkey/manage/step-up/options", {})), [403, "session_predates_lockdown"]);
+
+    // Lift re-reads the coordinator; an outage there is a structured 503, never a stale answer or a 500.
+    // The clock is frozen so the route's 1 s cached read stays warm and only lift's fresh read fails.
+    const frozen = realNow();
+    Date.now = () => frozen;
+    assert.equal((await get(f.fetcher, freshJar, "/v2/admin/lockdown")).status, 200, "the dated fresh session is unaffected");
+    f.setCoordinatorDown(true);
+    assert.deepEqual(await errorOf(await post(f.fetcher, freshJar, "/v2/admin/lockdown/lift", {})), [503, "lockdown_state_unavailable"]);
+    // The failed read evicted the cache, so the gate fails closed at once.
+    assert.deepEqual(await errorOf(await post(f.fetcher, freshJar, "/auth/passkey/manage/step-up/options", {})), [503, "lockdown_state_unavailable"]);
+  } finally {
+    Date.now = realNow;
     __setTestStore(null);
   }
 });

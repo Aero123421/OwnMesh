@@ -16,8 +16,9 @@
  * The Worker consults the record (1 s isolate cache) and refuses traffic
  * while it is active. Break-glass requests carry an Ed25519 signature by the
  * offline key whose public half is `OWNMESH_BREAK_GLASS_PUBKEY`, over
- * `"ownmesh.break-glass/v2\n<action>\n<audience>\n<nonce>\n<timestamp_ms>\n<sha256(reason)>"`.
- * The action is bound, so a captured `lockdown` signature can never `lift`;
+ * `"ownmesh.break-glass/v2\n<action>\n<audience>\n<nonce>\n<timestamp_ms>\n<sha256(reason)>\n<ttl_ms or empty>"`.
+ * The action and TTL are bound, so a captured `lockdown` signature can never
+ * `lift`, and an indefinite lockdown can never be shortened to a TTL;
  * the audience binds the deployment; a ±5 min window and a stored nonce stop
  * replay. An unset public key rejects every break-glass request.
  */
@@ -54,6 +55,13 @@ export function lockdownActive(record: LockdownRecord, nowMs = Date.now()): bool
 export type BreakGlassAction = "lockdown" | "lift";
 export type BreakGlassProof = { nonce: string; timestamp_ms: number; signature: string };
 export const BREAK_GLASS_WINDOW_MS = 5 * 60_000;
+export const LOCKDOWN_TTL_MIN_MS = 60_000;
+export const LOCKDOWN_TTL_MAX_MS = 30 * 86_400_000;
+
+/** `ttl_ms` is absent (indefinite) or an integer in [1 min, 30 days]. */
+export function validLockdownTtl(ttl: unknown): ttl is number | undefined {
+  return ttl === undefined || (Number.isSafeInteger(ttl) && (ttl as number) >= LOCKDOWN_TTL_MIN_MS && (ttl as number) <= LOCKDOWN_TTL_MAX_MS);
+}
 
 export async function breakGlassMessage(
   action: BreakGlassAction,
@@ -61,21 +69,25 @@ export async function breakGlassMessage(
   nonce: string,
   timestampMs: number,
   reason: string,
+  ttlMs?: number,
 ): Promise<string> {
-  return ["ownmesh.break-glass/v2", action, audience, nonce, String(timestampMs), await sha256Hex(reason)].join("\n");
+  const ttl = ttlMs === undefined ? "" : String(ttlMs);
+  return ["ownmesh.break-glass/v2", action, audience, nonce, String(timestampMs), await sha256Hex(reason), ttl].join("\n");
 }
 
 export type BreakGlassVerdict = { ok: true } | { ok: false; error: string; status: number };
 
-/** Stateless checks (key configured, shape, window, signature). Replay is checked by the DO. */
+/** Stateless checks (key configured, TTL, shape, window, signature over the exact TTL). Replay is checked by the DO. */
 export async function verifyBreakGlassSignature(
   publicKeyHex: string | undefined,
   action: BreakGlassAction,
   audience: string,
   proof: unknown,
   reason: string,
+  ttlMs: unknown,
   nowMs = Date.now(),
 ): Promise<BreakGlassVerdict> {
+  if (!validLockdownTtl(ttlMs)) return { ok: false, error: "invalid_ttl", status: 400 };
   if (!publicKeyHex || !/^[0-9a-fA-F]{64}$/.test(publicKeyHex.trim())) {
     return { ok: false, error: "break_glass_not_configured", status: 403 };
   }
@@ -87,7 +99,7 @@ export async function verifyBreakGlassSignature(
   if (Math.abs(nowMs - (p.timestamp_ms as number)) > BREAK_GLASS_WINDOW_MS) {
     return { ok: false, error: "break_glass_expired", status: 401 };
   }
-  const message = await breakGlassMessage(action, audience, p.nonce, p.timestamp_ms as number, reason);
+  const message = await breakGlassMessage(action, audience, p.nonce, p.timestamp_ms as number, reason, ttlMs);
   if (!(await verifyEd25519Hex(publicKeyHex.trim().toLowerCase(), message, p.signature.toLowerCase()))) {
     return { ok: false, error: "break_glass_signature", status: 401 };
   }
@@ -175,10 +187,10 @@ export class LockdownCoordinatorDO {
   }
 
   /** Verify a break-glass proof and burn its nonce (after the signature checks out). */
-  private async breakGlass(action: BreakGlassAction, body: ControlBody, reason: string): Promise<BreakGlassVerdict> {
+  private async breakGlass(action: BreakGlassAction, body: ControlBody, reason: string, ttlMs: number | undefined): Promise<BreakGlassVerdict> {
     const audience = typeof body.audience === "string" ? body.audience : "";
     const now = Date.now();
-    const verdict = await verifyBreakGlassSignature(this.env.OWNMESH_BREAK_GLASS_PUBKEY, action, audience, body.break_glass, reason, now);
+    const verdict = await verifyBreakGlassSignature(this.env.OWNMESH_BREAK_GLASS_PUBKEY, action, audience, body.break_glass, reason, ttlMs, now);
     if (!verdict.ok) return verdict;
     const nonceKey = NONCE_PREFIX + (body.break_glass as BreakGlassProof).nonce;
     const seen = await this.state.storage.list<number>({ prefix: NONCE_PREFIX });
@@ -189,10 +201,15 @@ export class LockdownCoordinatorDO {
     return { ok: true };
   }
 
-  private async authorize(action: BreakGlassAction, body: ControlBody, reason: string): Promise<{ actor: string } | Response> {
+  private async authorize(
+    action: BreakGlassAction,
+    body: ControlBody,
+    reason: string,
+    ttlMs: number | undefined,
+  ): Promise<{ actor: string } | Response> {
     if (body.actor === "owner") return { actor: "owner" };
     if (body.actor !== "break_glass") return json({ error: "invalid_actor" }, { status: 400 });
-    const verdict = await this.breakGlass(action, body, reason);
+    const verdict = await this.breakGlass(action, body, reason, ttlMs);
     return verdict.ok ? { actor: "break_glass" } : json({ error: verdict.error }, { status: verdict.status });
   }
 
@@ -271,17 +288,16 @@ export class LockdownCoordinatorDO {
 
   private async trigger(body: ControlBody): Promise<Response> {
     const reason = typeof body.reason === "string" ? body.reason.slice(0, 256) : "";
-    const auth = await this.authorize("lockdown", body, reason);
-    if (auth instanceof Response) return auth;
     const ttl = body.ttl_ms;
-    if (ttl !== undefined && (!Number.isSafeInteger(ttl) || (ttl as number) < 60_000 || (ttl as number) > 30 * 86_400_000)) {
-      return json({ error: "invalid_ttl" }, { status: 400 });
-    }
+    // Validated before authorization, so a malformed TTL never burns a break-glass nonce.
+    if (!validLockdownTtl(ttl)) return json({ error: "invalid_ttl" }, { status: 400 });
+    const auth = await this.authorize("lockdown", body, reason, ttl);
+    if (auth instanceof Response) return auth;
     const now = Date.now();
     const prior = await this.record();
     let record: LockdownRecord = {
       epoch: prior.epoch + 1, active: true, reason: reason || null, triggered_by: auth.actor, triggered_at_ms: now,
-      expires_at_ms: ttl === undefined ? null : now + (ttl as number), lifted_at_ms: null, revocation_pending: true, seal: null,
+      expires_at_ms: ttl === undefined ? null : now + ttl, lifted_at_ms: null, revocation_pending: true, seal: null,
     };
     // Authority first: the Worker gate sees `active` before any fan-out completes.
     await this.state.storage.put(RECORD_KEY, record);
@@ -295,7 +311,7 @@ export class LockdownCoordinatorDO {
   }
 
   private async lift(body: ControlBody): Promise<Response> {
-    const auth = await this.authorize("lift", body, "");
+    const auth = await this.authorize("lift", body, "", undefined);
     if (auth instanceof Response) return auth;
     const record = await this.record();
     if (!record.active) return json({ ok: true, lockdown: record, already_lifted: true });
