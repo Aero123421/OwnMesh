@@ -60,7 +60,7 @@ use ownmesh_broker_client::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ownmesh_broker_client::{connect_and_execute_v2, connect_and_execute_v2_cancellable};
 use ownmesh_config::{load_policy, save_policy, OwnMeshPaths, PolicyFile};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ownmesh_exec::pin_shebang_interpreter;
 use ownmesh_exec::{
     classify_from_request_in_dir, pin_executable, prepare_executable,

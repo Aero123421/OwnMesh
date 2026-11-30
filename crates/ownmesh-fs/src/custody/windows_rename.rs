@@ -18,6 +18,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 pub(super) fn create_temp(path: &Path) -> io::Result<File> {
     OpenOptions::new()
+        .write(true)
         .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
         .share_mode(FILE_SHARE_READ)
         .create_new(true)
