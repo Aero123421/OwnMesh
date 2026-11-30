@@ -126,6 +126,11 @@ pub fn sanitize_caller_env<S: BuildHasher>(
                 "environment variable '{key}' is denied by execution policy"
             )));
         }
+        if value.contains('\0') {
+            return Err(ExecError::Spawn(format!(
+                "environment variable '{key}' has an invalid value"
+            )));
+        }
         sanitized.insert(key.to_owned(), value.to_owned());
     }
     Ok(sanitized)

@@ -30,6 +30,8 @@ use tokio::process::Command;
 mod linux_launch;
 #[cfg(target_os = "linux")]
 use linux_launch::linux_descriptor_command;
+#[cfg(target_os = "macos")]
+mod macos;
 
 /// A verified executable image whose lifetime spans the OS image-open step.
 ///
@@ -56,6 +58,12 @@ enum PreparedImage {
     LockedPath(WindowsPathCustody),
     #[cfg(target_os = "macos")]
     RestrictedPath(MacOsRestrictedPathCustody),
+    #[cfg(target_os = "macos")]
+    MacOsScript {
+        script: SnapshotCustody,
+        interpreter: Box<PreparedExecutable>,
+        interpreter_args: Vec<String>,
+    },
     #[cfg(not(any(target_os = "linux", windows)))]
     Snapshot(SnapshotCustody),
 }
@@ -95,6 +103,9 @@ struct SnapshotCustody {
     directory: PathBuf,
     // On macOS the create-new image handle plus the owner-only, randomly named
     // directory is the custody boundary through the image-open step.
+    #[cfg(target_os = "macos")]
+    image: File,
+    #[cfg(not(target_os = "macos"))]
     _image: File,
     _directory: File,
 }
@@ -211,8 +222,8 @@ fn prepare_executable_inner(
     let _ = staging_root;
     #[cfg(not(windows))]
     let _ = interpreter_pin;
-    #[cfg(not(target_os = "linux"))]
-    let _ = shebang_pin;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    reject_unsupported_shebang(shebang_pin)?;
     validate_preparation_contract(invocation_path, invocation_pin, backing_pin)?;
 
     verify_path_entry_pin(invocation_path, invocation_pin)?;
@@ -227,8 +238,6 @@ fn prepare_executable_inner(
     #[cfg(windows)]
     let mut ancestors = lock_windows_ancestor_chain(invocation_path)?;
     let invocation = open_approved_invocation(invocation_path)?;
-    #[cfg(not(target_os = "linux"))]
-    let mut invocation = invocation;
     #[cfg(target_os = "linux")]
     {
         // Linux hashes the exact bytes while copying them into the sealed
@@ -239,12 +248,14 @@ fn prepare_executable_inner(
         verify_open_file_metadata_pin(&invocation, invocation_path, backing_pin)?;
     }
     #[cfg(not(target_os = "linux"))]
-    {
+    let invocation = {
+        let mut invocation = invocation;
         verify_open_file_pin(&mut invocation, invocation_path, invocation_pin)?;
         // The executable object reached through the invocation must be the
         // exact approved backing object, not merely an object with same bytes.
         verify_open_file_pin(&mut invocation, invocation_path, backing_pin)?;
-    }
+        invocation
+    };
 
     let backing_path = Path::new(&backing_pin.path);
     #[cfg(windows)]
@@ -293,10 +304,11 @@ fn prepare_executable_inner(
         ancestors,
     )?;
     #[cfg(target_os = "macos")]
-    let image = finish_macos_custody(
+    let image = macos::finish_custody(
         invocation_path,
         invocation_pin,
         backing_pin,
+        shebang_pin,
         invocation,
         backing,
         staging_root.ok_or_else(|| {
@@ -305,7 +317,7 @@ fn prepare_executable_inner(
     )?;
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let image = PreparedImage::Snapshot(stage_verified_image(
-        &mut invocation,
+        &mut { invocation },
         invocation_path,
         backing_pin,
         staging_root.ok_or_else(|| {
@@ -317,6 +329,16 @@ fn prepare_executable_inner(
         approved_argv0: invocation_path.to_string_lossy().into_owned(),
         image,
     })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn reject_unsupported_shebang(pin: Option<&ShebangInterpreterPin>) -> ExecResult<()> {
+    if pin.is_some() {
+        return Err(ExecError::Journal(
+            "prepared shebang launch is unsupported on this OS".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -504,7 +526,7 @@ fn stage_linux_memfd(
             "prepared Linux image content does not match the approved executable".into(),
         ));
     }
-    image.sync_all()?;
+    // A memfd is not persisted. Sealing below, not fsync, fixes its bytes.
     image.set_permissions(std::fs::Permissions::from_mode(0o500))?;
     fcntl_add_seals(
         &image,
@@ -515,12 +537,12 @@ fn stage_linux_memfd(
     Ok(image)
 }
 
-#[cfg(target_os = "linux")]
-fn prepare_linux_script(
-    mut script: File,
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_shebang_pin<'a>(
+    script: &mut File,
     script_pin: &ExecutablePin,
-    shebang_pin: Option<&ShebangInterpreterPin>,
-) -> ExecResult<PreparedImage> {
+    shebang_pin: Option<&'a ShebangInterpreterPin>,
+) -> ExecResult<&'a ShebangInterpreterPin> {
     let shebang = shebang_pin.ok_or_else(|| {
         ExecError::Journal(
             "shebang script lacks an approved interpreter identity; request must be re-authorized"
@@ -533,7 +555,7 @@ fn prepare_linux_script(
         ));
     }
     let Some((parsed_interpreter, parsed_args)) =
-        super::parse_shebang_interpreter_from_file(&mut script)?
+        super::parse_shebang_interpreter_from_file(script)?
     else {
         return Err(ExecError::Journal(
             "approved shebang contract no longer matches a script".into(),
@@ -544,6 +566,16 @@ fn prepare_linux_script(
             "approved shebang interpreter contract does not match the verified script bytes".into(),
         ));
     }
+    Ok(shebang)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_linux_script(
+    mut script: File,
+    script_pin: &ExecutablePin,
+    shebang_pin: Option<&ShebangInterpreterPin>,
+) -> ExecResult<PreparedImage> {
+    let shebang = validate_shebang_pin(&mut script, script_pin, shebang_pin)?;
     super::verify_path_entry_pin(Path::new(&shebang.invocation.path), &shebang.invocation)?;
     super::verify_path_entry_pin(Path::new(&shebang.backing.path), &shebang.backing)?;
     let mut interpreter =
@@ -609,38 +641,54 @@ fn open_execution_target(path: &Path) -> std::io::Result<File> {
 
 #[cfg(windows)]
 fn open_windows_entry_custody(path: &Path) -> std::io::Result<File> {
+    open_windows_entry(
+        path,
+        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+    )
+}
+
+#[cfg(windows)]
+fn open_windows_entry(path: &Path, share_mode: u32) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
     std::fs::OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(share_mode)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
 }
 
 #[cfg(windows)]
 fn lock_windows_ancestor_chain(path: &Path) -> ExecResult<Vec<File>> {
-    let mut locked = Vec::new();
-    let mut ancestor = path.parent();
-    while let Some(directory) = ancestor {
-        if directory.as_os_str().is_empty() {
-            break;
-        }
-        locked.push(open_windows_entry_custody(directory).map_err(|error| {
-            ExecError::Journal(format!(
-                "lock executable ancestor {} failed: {error}",
-                directory.display()
-            ))
-        })?);
-        let parent = directory.parent();
-        if parent == Some(directory) {
-            break;
-        }
-        ancestor = parent;
-    }
-    Ok(locked)
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.parent().is_some())
+        .map(|dir| {
+            let lock = || {
+                // No delete sharing: a directory cannot be renamed or replaced.
+                // Normal directory handles must coexist with writers, but a
+                // junction's reparse data must not be writable during launch.
+                let handle = open_windows_entry(dir, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+                if handle.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return open_windows_entry_custody(dir);
+                }
+                Ok(handle)
+            };
+            lock().map_err(|error| {
+                ExecError::Journal(format!(
+                    "lock executable ancestor {} failed: {error}",
+                    dir.display()
+                ))
+            })
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -705,150 +753,6 @@ fn finish_windows_custody(
         _launcher_entry: launcher_entry,
         _ancestors: ancestors,
     }))
-}
-
-#[cfg(target_os = "macos")]
-fn finish_macos_custody(
-    invocation_path: &Path,
-    invocation_pin: &ExecutablePin,
-    backing_pin: &ExecutablePin,
-    mut invocation: File,
-    mut backing: File,
-    staging_root: &Path,
-) -> ExecResult<PreparedImage> {
-    if let Some(ancestors) = macos_restricted_path_custody(
-        invocation_path,
-        invocation_pin,
-        backing_pin,
-        &mut invocation,
-        &mut backing,
-    )? {
-        return Ok(PreparedImage::RestrictedPath(MacOsRestrictedPathCustody {
-            launcher_path: PathBuf::from(&backing_pin.path),
-            _invocation: invocation,
-            _backing: backing,
-            _ancestors: ancestors,
-        }));
-    }
-
-    Ok(PreparedImage::Snapshot(stage_verified_image(
-        &mut invocation,
-        invocation_path,
-        backing_pin,
-        staging_root,
-    )?))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_restricted_path_custody(
-    invocation_path: &Path,
-    invocation_pin: &ExecutablePin,
-    backing_pin: &ExecutablePin,
-    invocation: &mut File,
-    backing: &mut File,
-) -> ExecResult<Option<Vec<File>>> {
-    use std::os::macos::fs::MetadataExt as MacOsMetadataExt;
-    use std::os::unix::fs::MetadataExt as UnixMetadataExt;
-
-    // SF_RESTRICTED is the Darwin system-immutable flag from <sys/stat.h>.
-    // Ordinary user-owned executables stay on the independent snapshot path.
-    const SF_RESTRICTED: u32 = 0x0008_0000;
-    let metadata = backing.metadata()?;
-    if MacOsMetadataExt::st_flags(&metadata) & SF_RESTRICTED == 0 {
-        return Ok(None);
-    }
-    if !metadata.is_file()
-        || UnixMetadataExt::uid(&metadata) != 0
-        || UnixMetadataExt::mode(&metadata) & 0o022 != 0
-    {
-        return Err(ExecError::Journal(
-            "restricted macOS executable lacks root-owned immutable custody".into(),
-        ));
-    }
-
-    let backing_path = Path::new(&backing_pin.path);
-    if std::fs::canonicalize(backing_path)? != backing_path {
-        return Err(ExecError::Journal(
-            "restricted macOS executable backing path is not canonical".into(),
-        ));
-    }
-    require_macos_path_not_writable(backing_path)?;
-
-    let mut ancestor_paths: Vec<&Path> = backing_path.ancestors().skip(1).collect();
-    ancestor_paths.reverse();
-    let mut ancestors = Vec::with_capacity(ancestor_paths.len());
-    for directory in ancestor_paths {
-        let path_metadata = std::fs::symlink_metadata(directory)?;
-        if !path_metadata.is_dir()
-            || path_metadata.file_type().is_symlink()
-            || UnixMetadataExt::uid(&path_metadata) != 0
-            || UnixMetadataExt::mode(&path_metadata) & 0o022 != 0
-        {
-            return Err(ExecError::Journal(format!(
-                "restricted macOS executable ancestor lacks root-owned immutable custody: {}",
-                directory.display()
-            )));
-        }
-        require_macos_path_not_writable(directory)?;
-        let handle = open_macos_directory_custody(directory)?;
-        let opened_metadata = handle.metadata()?;
-        if UnixMetadataExt::dev(&opened_metadata) != UnixMetadataExt::dev(&path_metadata)
-            || UnixMetadataExt::ino(&opened_metadata) != UnixMetadataExt::ino(&path_metadata)
-        {
-            return Err(ExecError::Journal(format!(
-                "restricted macOS executable ancestor changed while opening: {}",
-                directory.display()
-            )));
-        }
-        ancestors.push(handle);
-    }
-
-    // Revalidate after the full ancestor inspection. From this point the
-    // unprivileged daemon cannot replace the SF_RESTRICTED image or any path
-    // component used by posix_spawn.
-    verify_path_entry_pin(invocation_path, invocation_pin)?;
-    verify_open_file_pin(invocation, invocation_path, invocation_pin)?;
-    verify_open_file_pin(invocation, invocation_path, backing_pin)?;
-    verify_path_entry_pin(backing_path, backing_pin)?;
-    verify_open_file_pin(backing, backing_path, backing_pin)?;
-    if open_file_identity(invocation)? != open_file_identity(backing)? {
-        return Err(ExecError::Journal(
-            "restricted macOS invocation changed during custody validation".into(),
-        ));
-    }
-
-    Ok(Some(ancestors))
-}
-
-#[cfg(target_os = "macos")]
-fn require_macos_path_not_writable(path: &Path) -> ExecResult<()> {
-    use rustix::fs::Access;
-    match rustix::fs::access(path, Access::WRITE_OK) {
-        Ok(()) => Err(ExecError::Journal(format!(
-            "restricted macOS executable custody path is writable by the daemon: {}",
-            path.display()
-        ))),
-        Err(error)
-            if error == rustix::io::Errno::ACCESS
-                || error == rustix::io::Errno::PERM
-                || error == rustix::io::Errno::ROFS =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(ExecError::Io(error.into())),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn open_macos_directory_custody(path: &Path) -> ExecResult<File> {
-    use rustix::fs::{open, Mode, OFlags};
-    let descriptor = open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY,
-        Mode::empty(),
-    )
-    .map_err(|error| ExecError::Io(error.into()))?;
-    Ok(File::from(descriptor))
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -948,6 +852,9 @@ fn stage_verified_image(
     Ok(SnapshotCustody {
         path,
         directory,
+        #[cfg(target_os = "macos")]
+        image,
+        #[cfg(not(target_os = "macos"))]
         _image: image,
         _directory: directory_handle,
     })
@@ -1051,21 +958,7 @@ pub(super) fn build_prepared_command(
         }
     };
     #[cfg(not(any(target_os = "linux", windows)))]
-    let (mut command, custody) = match prepared.image {
-        PreparedImage::Snapshot(snapshot) => {
-            let mut command = Command::new(&snapshot.path);
-            command.arg0(&prepared.approved_argv0);
-            command.args(&args);
-            (command, PreparedImage::Snapshot(snapshot))
-        }
-        #[cfg(target_os = "macos")]
-        PreparedImage::RestrictedPath(restricted) => {
-            let mut command = Command::new(&restricted.launcher_path);
-            command.arg0(&prepared.approved_argv0);
-            command.args(&args);
-            (command, PreparedImage::RestrictedPath(restricted))
-        }
-    };
+    let (mut command, custody) = (snapshot_command(&prepared, &args), prepared.image);
     if let Some(cwd) = &req.cwd {
         command.current_dir(cwd);
     }
@@ -1086,6 +979,29 @@ pub(super) fn build_prepared_command(
         #[cfg(not(target_os = "linux"))]
         _custody: custody,
     })
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn snapshot_command(prepared: &PreparedExecutable, args: &[String]) -> Command {
+    let path = match &prepared.image {
+        PreparedImage::Snapshot(snapshot) => &snapshot.path,
+        #[cfg(target_os = "macos")]
+        PreparedImage::RestrictedPath(restricted) => &restricted.launcher_path,
+        #[cfg(target_os = "macos")]
+        PreparedImage::MacOsScript {
+            script,
+            interpreter,
+            interpreter_args,
+        } => {
+            let mut argv = interpreter_args.clone();
+            argv.push(script.path.to_string_lossy().into_owned());
+            argv.extend_from_slice(args);
+            return snapshot_command(interpreter, &argv);
+        }
+    };
+    let mut command = Command::new(path);
+    command.arg0(&prepared.approved_argv0).args(args);
+    command
 }
 
 #[cfg(target_os = "linux")]

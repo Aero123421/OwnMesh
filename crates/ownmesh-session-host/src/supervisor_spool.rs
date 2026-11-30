@@ -4,6 +4,10 @@
 //! underlying files use the same pinned owner/DACL/no-reparse custody helpers as
 //! the daemon credential registry; this is not a same-user malware boundary.
 
+mod codec;
+mod gc;
+
+use self::codec::{decode_spool, encode_spool, SPOOL_HEADER_BYTES};
 use crate::HostIoMode;
 use ownmesh_ipc::{
     atomic_write_owner_only, create_owner_only_file_new, prepare_owner_only_state_dir,
@@ -28,8 +32,6 @@ const TERMINATION_FILE: &str = "host-terminated.json";
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 const MAX_TRANSITION_ID_BYTES: usize = 128;
 const MAX_TRANSITION_DIGEST_BYTES: usize = 128;
-const SPOOL_MAGIC: &[u8; 8] = b"OMSP001\0";
-const SPOOL_HEADER_BYTES: usize = 16;
 
 /// Durable identity expected by a daemon reattach request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,8 +110,10 @@ impl HostManifest {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if !valid_session_id(&self.session_id) {
+            return Err("invalid supervisor session id".into());
+        }
         for (field, value) in [
-            ("session_id", self.session_id.as_str()),
             ("device_id", self.device_id.as_str()),
             ("workspace_id", self.workspace_id.as_str()),
             ("owner_principal", self.owner_principal.as_str()),
@@ -271,7 +275,7 @@ impl OwnerSpool {
     }
 
     pub fn open(root: &Path, session_id: &str) -> Result<Self, String> {
-        if !valid_component(session_id) {
+        if !valid_session_id(session_id) {
             return Err("invalid supervisor session id".into());
         }
         let dir = root.join(session_id);
@@ -317,7 +321,7 @@ impl OwnerSpool {
         root: &Path,
         session_id: &str,
     ) -> Result<Option<TerminationReceipt>, String> {
-        if !valid_component(session_id) {
+        if !valid_session_id(session_id) {
             return Err("invalid supervisor session id".into());
         }
         let dir = root.join(session_id);
@@ -506,35 +510,20 @@ impl OwnerSpool {
     }
 }
 
-fn encode_spool(base_offset: u64, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SPOOL_HEADER_BYTES + payload.len());
-    out.extend_from_slice(SPOOL_MAGIC);
-    out.extend_from_slice(&base_offset.to_le_bytes());
-    out.extend_from_slice(payload);
-    out
-}
-
-fn decode_spool(bytes: &[u8]) -> Result<(u64, Vec<u8>), String> {
-    if bytes.len() < SPOOL_HEADER_BYTES || &bytes[..8] != SPOOL_MAGIC {
-        return Err("supervisor spool header is corrupt".into());
-    }
-    if bytes.len() > SUPERVISOR_SPOOL_MAX_BYTES + SPOOL_HEADER_BYTES {
-        return Err("supervisor spool exceeds retained byte budget".into());
-    }
-    let mut base = [0_u8; 8];
-    base.copy_from_slice(&bytes[8..SPOOL_HEADER_BYTES]);
-    Ok((
-        u64::from_le_bytes(base),
-        bytes[SPOOL_HEADER_BYTES..].to_vec(),
-    ))
+fn valid_session_id(value: &str) -> bool {
+    value.len() <= 256
+        && value.strip_prefix("ses_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
 }
 
 fn valid_component(value: &str) -> bool {
-    !value.is_empty()
+    !matches!(value, "" | "." | "..")
         && value.len() <= 256
-        && !value
-            .chars()
-            .any(|c| c.is_control() || c == '/' || c == '\\')
+        && !value.contains(|c: char| c.is_control() || matches!(c, '/' | '\\'))
 }
 
 #[cfg(test)]
