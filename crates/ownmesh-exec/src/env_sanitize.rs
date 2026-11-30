@@ -17,6 +17,7 @@ use tokio::process::Command;
 const DENIED_ENV_PREFIXES: &[&str] = &[
     "LD_",
     "DYLD_",
+    "BASH_FUNC_",
     "GIT_SSH",
     "GIT_CONFIG_",
     "PYTHON",
@@ -29,6 +30,9 @@ const DENIED_ENV_PREFIXES: &[&str] = &[
 const DENIED_ENV_EXACT: &[&str] = &[
     "PATH",
     "PATHEXT",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "WINDIR",
     "IFS",
     "ENV",
     "BASH_ENV",
@@ -40,7 +44,12 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "NODE_OPTIONS",
     "RUBYOPT",
     "PERL5OPT",
+    "RUSTC",
     "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "XDG_RUNTIME_DIR",
     "SSH_AUTH_SOCK",
     "HTTP_PROXY",
@@ -105,6 +114,11 @@ pub fn sanitize_caller_env<S: BuildHasher>(
         if key.is_empty() || key.contains('=') || key.contains('\0') {
             return Err(ExecError::Spawn(format!(
                 "invalid environment variable name: {key:?}"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(ExecError::Spawn(format!(
+                "invalid environment variable value for '{key}': contains NUL byte"
             )));
         }
         if is_denied_env_key(key) {
@@ -183,4 +197,39 @@ pub(crate) fn apply_sanitized_env<S: BuildHasher>(
     cmd.env_clear();
     cmd.envs(env_map);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denylist_blocks_bash_func_windows_system_and_cargo_wrappers() {
+        for key in [
+            "BASH_FUNC_git%%",
+            "bash_func_ls%%",
+            "COMSPEC",
+            "comspec",
+            "SYSTEMROOT",
+            "WINDIR",
+            "RUSTC",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            assert!(is_denied_env_key(key), "expected {key} to be denied");
+            let env = HashMap::from([(key.to_owned(), "evil".to_owned())]);
+            assert!(
+                sanitize_caller_env(&env).is_err(),
+                "sanitize_caller_env must reject {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_caller_env_rejects_nul_in_value() {
+        let env = HashMap::from([("SAFE_KEY".to_owned(), "ok\0evil".to_owned())]);
+        assert!(sanitize_caller_env(&env).is_err());
+    }
 }

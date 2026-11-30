@@ -375,6 +375,7 @@ fn is_system_coreutils(invocation: &Path, backing: &Path) -> bool {
     // system symlink. Never substitute a different name to select an applet.
     (backing == Path::new("/usr/bin/coreutils")
         || backing.parent() == Some(Path::new("/usr/lib/cargo/bin/coreutils")))
+        && invocation.file_name().is_some()
         && invocation.file_name() == backing.file_name()
 }
 

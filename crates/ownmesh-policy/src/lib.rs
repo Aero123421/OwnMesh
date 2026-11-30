@@ -368,7 +368,7 @@ fn normalize_path_components(value: &str) -> Option<Vec<Component<'_>>> {
             Component::ParentDir => {
                 if matches!(out.last(), Some(Component::Normal(_))) {
                     out.pop();
-                } else {
+                } else if !matches!(out.last(), Some(Component::RootDir)) {
                     return None;
                 }
             }

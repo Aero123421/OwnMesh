@@ -6,30 +6,31 @@ use std::fs::File;
 use tokio::process::Command;
 
 fn close_inherited_fds_cloexec(exec_fd: std::os::fd::RawFd, script_fd: Option<std::os::fd::RawFd>) {
-    use std::ffi::{c_int, c_long, c_uint};
+    use nix::libc::{c_int, c_long, c_uint, c_ulong, fcntl, syscall, FD_CLOEXEC, F_SETFD};
 
     // Linux universal syscall number for `close_range(2)` across all
     // architectures (added in Linux 5.9; `CLOSE_RANGE_CLOEXEC` in Linux 5.11).
     const SYS_CLOSE_RANGE: c_long = 436;
-    const CLOSE_RANGE_CLOEXEC: c_uint = 1 << 2;
-    const F_SETFD: c_int = 2;
-    const FD_CLOEXEC: c_int = 1;
+    const CLOSE_RANGE_CLOEXEC: c_ulong = 1 << 2;
     const FALLBACK_MAX_FD: c_int = 65_536;
-
-    extern "C" {
-        fn syscall(num: c_long, ...) -> c_long;
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    }
 
     let mark_range = |first: c_uint, last: c_uint| -> bool {
         if first > last {
             return true;
         }
         // SAFETY: `close_range(2)` is async-signal-safe and takes three integer
-        // arguments (`first`, `last`, `flags`) with no pointers.
+        // arguments (`first`, `last`, `flags`) widened to `c_ulong` for variadic
+        // `syscall(2)` ABI portability, with no pointers.
         // `CLOSE_RANGE_CLOEXEC` marks inherited descriptors close-on-exec
         // without closing Rust std's internal error pipe before `fexecve` runs.
-        let rc = unsafe { syscall(SYS_CLOSE_RANGE, first, last, CLOSE_RANGE_CLOEXEC) };
+        let rc = unsafe {
+            syscall(
+                SYS_CLOSE_RANGE,
+                c_ulong::from(first),
+                c_ulong::from(last),
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
         rc == 0
     };
 
