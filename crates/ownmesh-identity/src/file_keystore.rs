@@ -346,9 +346,20 @@ fn unlock_rejected(path: &Path, why: &str) -> IdentityError {
     IdentityError::Invalid(format!("fallback unlock data at {} {why}", path.display()))
 }
 
-/// Effective uid of this process without libc: the owner of a file it just created.
+/// Effective uid of this process without libc: read `/proc/self/status` on
+/// Linux (read-only), falling back to the owner of a freshly created probe file.
 #[cfg(unix)]
 fn effective_uid(dir: &Path) -> IdentityResult<u32> {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(euid) = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
+                    return Ok(euid);
+                }
+            }
+        }
+    }
     use rand::RngCore;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let probe = dir.join(format!(".uid-probe-{:016x}", rand::thread_rng().next_u64()));

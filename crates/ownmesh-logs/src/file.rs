@@ -196,11 +196,23 @@ const fn nofollow_nonblock_flags() -> i32 {
 
 /// Open `path` read-only, refusing symlinks, FIFOs, devices, and directories.
 fn open_regular(path: &Path) -> LogResult<File> {
-    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+    let pre_meta = std::fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() {
         return Err(LogError::InvalidArgument(format!(
             "refusing to follow symlink {}",
             path.display()
         )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if pre_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(LogError::InvalidArgument(format!(
+                "refusing to follow reparse point {}",
+                path.display()
+            )));
+        }
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -216,11 +228,23 @@ fn open_regular(path: &Path) -> LogResult<File> {
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let post_meta = file.metadata()?;
+    if !post_meta.is_file() {
         return Err(LogError::InvalidArgument(format!(
             "{} is not a regular file",
             path.display()
         )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if post_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(LogError::InvalidArgument(format!(
+                "refusing to follow reparse point {}",
+                path.display()
+            )));
+        }
     }
     Ok(file)
 }

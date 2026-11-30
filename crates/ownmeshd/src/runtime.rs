@@ -2620,6 +2620,17 @@ receipts; refuse new idempotency key (run `ownmesh doctor` for journal pressure)
                 if let Some(reason) = &self.op_journal_degraded {
                     return Err(journal_degraded_error(reason));
                 }
+                if let PendingRequest::Exec(p) = &request {
+                    if p.elevated {
+                        self.append_critical_audit(
+                            "exec.elevated",
+                            Some("exec"),
+                            Some(&operation_id),
+                            Some("allow"),
+                            format!("elevated exec of {}", p.program),
+                        )?;
+                    }
+                }
                 self.begin_idempotent(journal_key.as_ref(), &operation_id)?;
                 Ok(GateOutcome::Run(Box::new(AllowedWork {
                     request,
@@ -3566,7 +3577,7 @@ path or install the tool so detection and execution agree",
                     message: format!("unable to pin invocation identity: {e}"),
                 }
             })?);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 p.shebang_pin = pin_shebang_interpreter(
                     Path::new(&invocation),

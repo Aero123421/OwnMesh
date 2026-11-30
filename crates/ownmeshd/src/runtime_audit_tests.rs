@@ -99,3 +99,47 @@ fn pre_chain_audit_log_is_preserved_beside_the_chain() {
     );
     assert!(verify_audit_chain(audit_path(&paths)).is_ok());
 }
+
+#[tokio::test]
+async fn unaudited_elevated_exec_is_refused_on_dispatch_unlocked() {
+    use ownmesh_ipc::{methods, ClientIdentity};
+    use ownmesh_policy::{preset_document, AccessPreset};
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let paths = OwnMeshPaths::for_base(dir.path());
+    let runtime = Arc::new(tokio::sync::Mutex::new(
+        DaemonRuntime::open(&paths).unwrap(),
+    ));
+    {
+        let mut g = runtime.lock().await;
+        g.set_policy_for_test(preset_document(AccessPreset::FullAccess));
+        g.audit.break_writer_for_test();
+    }
+
+    let client = ClientIdentity::new("local-admin", "test");
+    let err = super::super::dispatch_unlocked(
+        &runtime,
+        methods::OPS_EXEC,
+        Some(serde_json::json!({
+            "program": if cfg!(windows) { "cmd.exe" } else { "echo" },
+            "args": if cfg!(windows) { vec!["/C", "echo hi"] } else { vec!["hi"] },
+            "elevated": true,
+            "idempotency_key": "audit-elevated-refuse-1",
+        })),
+        &client,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        err.to_string().contains("audit record not durable"),
+        "{err}"
+    );
+}

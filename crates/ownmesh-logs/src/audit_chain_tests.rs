@@ -182,3 +182,17 @@ fn audit_files_are_owner_only() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+#[test]
+fn single_file_rotation_drops_handle_before_replace_and_continues_chain() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let mut writer = AuditChainWriter::open_with_limits(&path, 350, 1).unwrap();
+    write_n(&mut writer, 10);
+    assert!(!rotated_path(&path, 1).exists());
+    let report = verify_audit_chain(&path).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(report.last_seq, 10);
+    assert_eq!(report.last_hash, writer.last_hash());
+    assert!(!report.anchored_at_genesis);
+}

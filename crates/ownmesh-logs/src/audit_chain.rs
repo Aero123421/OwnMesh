@@ -85,7 +85,7 @@ pub struct AuditChainReport {
 #[derive(Debug)]
 pub struct AuditChainWriter {
     path: PathBuf,
-    file: File,
+    file: Option<File>,
     size: u64,
     seq: u64,
     last_hash: String,
@@ -123,7 +123,7 @@ impl AuditChainWriter {
             tail.map_or_else(|| (0, AUDIT_GENESIS_HASH.to_string()), |r| (r.seq, r.hash));
         Ok(Self {
             path,
-            file,
+            file: Some(file),
             size,
             seq,
             last_hash,
@@ -173,8 +173,14 @@ impl AuditChainWriter {
         if self.size > 0 && self.size + len > self.max_file_bytes {
             self.rotate()?;
         }
-        self.file.write_all(line.as_bytes())?;
-        self.file.sync_data()?;
+        if self.file.is_none() {
+            let reopened = open_append(&self.path)?;
+            self.size = reopened.metadata()?.len();
+            self.file = Some(reopened);
+        }
+        let file = self.file.as_mut().expect("audit file open after guard");
+        file.write_all(line.as_bytes())?;
+        file.sync_data()?;
         self.size += len;
         self.seq = seq;
         self.last_hash.clone_from(&record.hash);
@@ -187,9 +193,14 @@ impl AuditChainWriter {
     /// Shift `path.N` → `path.N+1` (dropping the oldest), `path` → `path.1`,
     /// then start a fresh active file.
     fn rotate(&mut self) -> LogResult<()> {
+        // Drop the active handle before removing or renaming so Windows never
+        // hits STATUS_DELETE_PENDING / sharing violations and a partial error
+        // can never leave `self.file` attached to a rotated `.1` file.
+        self.file = None;
+        self.size = 0;
         let rotated = self.max_files - 1;
         if rotated == 0 {
-            std::fs::remove_file(&self.path)?;
+            remove_if_exists(&self.path)?;
         } else {
             remove_if_exists(&rotated_path(&self.path, rotated))?;
             for n in (1..rotated).rev() {
@@ -198,10 +209,11 @@ impl AuditChainWriter {
                     std::fs::rename(&from, rotated_path(&self.path, n + 1))?;
                 }
             }
-            std::fs::rename(&self.path, rotated_path(&self.path, 1))?;
+            if self.path.exists() {
+                std::fs::rename(&self.path, rotated_path(&self.path, 1))?;
+            }
         }
-        self.file = open_append(&self.path)?;
-        self.size = 0;
+        self.file = Some(open_append(&self.path)?);
         Ok(())
     }
 }
@@ -283,14 +295,83 @@ fn remove_if_exists(path: &Path) -> LogResult<()> {
 }
 
 fn open_append(path: &Path) -> LogResult<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(LogError::InvalidArgument(format!(
+                "refusing to follow audit log symlink {}",
+                path.display()
+            )));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(LogError::InvalidArgument(format!(
+                    "refusing to follow audit log reparse point {}",
+                    path.display()
+                )));
+            }
+        }
+    }
     let mut options = OpenOptions::new();
     options.append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        let nofollow = if cfg!(all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+            )
+        )) {
+            0o100_000
+        } else if cfg!(target_os = "linux") {
+            0o400_000
+        } else if cfg!(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+        )) {
+            0x100
+        } else {
+            0
+        };
+        if nofollow != 0 {
+            options.custom_flags(nofollow);
+        }
     }
-    Ok(options.open(path)?)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(LogError::InvalidArgument(format!(
+            "audit log {} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(LogError::InvalidArgument(format!(
+                "refusing to follow audit log reparse point {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(file)
 }
 
 /// Parse every line of `path`. A missing file has no records; a final line
