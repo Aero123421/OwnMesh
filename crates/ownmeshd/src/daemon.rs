@@ -103,6 +103,8 @@ async fn run_async() -> Result<(), ExitCode> {
         .lock()
         .await
         .install_workspace_registry_notify(Arc::clone(&workspace_registry_notify));
+    // #390: opt-in, fail-open desktop notifications for pending approvals.
+    runtime.lock().await.install_approval_notifications(&cfg);
 
     // P1-E review (ADR 0011): surface the effective-sandbox condition that
     // makes OwnMesh custody validation unsound BEFORE the first state access.

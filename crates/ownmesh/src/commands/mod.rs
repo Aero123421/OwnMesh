@@ -2,7 +2,9 @@
 
 mod admin_flow;
 mod approval;
+mod audit_cmd;
 mod config_cmd;
+mod cp_cmd;
 pub(crate) mod device_cmd;
 mod doctor;
 mod exec;
@@ -15,14 +17,19 @@ pub(crate) mod login;
 mod logs_cmd;
 mod mcp;
 mod mcp_client;
+mod notify_cmd;
+mod passkey_cmd;
 mod policy_cmd;
 mod privileged;
 mod process_cmd;
+mod sandbox_cmd;
 mod service;
 mod session_cmd;
 mod setup;
+mod setup_chain;
 mod status;
 mod transfer;
+mod up_cmd;
 mod update_cmd;
 mod workspace_cmd;
 
@@ -35,7 +42,7 @@ use clap_complete::{generate, shells};
 use ownmesh_domain::ExitCode;
 use std::io::IsTerminal;
 
-pub use fail::emit_fallback_envelope;
+pub use fail::{emit_fallback_envelope, report_parse_error};
 pub use status::run_status;
 
 /// Canonical registry for CLI surfaces that hard-fail as unsupported.
@@ -58,7 +65,7 @@ pub const ADDITIONAL_UNSUPPORTED_CLI_SURFACES: &[&str] = &[];
 /// Dispatch a parsed CLI invocation.
 pub fn dispatch(cli: &Cli) -> Result<(), ExitCode> {
     match &cli.command {
-        None => run_tui_launch(cli),
+        None | Some(Commands::Tui) => run_tui_launch(cli),
         Some(Commands::Status) => run_status(cli),
         Some(Commands::Setup(args)) => setup::run_setup(cli, args),
         Some(Commands::Login(args)) => login::run_login(cli, args),
@@ -85,6 +92,13 @@ pub fn dispatch(cli: &Cli) -> Result<(), ExitCode> {
         Some(Commands::UpdateWorker(args)) => update_cmd::run_worker(cli, args),
         Some(Commands::Mcp(cmd)) => dispatch_mcp(cli, cmd),
         Some(Commands::Completion(args)) => run_completion(args),
+        Some(Commands::Sandbox(cmd)) => sandbox_cmd::dispatch_sandbox(cli, cmd),
+        Some(Commands::Notify(cmd)) => notify_cmd::dispatch_notify(cli, cmd),
+        Some(Commands::Passkey(cmd)) => passkey_cmd::dispatch_passkey(cli, cmd),
+        Some(Commands::Cp(args)) => cp_cmd::run_cp(cli, args),
+        Some(Commands::Transfers(args)) => cp_cmd::run_transfers(cli, args),
+        Some(Commands::Up(args)) => up_cmd::run_up(cli, args),
+        Some(Commands::Audit(cmd)) => audit_cmd::dispatch_audit(cli, cmd),
     }
 }
 

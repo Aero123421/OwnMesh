@@ -149,6 +149,17 @@ impl ProtectedTrees {
     }
 }
 
+/// True when `root` could be granted as an auto-run sandbox root: it exposes
+/// no `$HOME`, credential store, or daemon state. Reported by
+/// `workspace.show` so `ownmesh sandbox doctor --test-workspace` uses this
+/// exact rule instead of a CLI copy.
+pub(super) fn sandbox_root_eligible(paths: &OwnMeshPaths, root: &Path) -> bool {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    root.is_absolute() && !ProtectedTrees::new(paths, home.as_deref()).rejects(root)
+}
+
 /// Classify `candidate` under `preset` on a host with `capabilities`.
 pub(super) fn exec_admission(
     preset: AccessPreset,

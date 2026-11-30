@@ -1,6 +1,7 @@
 //! Typed configuration schema and validation.
 
 use crate::error::{ConfigError, ConfigResult};
+use crate::notify::NotifyConfig;
 use ownmesh_policy::PolicyRule;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -31,7 +32,22 @@ pub struct OwnMeshConfig {
     /// Local service IPC socket privilege boundary (Unix path/owner/group/mode/uids).
     #[serde(default)]
     pub service_socket: ServiceSocketConfig,
+    /// Approval notifications (all off by default; credentials by reference only).
+    #[serde(default)]
+    pub notify: NotifyConfig,
 }
+
+/// Every top-level `config.toml` key, for editors that reject unknown keys.
+pub const CONFIG_TOP_LEVEL_KEYS: &[&str] = &[
+    "schema_version",
+    "active_instance",
+    "lang",
+    "update",
+    "telemetry",
+    "instances",
+    "service_socket",
+    "notify",
+];
 
 impl Default for OwnMeshConfig {
     fn default() -> Self {
@@ -43,6 +59,7 @@ impl Default for OwnMeshConfig {
             telemetry: TelemetryConfig::default(),
             instances: Vec::new(),
             service_socket: ServiceSocketConfig::default(),
+            notify: NotifyConfig::default(),
         }
     }
 }
@@ -82,6 +99,7 @@ impl OwnMeshConfig {
         }
         self.update.validate()?;
         self.service_socket.validate()?;
+        self.notify.validate()?;
         // Secrets must never appear as fields on this struct — enforced by type design.
         Ok(())
     }

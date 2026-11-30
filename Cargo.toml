@@ -17,6 +17,8 @@ members = [
     "crates/ownmesh-transfer",
     "crates/ownmesh-update",
     "crates/ownmesh-diagnostics",
+    "crates/ownmesh-client",
+    "crates/ownmesh-notify",
     "crates/ownmesh",
     "crates/ownmesh-tui",
     "crates/ownmeshd",

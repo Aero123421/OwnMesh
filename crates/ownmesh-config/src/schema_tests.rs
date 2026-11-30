@@ -244,3 +244,30 @@ fn redaction_keeps_the_safe_parts_of_a_valid_url() {
         "https://cp.example.test"
     );
 }
+
+#[test]
+fn top_level_key_registry_matches_serialized_config() {
+    let mut cfg = OwnMeshConfig {
+        active_instance: Some("a".into()),
+        instances: vec![instance("a")],
+        ..OwnMeshConfig::default()
+    };
+    cfg.service_socket.path = Some("/run/ownmesh.sock".into());
+    let value = toml::Value::try_from(&cfg).unwrap();
+    let mut keys: Vec<&str> = value
+        .as_table()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut expected = crate::CONFIG_TOP_LEVEL_KEYS.to_vec();
+    keys.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(keys, expected);
+}
+
+#[test]
+fn config_without_notify_section_still_loads_with_privacy_defaults() {
+    let cfg: OwnMeshConfig = toml::from_str("schema_version = 1\nlang = \"en-US\"\n").unwrap();
+    assert!(!cfg.notify.enabled && !cfg.notify.desktop);
+}

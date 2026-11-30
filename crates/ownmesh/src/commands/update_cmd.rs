@@ -29,7 +29,7 @@ pub fn dispatch_update(cli: &Cli, args: &UpdateArgs) -> Result<(), ExitCode> {
         Some(UpdateCmd::Check) => run_check(cli),
         Some(UpdateCmd::Download) => run_download(cli),
         Some(UpdateCmd::Status) => run_update_status(cli),
-        Some(UpdateCmd::Channel { name }) => run_channel(cli, name.as_deref()),
+        Some(UpdateCmd::Channel { name }) => run_channel(cli, *name),
     }
 }
 
@@ -1275,7 +1275,7 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn run_channel(cli: &Cli, name: Option<&str>) -> Result<(), ExitCode> {
+fn run_channel(cli: &Cli, name: Option<crate::cli::UpdateChannelArg>) -> Result<(), ExitCode> {
     let paths = OwnMeshPaths::discover().map_err(|err| {
         eprintln!("config error: {err}");
         ExitCode::UsageConfig
@@ -1285,7 +1285,7 @@ fn run_channel(cli: &Cli, name: Option<&str>) -> Result<(), ExitCode> {
         ExitCode::UsageConfig
     })?;
     if let Some(raw) = name {
-        let channel = UpdateChannel::parse(raw).map_err(|err| {
+        let channel = UpdateChannel::parse(raw.as_str()).map_err(|err| {
             eprintln!("ownmesh update channel: {err}");
             ExitCode::UsageConfig
         })?;
@@ -1588,7 +1588,7 @@ mod tests {
             Some(crate::cli::Commands::Update(UpdateArgs {
                 command: Some(UpdateCmd::Channel { name }),
             })) => {
-                assert_eq!(name.as_deref(), Some("beta"));
+                assert_eq!(name, Some(crate::cli::UpdateChannelArg::Beta));
             }
             other => panic!("unexpected {other:?}"),
         }
