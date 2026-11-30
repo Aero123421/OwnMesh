@@ -3,9 +3,12 @@
 #
 # Trust model (fail-closed):
 #   1. Obtain SHA256SUMS.minisig and verify it with minisign against the pinned
-#      OwnMesh public key (never trust checksums before the signature verifies).
+#      OwnMesh public key embedded below (never trust checksums before the
+#      signature verifies; a downloaded minisign.pub is never consulted).
 #   2. Verify the archive digest from the now-trusted SHA256SUMS.
 #   3. Extract only required top-level binaries.
+#   4. Refuse a release-meta/version mismatch and any downgrade of an existing
+#      install unless OWNMESH_ALLOW_DOWNGRADE=1.
 #
 # A curl|sh convenience bootstrap trusts GitHub TLS for this small script; the
 # downloaded binaries still require the independent pinned minisign signature.
@@ -14,6 +17,12 @@
 #
 # Minisign is resolved automatically: a pinned, hash-verified binary on Linux,
 # or Homebrew's package on macOS. Set OWNMESH_MINISIGN for an explicit path.
+# OWNMESH_MINISIGN_PUB may name an operator key file (offline mirrors, tests);
+# only its exact line-2 public key is used.
+#
+# Downloads use curl with HTTPS-only redirects and TLS 1.2+ to an exact host
+# allow-list (github.com, api.github.com, objects.githubusercontent.com,
+# release-assets.githubusercontent.com).
 
 set -eu
 
@@ -23,6 +32,8 @@ LINE_FEED="$(printf '\n_')"
 LINE_FEED="${LINE_FEED%_}"
 CARRIAGE_RETURN="$(printf '\r_')"
 CARRIAGE_RETURN="${CARRIAGE_RETURN%_}"
+TAB="$(printf '\t_')"
+TAB="${TAB%_}"
 
 REPOSITORY="Aero123421/OwnMesh"
 DEFAULT_INSTALL_DIR="${HOME:?HOME is required}/.local/bin"
@@ -32,6 +43,9 @@ ASSET_DIR="${OWNMESH_ASSET_DIR:-}"
 BASE_URL_OVERRIDE="${OWNMESH_BASE_URL:-}"
 MINISIGN_BIN="${OWNMESH_MINISIGN:-}"
 BOOTSTRAP_MINISIGN="${OWNMESH_BOOTSTRAP_MINISIGN:-auto}"
+MINISIGN_PUB_OVERRIDE="${OWNMESH_MINISIGN_PUB:-}"
+ALLOW_DOWNGRADE="${OWNMESH_ALLOW_DOWNGRADE:-0}"
+IN_REPLACE=0
 PATH_PROFILE_UPDATED=0
 PATH_PROFILE=""
 SERVICE_WAS_RUNNING=0
@@ -75,18 +89,37 @@ reject_injection() {
 
 reject_injection OWNMESH_VERSION "$REQUESTED_VERSION"
 reject_injection OWNMESH_INSTALL_DIR "$INSTALL_DIR"
+reject_injection OWNMESH_MINISIGN "$MINISIGN_BIN"
+reject_injection OWNMESH_MINISIGN_PUB "$MINISIGN_PUB_OVERRIDE"
+reject_injection OWNMESH_BOOTSTRAP_MINISIGN "$BOOTSTRAP_MINISIGN"
 if [ -n "$ASSET_DIR" ]; then
   reject_injection OWNMESH_ASSET_DIR "$ASSET_DIR"
 fi
+
+# Exact host allow-list: subdomains, ports, and look-alike suffixes never match.
+host_allowed() {
+  case "$1" in
+    github.com|api.github.com|objects.githubusercontent.com|release-assets.githubusercontent.com) return 0 ;;
+  esac
+  return 1
+}
+
+assert_safe_url() {
+  url="$1"
+  case "$url" in
+    https://*) ;;
+    *) fail "refusing non-https URL" ;;
+  esac
+  case "$url" in
+    *'@'*|*..*|*"$TAB"*|*' '*) fail "refusing URL with userinfo, .., or whitespace" ;;
+  esac
+  url_rest="${url#https://}"
+  host_allowed "${url_rest%%/*}" || fail "refusing URL: host is not on the GitHub release allow-list"
+}
+
 if [ -n "$BASE_URL_OVERRIDE" ]; then
   reject_injection OWNMESH_BASE_URL "$BASE_URL_OVERRIDE"
-  case "$BASE_URL_OVERRIDE" in
-    https://github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*) ;;
-    *) fail "OWNMESH_BASE_URL host is not on the GitHub release allow-list" ;;
-  esac
-  case "$BASE_URL_OVERRIDE" in
-    *'@'*|*..*) fail "OWNMESH_BASE_URL refused (userinfo or ..)" ;;
-  esac
+  assert_safe_url "$BASE_URL_OVERRIDE/SHA256SUMS"
 fi
 
 normalize_version() {
@@ -124,17 +157,6 @@ select_asset() {
   esac
 }
 
-assert_safe_url() {
-  url="$1"
-  case "$url" in
-    https://github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*|https://github-releases.githubusercontent.com/*) ;;
-    *) fail "refusing non-allow-listed URL" ;;
-  esac
-  case "$url" in
-    *'@'*|*..*) fail "refusing URL with userinfo or .." ;;
-  esac
-}
-
 fetch_asset() {
   name="$1"
   destination="$2"
@@ -146,22 +168,21 @@ fetch_asset() {
   if [ -n "$ASSET_DIR" ]; then
     [ -d "$ASSET_DIR" ] || fail "OWNMESH_ASSET_DIR is not a directory: $ASSET_DIR"
     [ -f "$ASSET_DIR/$name" ] || fail "asset not found in OWNMESH_ASSET_DIR: $name"
-    cp "$ASSET_DIR/$name" "$destination"
+    cp -- "$ASSET_DIR/$name" "$destination"
     return
   fi
 
   url="$BASE_URL/$name"
   assert_safe_url "$url"
-  if command_exists curl; then
-    curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
-      --retry 3 --max-redirs 5 --output "$destination" "$url" ||
-      fail "download failed for $name (HTTP error or 404)"
-  elif command_exists wget; then
-    wget --https-only --quiet --tries=3 --max-redirect=5 --output-document="$destination" "$url" ||
-      fail "download failed for $name (HTTP error or 404)"
-  else
-    fail "curl or wget is required"
-  fi
+  https_download "$url" "$destination" || fail "download failed for $name (HTTP error or 404)"
+}
+
+# HTTPS-only (including every redirect hop), TLS 1.2+, bounded redirects.
+# wget cannot restrict redirect schemes, so curl is required.
+https_download() {
+  command_exists curl || fail "curl is required (HTTPS-only redirects cannot be enforced with wget)"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --silent \
+    --show-error --retry 3 --max-redirs 5 --output "$2" -- "$1"
 }
 
 sha256_file() {
@@ -177,6 +198,8 @@ sha256_file() {
   fi
 }
 
+# Print the digest for $2, or nothing when absent. Any file name listed twice
+# fails closed: a second line could shadow the signed digest.
 lookup_checksum() {
   sums_file="$1"
   asset_name="$2"
@@ -185,9 +208,14 @@ lookup_checksum() {
     $1 ~ /^[0-9a-fA-F]{64}$/ {
       name=$2
       sub(/^\*/,"",name)
-      if (name == want) { print tolower($1); exit }
+      if (seen[name]++) { dup = 1 }
+      if (name == want) { found = tolower($1) }
     }
-  ' "$sums_file"
+    END {
+      if (dup) { exit 3 }
+      if (found != "") { print found }
+    }
+  ' "$sums_file" || fail "SHA256SUMS lists a file name more than once (duplicate entry refused)"
 }
 
 write_pinned_pubkey() {
@@ -195,6 +223,31 @@ write_pinned_pubkey() {
   {
     printf '%s\n' "$PINNED_MINISIGN_PUB_COMMENT"
     printf '%s\n' "$PINNED_MINISIGN_PUB_KEY"
+  } >"$dest"
+}
+
+# Operator override: take exactly line 2 of the key file, require the minisign
+# public-key shape, and rewrite a canonical two-line file. Comments, extra
+# lines, and substrings elsewhere in the file are never trusted.
+write_override_pubkey() {
+  source_file="$1"
+  dest="$2"
+  if [ ! -f "$source_file" ] || [ -L "$source_file" ]; then
+    fail "OWNMESH_MINISIGN_PUB is not a regular file"
+  fi
+  comment_line="$(sed -n '1p' "$source_file" | tr -d '\r')"
+  key_line="$(sed -n '2p' "$source_file" | tr -d '\r')"
+  extra_lines="$(sed -n '3,$p' "$source_file" | tr -d '\r\n\t ')"
+  case "$comment_line" in
+    'untrusted comment:'*) ;;
+    *) fail "OWNMESH_MINISIGN_PUB line 1 must be a minisign untrusted comment" ;;
+  esac
+  printf '%s\n' "$key_line" | grep -Eq '^RW[A-Za-z0-9+/]{54}$' ||
+    fail "OWNMESH_MINISIGN_PUB line 2 is not an exact minisign public key"
+  [ -z "$extra_lines" ] || fail "OWNMESH_MINISIGN_PUB has unexpected content after line 2"
+  {
+    printf '%s\n' "untrusted comment: OwnMesh operator override (OWNMESH_MINISIGN_PUB)"
+    printf '%s\n' "$key_line"
   } >"$dest"
 }
 
@@ -250,16 +303,10 @@ bootstrap_minisign() {
       ;;
   esac
   boot_dir="$TMP_DIR/minisign-boot"
-  mkdir -p "$boot_dir"
+  mkdir -p -- "$boot_dir"
   archive="$boot_dir/minisign.tgz"
   assert_safe_url "$url"
-  if command_exists curl; then
-    curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
-      --retry 3 --max-redirs 5 --output "$archive" "$url" ||
-      fail "failed to download pinned minisign bootstrap"
-  else
-    fail "curl is required to bootstrap minisign"
-  fi
+  https_download "$url" "$archive" || fail "failed to download pinned minisign bootstrap"
   actual="$(sha256_file "$archive" | tr 'A-F' 'a-f')"
   [ "$actual" = "$expect" ] || fail "pinned minisign bootstrap SHA-256 mismatch"
   tar -xzf "$archive" -C "$boot_dir" || fail "extract minisign bootstrap failed"
@@ -276,13 +323,12 @@ require_verify_minisign() {
   minisign_cmd="$4"
   [ -f "$sig_file" ] || fail "SHA256SUMS.minisig missing (signature required; refusing unsigned checksums)"
   [ -f "$pubkey_file" ] || fail "minisign public key missing"
-  # Default trust root is the pinned OwnMesh key. OWNMESH_MINISIGN_PUB may point at an
-  # alternate file only when the operator explicitly opts in (offline/test). Signature
-  # verification is never skipped.
-  if [ -z "${OWNMESH_MINISIGN_PUB:-}" ]; then
-    if ! grep -Fq "$PINNED_MINISIGN_PUB_KEY" "$pubkey_file"; then
+  # Default trust root is the embedded pinned OwnMesh key; line 2 must equal it
+  # exactly. OWNMESH_MINISIGN_PUB is an explicit operator opt-in (offline/test)
+  # that was already reduced to its exact line-2 key. Verification never skips.
+  if [ -z "$MINISIGN_PUB_OVERRIDE" ]; then
+    [ "$(sed -n '2p' "$pubkey_file")" = "$PINNED_MINISIGN_PUB_KEY" ] ||
       fail "minisign public key does not match the pinned OwnMesh trust root"
-    fi
   fi
   "$minisign_cmd" -Vm "$sums_file" -p "$pubkey_file" -x "$sig_file" >/dev/null ||
     fail "minisign verification failed for SHA256SUMS"
@@ -316,6 +362,7 @@ safe_member_base() {
   member="$1"
   case "$member" in
     ''|*..*|/*|\\*|*\\*|*"$LINE_FEED"*|*"$CARRIAGE_RETURN"*) return 1 ;;
+    *' '*|*"$TAB"*|-*|*/-*) return 1 ;; # whitespace or option-like names
   esac
   # Strip a single optional directory prefix (release wrapper dir).
   case "$member" in
@@ -349,6 +396,16 @@ safe_extract() {
     fail "unable to list archive with tar -tvzf (safe extractor unavailable; refusing)"
   fi
   tar -tzf "$archive" >"$names_file" || fail "unable to list archive member names"
+  # The verbose listing's last field truncates names with spaces, so every raw
+  # name is validated too, and both listings must agree on the entry count.
+  name_count=0
+  while IFS= read -r raw_name || [ -n "$raw_name" ]; do
+    [ -n "$raw_name" ] || continue
+    name_count=$((name_count + 1))
+    case "$raw_name" in
+      *' '*|*"$TAB"*|-*|*/-*) fail "refusing archive member name with whitespace or a leading '-'" ;;
+    esac
+  done <"$names_file"
 
   entry_count=0
   total_uncompressed=0
@@ -408,12 +465,14 @@ safe_extract() {
     fi
   done <"$list_file"
 
+  [ "$name_count" -eq "$entry_count" ] || fail "archive listings disagree; refusing"
+
   # Require all five binaries (docs optional).
   for bin in $REQUIRED_BINARIES; do
     grep -Fxq "$bin" "$seen_file" || fail "archive missing required binary $bin"
   done
 
-  mkdir -p "$dest"
+  mkdir -p -- "$dest"
   # Map base name -> exact member path for extraction.
   for bin in $REQUIRED_BINARIES; do
     member="$(
@@ -432,9 +491,9 @@ safe_extract() {
     # Stream a single member to a private regular file (no full-archive extract).
     out="$dest/$bin"
     # tar -xOf writes member bytes to stdout; reject if the tool cannot isolate the member.
-    if ! tar -xOf "$archive" "$member" >"$out" 2>/dev/null; then
+    if ! tar -xOf "$archive" -- "$member" >"$out" 2>/dev/null; then
       # Some tar builds need -z explicitly for gzip when using -O.
-      tar -xOzf "$archive" "$member" >"$out" || fail "extract failed for $member"
+      tar -xOzf "$archive" -- "$member" >"$out" || fail "extract failed for $member"
     fi
     [ -f "$out" ] || fail "extracted $bin is not a regular file"
     if [ -L "$out" ]; then
@@ -467,13 +526,45 @@ safe_extract() {
     )"
     [ -n "$member" ] || continue
     out="$dest/$doc"
-    if ! tar -xOf "$archive" "$member" >"$out" 2>/dev/null; then
-      tar -xOzf "$archive" "$member" >"$out" || fail "extract failed for $member"
+    if ! tar -xOf "$archive" -- "$member" >"$out" 2>/dev/null; then
+      tar -xOzf "$archive" -- "$member" >"$out" || fail "extract failed for $member"
     fi
     if [ -L "$out" ]; then
       fail "extracted $doc resolved to a symlink; refusing"
     fi
   done
+}
+
+# First semver token (without a leading v) in free text, or nothing.
+extract_semver() {
+  printf '%s\n' "$1" | tr ' ()' '\n\n\n' |
+    grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$' | head -n 1 | sed 's/^v//'
+}
+
+# Succeeds when semver $1 is strictly older than $2 (build metadata ignored;
+# a prerelease is older than its release).
+semver_lt() {
+  left="${1%%+*}"
+  right="${2%%+*}"
+  left_core="${left%%-*}"
+  right_core="${right%%-*}"
+  left_pre="${left#"$left_core"}"
+  right_pre="${right#"$right_core"}"
+  old_ifs="$IFS"
+  IFS=.
+  # shellcheck disable=SC2086
+  set -- $left_core $right_core
+  IFS="$old_ifs"
+  for _ in 1 2 3; do
+    if [ "$1" -lt "$4" ]; then return 0; fi
+    if [ "$1" -gt "$4" ]; then return 1; fi
+    shift
+  done
+  [ "$left_pre" = "$right_pre" ] && return 1
+  [ -n "$left_pre" ] && [ -z "$right_pre" ] && return 0
+  [ -z "$left_pre" ] && return 1
+  [ -z "$right_pre" ] && return 1
+  [ "$(printf '%s\n%s\n' "$left_pre" "$right_pre" | LC_ALL=C sort | head -n 1)" = "$left_pre" ]
 }
 
 maybe_add_to_path() {
@@ -546,7 +637,17 @@ STAGED_FILE=""
 KEEP_BACKUP=0
 cleanup() {
   if [ -n "$STAGED_FILE" ]; then
-    rm -f "$STAGED_FILE"
+    rm -f -- "$STAGED_FILE"
+  fi
+  # Interrupted (signal or unexpected exit) while binaries were being replaced
+  # or health-checked: restore the previous set automatically.
+  if [ "$IN_REPLACE" -eq 1 ]; then
+    if rollback_install; then
+      say "install interrupted; previous binaries restored" >&2
+    else
+      KEEP_BACKUP=1
+      say "install interrupted and rollback failed (backup left at $BACKUP_DIR)" >&2
+    fi
   fi
   if [ "$KEEP_BACKUP" -ne 1 ] && [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
     rm -rf "$BACKUP_DIR"
@@ -563,6 +664,7 @@ SUMS="$TMP_DIR/SHA256SUMS"
 SIG="$TMP_DIR/SHA256SUMS.minisig"
 EXTRACT_DIR="$TMP_DIR/extract"
 PUBKEY="$TMP_DIR/minisign.pub"
+RELEASE_META="$TMP_DIR/ownmesh-release-meta.json"
 
 # Resolve minisign before trusting any checksum file.
 MINISIGN_CMD="$(resolve_minisign)"
@@ -572,27 +674,36 @@ fetch_asset "$ASSET" "$ARCHIVE"
 fetch_asset "SHA256SUMS" "$SUMS"
 
 # Signature is mandatory — never trust SHA256SUMS without minisig verification.
-if [ -n "$ASSET_DIR" ] && [ -f "$ASSET_DIR/SHA256SUMS.minisig" ]; then
-  cp "$ASSET_DIR/SHA256SUMS.minisig" "$SIG"
-else
-  fetch_asset "SHA256SUMS.minisig" "$SIG"
-fi
+fetch_asset "SHA256SUMS.minisig" "$SIG"
 
-# Public key: explicit override, asset dir, repo-tracked key, or embedded pin.
-if [ -n "${OWNMESH_MINISIGN_PUB:-}" ]; then
-  [ -f "$OWNMESH_MINISIGN_PUB" ] || fail "OWNMESH_MINISIGN_PUB is not a file"
-  cp "$OWNMESH_MINISIGN_PUB" "$PUBKEY"
-elif [ -n "$ASSET_DIR" ] && [ -f "$ASSET_DIR/minisign.pub" ]; then
-  cp "$ASSET_DIR/minisign.pub" "$PUBKEY"
-elif [ -f "$(dirname "$0")/../docs/release-keys/minisign.pub" ]; then
-  cp "$(dirname "$0")/../docs/release-keys/minisign.pub" "$PUBKEY"
-elif [ -f "$(dirname "$0")/minisign.pub" ]; then
-  cp "$(dirname "$0")/minisign.pub" "$PUBKEY"
+# Public key: the embedded pin. A minisign.pub beside the assets, in an asset
+# directory, or next to this script is never trusted; only an explicit
+# OWNMESH_MINISIGN_PUB operator override replaces the pin.
+if [ -n "$MINISIGN_PUB_OVERRIDE" ]; then
+  write_override_pubkey "$MINISIGN_PUB_OVERRIDE" "$PUBKEY"
 else
   write_pinned_pubkey "$PUBKEY"
 fi
 
 require_verify_minisign "$SUMS" "$SIG" "$PUBKEY" "$MINISIGN_CMD"
+
+# Version-replay protection: signed release metadata must name the requested
+# version. CANDIDATE_VERSION is what this run would install.
+CANDIDATE_VERSION=""
+META_EXPECTED="$(lookup_checksum "$SUMS" "ownmesh-release-meta.json")"
+if [ -n "$META_EXPECTED" ]; then
+  fetch_asset "ownmesh-release-meta.json" "$RELEASE_META"
+  [ "$(sha256_file "$RELEASE_META" | tr 'A-F' 'a-f')" = "$META_EXPECTED" ] ||
+    fail "SHA-256 mismatch for ownmesh-release-meta.json"
+  META_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RELEASE_META" | head -n 1)"
+  CANDIDATE_VERSION="$(extract_semver "$META_VERSION")"
+  [ -n "$CANDIDATE_VERSION" ] || fail "ownmesh-release-meta.json has no valid version"
+  if [ "$VERSION" != "latest" ] && [ "v$CANDIDATE_VERSION" != "$VERSION" ]; then
+    fail "release metadata version $CANDIDATE_VERSION does not match requested $VERSION (version replay refused)"
+  fi
+elif [ "$VERSION" != "latest" ]; then
+  CANDIDATE_VERSION="${VERSION#v}"
+fi
 
 EXPECTED="$(lookup_checksum "$SUMS" "$ASSET")"
 if ! printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
@@ -603,6 +714,25 @@ ACTUAL="$(sha256_file "$ARCHIVE" | tr 'A-F' 'a-f')"
   fail "SHA-256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)"
 
 safe_extract "$ARCHIVE" "$EXTRACT_DIR"
+
+# Downgrade protection against the currently installed version (an
+# unparseable or absent install is not a downgrade).
+if [ -z "$CANDIDATE_VERSION" ]; then
+  CANDIDATE_VERSION="$(extract_semver "$("$EXTRACT_DIR/ownmesh" --version 2>/dev/null || true)")"
+fi
+if [ -n "$CANDIDATE_VERSION" ] && [ -f "$INSTALL_DIR/ownmesh" ] && [ ! -L "$INSTALL_DIR/ownmesh" ]; then
+  CURRENT_VERSION="$(extract_semver "$("$INSTALL_DIR/ownmesh" --version 2>/dev/null || true)")"
+  if [ -n "$CURRENT_VERSION" ] && semver_lt "$CANDIDATE_VERSION" "$CURRENT_VERSION"; then
+    case "$ALLOW_DOWNGRADE" in
+      1|true|TRUE|yes|YES)
+        say "Downgrading $CURRENT_VERSION -> $CANDIDATE_VERSION (OWNMESH_ALLOW_DOWNGRADE is set)."
+        ;;
+      *)
+        fail "refusing downgrade from $CURRENT_VERSION to $CANDIDATE_VERSION (set OWNMESH_ALLOW_DOWNGRADE=1 to override)"
+        ;;
+    esac
+  fi
+fi
 
 # Unix permits replacing a running executable, so the old daemon can otherwise
 # survive the install and report the previous version indefinitely. Detect only
@@ -671,7 +801,7 @@ if [ "$SERVICE_WAS_RUNNING" -eq 0 ] && command_exists systemctl; then
 fi
 
 # Backup existing binaries, then atomic replace per binary.
-mkdir -p "$INSTALL_DIR"
+mkdir -p -- "$INSTALL_DIR"
 BACKUP_DIR="$(mktemp -d "$INSTALL_DIR/.ownmesh-backup.XXXXXX")" ||
   fail "failed to create private backup directory"
 for bin in $REQUIRED_BINARIES; do
@@ -682,12 +812,14 @@ for bin in $REQUIRED_BINARIES; do
     fail "refusing existing non-file at $INSTALL_DIR/$bin"
   fi
   if [ -f "$INSTALL_DIR/$bin" ]; then
-    cp "$INSTALL_DIR/$bin" "$BACKUP_DIR/$bin" || fail "backup $bin failed"
+    cp -- "$INSTALL_DIR/$bin" "$BACKUP_DIR/$bin" || fail "backup $bin failed"
   fi
 done
 
 INSTALLED_BINARIES=""
 rollback_install() {
+  # Explicit rollback paths own the restore; the EXIT trap must not repeat it.
+  IN_REPLACE=0
   restore_rc=0
   for b in $REQUIRED_BINARIES; do
     case " $INSTALLED_BINARIES " in
@@ -699,12 +831,12 @@ rollback_install() {
       if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
         say "rollback refused unsafe target for $b" >&2
         restore_rc=1
-      elif ! mv -f "$BACKUP_DIR/$b" "$target"; then
+      elif ! mv -f -- "$BACKUP_DIR/$b" "$target"; then
         say "rollback failed for $b" >&2
         restore_rc=1
       fi
     elif [ -e "$target" ] || [ -L "$target" ]; then
-      if ! rm -f "$target"; then
+      if ! rm -f -- "$target"; then
         say "rollback failed to remove newly installed $b" >&2
         restore_rc=1
       fi
@@ -713,12 +845,14 @@ rollback_install() {
   [ "$restore_rc" -eq 0 ]
 }
 
+IN_REPLACE=1
 for bin in $REQUIRED_BINARIES; do
   [ -f "$EXTRACT_DIR/$bin" ] || fail "partial extract: missing $bin"
-  staged="$INSTALL_DIR/.${bin}.new.$$"
+  # Unpredictable staging name in the install dir (same filesystem for mv).
+  staged="$(mktemp "$INSTALL_DIR/.${bin}.new.XXXXXX")" || fail "failed to create staging file for $bin"
   STAGED_FILE="$staged"
-  if ! cp "$EXTRACT_DIR/$bin" "$staged" || ! chmod 0755 "$staged"; then
-    rm -f "$staged"
+  if ! cp -- "$EXTRACT_DIR/$bin" "$staged" || ! chmod 0755 "$staged"; then
+    rm -f -- "$staged"
     STAGED_FILE=""
     if ! rollback_install; then
       KEEP_BACKUP=1
@@ -728,14 +862,17 @@ for bin in $REQUIRED_BINARIES; do
     fail "failed to stage $bin; previous binaries restored"
   fi
   move_ok=0
-  if mv -f "$staged" "$INSTALL_DIR/$bin"; then
+  # Register before the move: a signal can land after mv returns but before the
+  # next command, and rollback must still cover this binary. Restoring the
+  # backup over an untouched original (or removing a never-moved file) is safe.
+  INSTALLED_BINARIES="$INSTALLED_BINARIES $bin"
+  if mv -f -- "$staged" "$INSTALL_DIR/$bin"; then
     move_ok=1
     STAGED_FILE=""
-    INSTALLED_BINARIES="$INSTALLED_BINARIES $bin"
   fi
   if [ "$move_ok" -ne 1 ] || [ ! -f "$INSTALL_DIR/$bin" ] || [ -L "$INSTALL_DIR/$bin" ]; then
     say "atomic install failed; restoring backup"
-    rm -f "$staged"
+    rm -f -- "$staged"
     STAGED_FILE=""
     if ! rollback_install; then
       KEEP_BACKUP=1
@@ -780,6 +917,7 @@ if [ "$SERVICE_WAS_RUNNING" -eq 1 ]; then
     fail "updated daemon health check failed and rollback failed (backup left at $BACKUP_DIR)"
   fi
 fi
+IN_REPLACE=0
 rm -rf "$BACKUP_DIR"
 say "Installed $INSTALLED_VERSION to $INSTALL_DIR/ownmesh"
 for bin in $REQUIRED_BINARIES; do

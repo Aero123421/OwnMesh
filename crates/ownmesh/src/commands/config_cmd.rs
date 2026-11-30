@@ -520,6 +520,7 @@ fn validate_known_keys(value: &toml::Value) -> Result<(), ConfigCommandError> {
         table.get("telemetry"),
         &["project", "crash_upload", "usage_analytics"],
     )?;
+    validate_subtable(table.get("network"), &["proxy_url", "ca_bundle_path"])?;
     validate_subtable(
         table.get("service_socket"),
         &["path", "owner", "group", "mode", "allowed_uids"],

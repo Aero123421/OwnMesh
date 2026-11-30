@@ -9,13 +9,13 @@ use crate::redaction::redact_url;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// Allowed download / redirect hosts (fail-closed).
+/// Allowed download / redirect hosts (fail-closed, exact match). Kept
+/// identical to the installers' allow-lists.
 pub const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
-    "github-releases.githubusercontent.com",
 ];
 
 /// Kind of fetch for size / timeout budgets.
@@ -116,13 +116,33 @@ pub fn validate_url_host(raw_url: &str) -> UpdateResult<url::Url> {
     Ok(url)
 }
 
-/// True when `host` is on the release CDN allow-list.
+/// Maximum redirect hops followed for one release fetch.
+pub const MAX_REDIRECT_HOPS: usize = 5;
+
+/// True when `host` exactly equals an entry on the release CDN allow-list.
+///
+/// Subdomains are refused: `evil.github.com`-style names never inherit trust.
 #[must_use]
 pub fn host_allowed(host: &str) -> bool {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    ALLOWED_HOSTS
-        .iter()
-        .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
+    ALLOWED_HOSTS.iter().any(|allowed| host == *allowed)
+}
+
+/// Validate one redirect hop: bounded count plus HTTPS + exact host policy.
+///
+/// `previous_hops` is the number of URLs already visited before `next_url`.
+///
+/// # Errors
+///
+/// Returns [`UpdateError::RedirectHostRefused`] past [`MAX_REDIRECT_HOPS`] or
+/// when `next_url` fails [`validate_url_host`].
+pub fn validate_redirect_hop(previous_hops: usize, next_url: &str) -> UpdateResult<()> {
+    if previous_hops >= MAX_REDIRECT_HOPS {
+        return Err(UpdateError::RedirectHostRefused(format!(
+            "more than {MAX_REDIRECT_HOPS} redirects"
+        )));
+    }
+    validate_url_host(next_url).map(|_| ())
 }
 
 /// In-memory transport for unit tests.

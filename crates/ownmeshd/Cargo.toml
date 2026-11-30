@@ -29,7 +29,9 @@ ownmesh-fs = { path = "../ownmesh-fs" }
 ownmesh-identity = { path = "../ownmesh-identity" }
 ownmesh-ipc = { path = "../ownmesh-ipc" }
 ownmesh-logs = { path = "../ownmesh-logs" }
+ownmesh-net = { path = "../ownmesh-net" }
 ownmesh-notify = { path = "../ownmesh-notify" }
+ownmesh-persist = { path = "../ownmesh-persist" }
 ownmesh-policy = { path = "../ownmesh-policy" }
 ownmesh-protocol = { path = "../ownmesh-protocol" }
 ownmesh-session = { path = "../ownmesh-session" }

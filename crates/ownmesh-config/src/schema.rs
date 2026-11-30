@@ -1,6 +1,7 @@
 //! Typed configuration schema and validation.
 
 use crate::error::{ConfigError, ConfigResult};
+use crate::network::NetworkConfig;
 use crate::notify::NotifyConfig;
 use ownmesh_policy::PolicyRule;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,9 @@ pub struct OwnMeshConfig {
     /// Approval notifications (all off by default; credentials by reference only).
     #[serde(default)]
     pub notify: NotifyConfig,
+    /// Optional outbound proxy / extra CA roots (absent in older configs).
+    #[serde(default)]
+    pub network: NetworkConfig,
 }
 
 /// Every top-level `config.toml` key, for editors that reject unknown keys.
@@ -47,6 +51,7 @@ pub const CONFIG_TOP_LEVEL_KEYS: &[&str] = &[
     "instances",
     "service_socket",
     "notify",
+    "network",
 ];
 
 impl Default for OwnMeshConfig {
@@ -60,6 +65,7 @@ impl Default for OwnMeshConfig {
             instances: Vec::new(),
             service_socket: ServiceSocketConfig::default(),
             notify: NotifyConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
 }
@@ -100,6 +106,7 @@ impl OwnMeshConfig {
         self.update.validate()?;
         self.service_socket.validate()?;
         self.notify.validate()?;
+        self.network.validate()?;
         // Secrets must never appear as fields on this struct — enforced by type design.
         Ok(())
     }

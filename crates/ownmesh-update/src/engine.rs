@@ -3,7 +3,8 @@
 use crate::archive::extract_required_binaries;
 use crate::error::{UpdateError, UpdateResult};
 use crate::github::{select_release, ReleaseMeta, SelectedRelease, DEFAULT_REPOSITORY};
-use crate::install::{apply_binaries, current_install_dir, is_homebrew_install, ApplyReport};
+use crate::install::{apply_binaries, current_install_dir, ApplyReport};
+use crate::package_manager::detect_package_manager;
 use crate::platform::{select_platform_asset, select_platform_asset_for, PlatformAsset};
 use crate::semver_util::{is_newer, refuse_downgrade};
 use crate::settings::{UpdateChannel, UpdateSettings};
@@ -122,7 +123,13 @@ impl UpdateEngine {
         if !is_newer(&self.current_version, &release.version)? {
             return Err(UpdateError::AlreadyCurrent(self.current_version.clone()));
         }
-        download_and_verify(transport, &self.trust, &release, self.local_protocol)
+        download_and_verify(
+            transport,
+            &self.trust,
+            &release,
+            channel,
+            self.local_protocol,
+        )
     }
 
     /// Download (if needed via provided artifacts) and apply into the install dir.
@@ -136,8 +143,8 @@ impl UpdateEngine {
             Some(dir) => dir.clone(),
             None => current_install_dir()?,
         };
-        if is_homebrew_install(&install_dir) {
-            return Err(UpdateError::HomebrewManaged);
+        if let Some(manager) = detect_package_manager(&install_dir) {
+            return Err(UpdateError::PackageManaged(manager));
         }
         let (os, _) = self.platform_override.clone().unwrap_or_else(|| {
             (

@@ -2351,6 +2351,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ownmesh-net"
+version = "1.2.33"
+dependencies = [
+ "base64 0.22.1",
+ "percent-encoding",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "thiserror 2.0.20",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "ownmesh-notify"
 version = "1.2.33"
 dependencies = [
@@ -2487,6 +2501,7 @@ dependencies = [
 name = "ownmesh-update"
 version = "1.2.33"
 dependencies = [
+ "ed25519-dalek",
  "flate2",
  "hex",
  "minisign",
@@ -2520,7 +2535,9 @@ dependencies = [
  "ownmesh-identity",
  "ownmesh-ipc",
  "ownmesh-logs",
+ "ownmesh-net",
  "ownmesh-notify",
+ "ownmesh-persist",
  "ownmesh-policy",
  "ownmesh-protocol",
  "ownmesh-session",

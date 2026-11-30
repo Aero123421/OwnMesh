@@ -255,13 +255,9 @@ fn read_zip(bytes: &[u8], os: &str) -> UpdateResult<BTreeMap<String, Vec<u8>>> {
             )));
         }
 
-        let data = read_bounded(&mut file, name.as_str(), declared)?;
-        total_uncompressed = total_uncompressed.saturating_add(data.len() as u64);
-        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
-            return Err(UpdateError::UnsafeArchive(format!(
-                "archive total uncompressed size exceeds limit {MAX_TOTAL_UNCOMPRESSED_BYTES}"
-            )));
-        }
+        // The aggregate budget is charged while streaming, so an entry whose
+        // central directory under-declares its size cannot exceed the total.
+        let data = read_bounded(&mut file, name.as_str(), declared, &mut total_uncompressed)?;
         out.insert(name, data);
     }
 
@@ -354,7 +350,12 @@ fn drain_tar_entry_bounded<R: Read>(
 }
 
 /// Read member bytes with a hard cap; reject expansion past declared/per-entry limits.
-fn read_bounded<R: Read>(reader: &mut R, name: &str, declared: u64) -> UpdateResult<Vec<u8>> {
+fn read_bounded<R: Read>(
+    reader: &mut R,
+    name: &str,
+    declared: u64,
+    total_uncompressed: &mut u64,
+) -> UpdateResult<Vec<u8>> {
     let mut data = Vec::new();
     let mut buf = vec![0u8; 8 * 1024];
     loop {
@@ -373,6 +374,12 @@ fn read_bounded<R: Read>(reader: &mut R, name: &str, declared: u64) -> UpdateRes
         if declared > 0 && next > declared {
             return Err(UpdateError::UnsafeArchive(format!(
                 "archive member {name} expanded past declared size {declared}"
+            )));
+        }
+        *total_uncompressed = total_uncompressed.saturating_add(n as u64);
+        if *total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(UpdateError::UnsafeArchive(format!(
+                "archive total uncompressed size exceeds limit {MAX_TOTAL_UNCOMPRESSED_BYTES}"
             )));
         }
         data.extend_from_slice(&buf[..n]);
@@ -498,5 +505,21 @@ mod tests {
         )
         .expect("small metadata should fit");
         assert_eq!(total, 7);
+    }
+
+    #[test]
+    fn streaming_read_charges_the_aggregate_budget_mid_entry() {
+        // An entry that declares 0 bytes (unknown) still cannot push the
+        // archive-wide counter past the cap while it streams.
+        let mut total = MAX_TOTAL_UNCOMPRESSED_BYTES - 4;
+        let mut cursor = Cursor::new([7u8; 16]);
+        let error = read_bounded(&mut cursor, "ownmesh", 0, &mut total)
+            .expect_err("aggregate budget must stop the stream");
+        assert!(error.to_string().contains("total uncompressed"));
+
+        let mut total = 10;
+        let mut cursor = Cursor::new([7u8; 16]);
+        let data = read_bounded(&mut cursor, "ownmesh", 16, &mut total).expect("fits");
+        assert_eq!((data.len(), total), (16, 26));
     }
 }

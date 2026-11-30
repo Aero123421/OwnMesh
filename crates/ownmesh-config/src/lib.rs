@@ -15,12 +15,14 @@
 
 mod error;
 mod file_io;
+mod network;
 mod notify;
 mod paths;
 mod schema;
 mod store;
 
 pub use error::{ConfigError, ConfigResult};
+pub use network::NetworkConfig;
 pub use notify::{
     valid_notify_target_id, NotifyConfig, NotifyTargetConfig, NotifyTargetKind, MAX_NOTIFY_TARGETS,
     NOTIFY_SECRET_REF_PREFIX, RESERVED_NOTIFY_TARGET_ID,

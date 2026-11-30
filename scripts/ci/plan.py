@@ -78,6 +78,7 @@ SECURITY_PREFIXES = (
     "crates/ownmeshd/",
     "crates/ownmesh-client/",
     "crates/ownmesh-notify/",
+    "crates/ownmesh-net/",
     "packages/control-plane/src/oauth.ts",
     "packages/control-plane/src/owner-auth.ts",
     "packages/control-plane/src/mcp.ts",

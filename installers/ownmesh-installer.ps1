@@ -2,9 +2,16 @@
 #
 # Trust model (fail-closed):
 #   1. Verify SHA256SUMS.minisig with minisign against the pinned OwnMesh public key
-#      before trusting any checksum line.
-#   2. Verify the archive SHA-256 from the trusted sums.
-#   3. Extract only required binaries. Never evaluate remote script text in-process.
+#      embedded below before trusting any checksum line. A downloaded or
+#      script-adjacent minisign.pub is never consulted; OWNMESH_MINISIGN_PUB is an
+#      explicit operator override and only its exact line-2 key is used.
+#   2. Verify the archive SHA-256 from the trusted sums (duplicate names refused).
+#   3. Refuse a release-meta/version mismatch and any downgrade of an existing
+#      install unless OWNMESH_ALLOW_DOWNGRADE=1.
+#   4. Extract only required binaries. Never evaluate remote script text in-process.
+#
+# Downloads use TLS 1.2/1.3 and follow at most five redirects manually; every
+# hop must be HTTPS to an exact allow-listed host (no automatic redirects).
 #
 # The one-line bootstrap downloads this script to a local temporary path. Release
 # binaries still require the independent OwnMesh signature below. Minisign itself
@@ -34,6 +41,8 @@
     $AssetDir = $env:OWNMESH_ASSET_DIR
     $BaseUrlOverride = $env:OWNMESH_BASE_URL
     $MinisignBin = $env:OWNMESH_MINISIGN
+    $MinisignPubOverride = $env:OWNMESH_MINISIGN_PUB
+    $MaxRedirectHops = 5
     $RequiredBinaries = @(
         "ownmesh.exe",
         "ownmesh-tui.exe",
@@ -71,18 +80,58 @@
         if ($uri.Scheme -ne "https") { throw "Refusing non-https URL" }
         if (-not [string]::IsNullOrEmpty($uri.UserInfo)) { throw "Refusing URL with userinfo" }
         if ($Url.Contains("..")) { throw "Refusing URL containing .." }
+        if (-not $uri.IsDefaultPort) { throw "Refusing URL with a non-default port" }
+        # Exact host match only: subdomains and look-alike suffixes never inherit trust.
         $hostName = $uri.Host.ToLowerInvariant()
         $allowed = @(
             "github.com",
+            "api.github.com",
             "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-            "github-releases.githubusercontent.com"
+            "release-assets.githubusercontent.com"
         )
-        $ok = $false
-        foreach ($a in $allowed) {
-            if ($hostName -eq $a -or $hostName.EndsWith(".$a")) { $ok = $true; break }
+        if ($allowed -notcontains $hostName) {
+            throw "OWNMESH_BASE_URL host is not on the GitHub release allow-list: $hostName"
         }
-        if (-not $ok) { throw "OWNMESH_BASE_URL host is not on the GitHub release allow-list: $hostName" }
+    }
+
+    # Manual redirect walk: every hop is re-validated by Assert-SafeUrl before it
+    # is requested, so a redirect can never reach an untrusted host or scheme.
+    function Invoke-SafeDownload {
+        param(
+            [Parameter(Mandatory)][string]$Url,
+            [Parameter(Mandatory)][string]$Destination
+        )
+        $current = $Url
+        for ($hop = 0; $hop -le $MaxRedirectHops; $hop++) {
+            Assert-SafeUrl $current
+            $request = [Net.HttpWebRequest]::Create($current)
+            $request.AllowAutoRedirect = $false
+            $request.UserAgent = "ownmesh-installer"
+            $request.Timeout = 600000
+            $response = $request.GetResponse()
+            try {
+                $status = [int]$response.StatusCode
+                if ($status -ge 300 -and $status -lt 400) {
+                    $location = $response.Headers["Location"]
+                    if (-not $location) { throw "Refusing redirect without a Location header" }
+                    $current = ([Uri]::new([Uri]$current, $location)).AbsoluteUri
+                    continue
+                }
+                if ($status -ne 200) { throw "Unexpected HTTP status $status" }
+                $body = $response.GetResponseStream()
+                $output = [IO.File]::Create($Destination)
+                try {
+                    $body.CopyTo($output)
+                } finally {
+                    $output.Dispose()
+                    $body.Dispose()
+                }
+                return
+            } finally {
+                $response.Dispose()
+            }
+        }
+        throw "Refusing more than $MaxRedirectHops redirects"
     }
 
     function Copy-ReleaseAsset {
@@ -107,9 +156,9 @@
         $url = "$BaseUrl/$Name"
         Assert-SafeUrl $url
         try {
-            Invoke-WebRequest -Uri $url -OutFile $Destination -UseBasicParsing
+            Invoke-SafeDownload -Url $url -Destination $Destination
         } catch {
-            throw "Download failed for $Name (HTTP error or 404)"
+            throw "Download failed for $Name (HTTP error, 404, or refused redirect): $($_.Exception.Message)"
         }
     }
 
@@ -125,11 +174,17 @@
         $maxAttempts = 25
         for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
-                Move-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+                    # Atomic same-volume swap of an existing binary (no delete window).
+                    # [NullString] keeps "no backup" from becoming "" (which throws).
+                    [IO.File]::Replace($Source, $Destination, [NullString]::Value)
+                } else {
+                    Move-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+                }
                 return
             } catch {
                 $win32Code = $_.Exception.HResult -band 0xffff
-                $retryable = $win32Code -in @(32, 33, 183)
+                $retryable = $win32Code -in @(32, 33, 183, 1175)
                 if (-not $retryable) { throw }
 
                 $leaf = [IO.Path]::GetFileName($Destination)
@@ -444,11 +499,15 @@
         }
     }
 
-    function Get-ChecksumFromSums {
+    # Digest for $AssetName, or $null when absent. Any name listed twice fails
+    # closed: a second line could shadow the signed digest.
+    function Find-ChecksumInSums {
         param(
             [Parameter(Mandatory)][string]$SumsPath,
             [Parameter(Mandatory)][string]$AssetName
         )
+        $seen = @{}
+        $found = $null
         foreach ($line in Get-Content -LiteralPath $SumsPath) {
             $trim = $line.Trim()
             if (-not $trim -or $trim.StartsWith("#")) { continue }
@@ -457,9 +516,87 @@
             $digest = $parts[0].ToLowerInvariant()
             $name = $parts[1].TrimStart('*')
             if ($digest -notmatch '^[0-9a-f]{64}$') { continue }
-            if ($name -eq $AssetName) { return $digest }
+            if ($seen.ContainsKey($name)) {
+                throw "SHA256SUMS lists $name more than once (duplicate entry refused)"
+            }
+            $seen[$name] = $true
+            if ($name -ceq $AssetName) { $found = $digest }
         }
-        throw "SHA256SUMS missing entry for $AssetName"
+        return $found
+    }
+
+    function Get-ChecksumFromSums {
+        param(
+            [Parameter(Mandatory)][string]$SumsPath,
+            [Parameter(Mandatory)][string]$AssetName
+        )
+        $digest = Find-ChecksumInSums -SumsPath $SumsPath -AssetName $AssetName
+        if (-not $digest) { throw "SHA256SUMS missing entry for $AssetName" }
+        return $digest
+    }
+
+    # `--version` of an executable as one line, or $null when it cannot run
+    # (a broken or foreign binary must not abort the install here).
+    function Get-ExecutableVersionText {
+        param([Parameter(Mandatory)][string]$Path)
+        try {
+            return ((& $Path --version 2>$null) -join " ")
+        } catch {
+            return $null
+        }
+    }
+
+    # First semver token in free text (leading v stripped), or $null.
+    function Get-SemVerToken {
+        param([AllowNull()][string]$Text)
+        if (-not $Text) { return $null }
+        foreach ($token in ($Text -split '[\s()]+')) {
+            if ($token -match '^v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$') { return $Matches[1] }
+        }
+        return $null
+    }
+
+    # -1 / 0 / 1 for semver $Left vs $Right (build metadata ignored; a
+    # prerelease sorts before its release).
+    function Compare-SemVer {
+        param([Parameter(Mandatory)][string]$Left, [Parameter(Mandatory)][string]$Right)
+        $l = ($Left -split '\+', 2)[0]
+        $r = ($Right -split '\+', 2)[0]
+        $lParts = $l -split '-', 2
+        $rParts = $r -split '-', 2
+        $core = ([Version]$lParts[0]).CompareTo([Version]$rParts[0])
+        if ($core -ne 0) { return [Math]::Sign($core) }
+        $lPre = if ($lParts.Count -gt 1) { $lParts[1] } else { "" }
+        $rPre = if ($rParts.Count -gt 1) { $rParts[1] } else { "" }
+        if ($lPre -ceq $rPre) { return 0 }
+        if (-not $lPre) { return 1 }
+        if (-not $rPre) { return -1 }
+        return [Math]::Sign([string]::CompareOrdinal($lPre, $rPre))
+    }
+
+    # Operator override: exactly line 2 of the key file, minisign key shape only,
+    # rewritten as a canonical two-line file. Comments/extra lines never count.
+    function Write-OverridePublicKey {
+        param(
+            [Parameter(Mandatory)][string]$SourcePath,
+            [Parameter(Mandatory)][string]$Destination
+        )
+        if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+            throw "OWNMESH_MINISIGN_PUB is not a file"
+        }
+        $lines = @(Get-Content -LiteralPath $SourcePath)
+        if ($lines.Count -lt 2 -or -not $lines[0].StartsWith("untrusted comment:", [StringComparison]::Ordinal)) {
+            throw "OWNMESH_MINISIGN_PUB line 1 must be a minisign untrusted comment"
+        }
+        $keyLine = $lines[1].TrimEnd("`r")
+        if ($keyLine -cnotmatch '^RW[A-Za-z0-9+/]{54}$') {
+            throw "OWNMESH_MINISIGN_PUB line 2 is not an exact minisign public key"
+        }
+        if (@($lines | Select-Object -Skip 2 | Where-Object { $_.Trim() }).Count -gt 0) {
+            throw "OWNMESH_MINISIGN_PUB has unexpected content after line 2"
+        }
+        @("untrusted comment: OwnMesh operator override (OWNMESH_MINISIGN_PUB)", $keyLine) |
+            Set-Content -LiteralPath $Destination -Encoding ascii
     }
 
     function Resolve-Minisign {
@@ -478,7 +615,7 @@
         Write-Host "Bootstrapping pinned minisign verifier..."
         Assert-SafeUrl $PinnedMinisignUrl
         $archive = Join-Path $BootstrapDir "minisign-0.11-win64.zip"
-        Invoke-WebRequest -Uri $PinnedMinisignUrl -OutFile $archive -UseBasicParsing
+        Invoke-SafeDownload -Url $PinnedMinisignUrl -Destination $archive
         $actual = Get-OwnMeshFileSha256 -LiteralPath $archive
         if ($actual -ne $PinnedMinisignSha256) {
             throw "pinned minisign bootstrap SHA-256 mismatch"
@@ -528,9 +665,10 @@
         if (-not (Test-Path -LiteralPath $PubKeyPath -PathType Leaf)) {
             throw "minisign public key missing"
         }
-        if (-not $env:OWNMESH_MINISIGN_PUB) {
-            $pubText = Get-Content -LiteralPath $PubKeyPath -Raw
-            if ($pubText -notlike "*$PinnedMinisignPubKey*") {
+        if (-not $MinisignPubOverride) {
+            # Exact line-2 match against the embedded pin (never a substring).
+            $keyLine = @(Get-Content -LiteralPath $PubKeyPath)[1]
+            if ($keyLine -cne $PinnedMinisignPubKey) {
                 throw "minisign public key does not match the pinned OwnMesh trust root"
             }
         }
@@ -705,6 +843,8 @@
 
     Test-Injection -Label "OWNMESH_VERSION" -Value $RequestedVersion
     Test-Injection -Label "OWNMESH_INSTALL_DIR" -Value $InstallDir
+    if ($MinisignBin) { Test-Injection -Label "OWNMESH_MINISIGN" -Value $MinisignBin }
+    if ($MinisignPubOverride) { Test-Injection -Label "OWNMESH_MINISIGN_PUB" -Value $MinisignPubOverride }
     if ($AssetDir) { Test-Injection -Label "OWNMESH_ASSET_DIR" -Value $AssetDir }
     if ($BaseUrlOverride) {
         Test-Injection -Label "OWNMESH_BASE_URL" -Value $BaseUrlOverride
@@ -733,15 +873,19 @@
     }
     Assert-SafeUrl "$BaseUrl/SHA256SUMS"
 
-    # Force TLS 1.2+
-    [Net.ServicePointManager]::SecurityProtocol = [
-        Net.SecurityProtocolType]::Tls12
+    # Force TLS 1.2+ (TLS 1.3 too where this .NET exposes it).
+    $tlsProtocols = [Net.SecurityProtocolType]::Tls12
+    if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
+        $tlsProtocols = $tlsProtocols -bor [Net.SecurityProtocolType]"Tls13"
+    }
+    [Net.ServicePointManager]::SecurityProtocol = $tlsProtocols
 
     $tempDir = Join-Path ([IO.Path]::GetTempPath()) "ownmesh-install-$([Guid]::NewGuid().ToString('N'))"
     $archive = Join-Path $tempDir $asset
     $sums = Join-Path $tempDir "SHA256SUMS"
     $sig = Join-Path $tempDir "SHA256SUMS.minisig"
     $pubKey = Join-Path $tempDir "minisign.pub"
+    $releaseMeta = Join-Path $tempDir "ownmesh-release-meta.json"
     $extractDir = Join-Path $tempDir "extract"
     $backupDir = Join-Path $InstallDir (".ownmesh-backup-" + [Guid]::NewGuid().ToString('N'))
     $stagedFiles = @()
@@ -758,27 +902,34 @@
         Copy-ReleaseAsset "SHA256SUMS" $sums
         Copy-ReleaseAsset "SHA256SUMS.minisig" $sig
 
-        if ($env:OWNMESH_MINISIGN_PUB) {
-            if (-not (Test-Path -LiteralPath $env:OWNMESH_MINISIGN_PUB -PathType Leaf)) {
-                throw "OWNMESH_MINISIGN_PUB is not a file"
-            }
-            Copy-Item -LiteralPath $env:OWNMESH_MINISIGN_PUB -Destination $pubKey -Force
-        } elseif ($AssetDir -and (Test-Path -LiteralPath (Join-Path $AssetDir "minisign.pub") -PathType Leaf)) {
-            Copy-Item -LiteralPath (Join-Path $AssetDir "minisign.pub") -Destination $pubKey -Force
+        # Embedded pin unless the operator explicitly overrides it.
+        if ($MinisignPubOverride) {
+            Write-OverridePublicKey -SourcePath $MinisignPubOverride -Destination $pubKey
         } else {
-            $repoPub = Join-Path $PSScriptRoot "..\docs\release-keys\minisign.pub"
-            $beside = Join-Path $PSScriptRoot "minisign.pub"
-            if (Test-Path -LiteralPath $repoPub -PathType Leaf) {
-                Copy-Item -LiteralPath $repoPub -Destination $pubKey -Force
-            } elseif (Test-Path -LiteralPath $beside -PathType Leaf) {
-                Copy-Item -LiteralPath $beside -Destination $pubKey -Force
-            } else {
-                @($PinnedMinisignPubComment, $PinnedMinisignPubKey) |
-                    Set-Content -LiteralPath $pubKey -Encoding ascii
-            }
+            @($PinnedMinisignPubComment, $PinnedMinisignPubKey) |
+                Set-Content -LiteralPath $pubKey -Encoding ascii
         }
 
         Assert-MinisignSums -SumsPath $sums -SigPath $sig -PubKeyPath $pubKey -MinisignPath $minisignPath
+
+        # Version-replay protection: signed release metadata must name the
+        # requested version.
+        $candidateVersion = $null
+        $metaDigest = Find-ChecksumInSums -SumsPath $sums -AssetName "ownmesh-release-meta.json"
+        if ($metaDigest) {
+            Copy-ReleaseAsset "ownmesh-release-meta.json" $releaseMeta
+            if ((Get-OwnMeshFileSha256 -LiteralPath $releaseMeta) -ne $metaDigest) {
+                throw "SHA-256 mismatch for ownmesh-release-meta.json"
+            }
+            $meta = Get-Content -LiteralPath $releaseMeta -Raw | ConvertFrom-Json -ErrorAction Stop
+            $candidateVersion = Get-SemVerToken ([string]$meta.version)
+            if (-not $candidateVersion) { throw "ownmesh-release-meta.json has no valid version" }
+            if ($version -ne "latest" -and "v$candidateVersion" -ne $version) {
+                throw "Release metadata version $candidateVersion does not match requested $version (version replay refused)"
+            }
+        } elseif ($version -ne "latest") {
+            $candidateVersion = $version.Substring(1)
+        }
 
         $expected = Get-ChecksumFromSums -SumsPath $sums -AssetName $asset
         $actual = Get-OwnMeshFileSha256 -LiteralPath $archive
@@ -796,6 +947,22 @@
                 throw "Partial extract: missing $bin"
             }
             $resolved[$bin] = $direct
+        }
+
+        # Downgrade protection against the installed version (an unparseable or
+        # absent install is not a downgrade).
+        if (-not $candidateVersion) {
+            $candidateVersion = Get-SemVerToken (Get-ExecutableVersionText $resolved["ownmesh.exe"])
+        }
+        $currentExe = Join-Path $InstallDir "ownmesh.exe"
+        if ($candidateVersion -and (Test-Path -LiteralPath $currentExe -PathType Leaf)) {
+            $currentVersion = Get-SemVerToken (Get-ExecutableVersionText $currentExe)
+            if ($currentVersion -and (Compare-SemVer $candidateVersion $currentVersion) -lt 0) {
+                if ($env:OWNMESH_ALLOW_DOWNGRADE -notin @("1", "true", "TRUE", "yes", "YES")) {
+                    throw "Refusing downgrade from $currentVersion to $candidateVersion (set OWNMESH_ALLOW_DOWNGRADE=1 to override)"
+                }
+                Write-Host "Downgrading $currentVersion -> $candidateVersion (OWNMESH_ALLOW_DOWNGRADE is set)."
+            }
         }
 
         if (Test-Path -LiteralPath (Join-Path $InstallDir "ownmesh.exe") -PathType Leaf) {
@@ -896,26 +1063,6 @@
         }
 
         $env:Path = "$InstallDir;$env:Path"
-        if ($env:OWNMESH_NO_MODIFY_PATH -notin @("1", "true", "TRUE", "yes", "YES")) {
-            $userPath = [string][Environment]::GetEnvironmentVariable("Path", "User")
-            $normalizedInstallDir = $InstallDir.TrimEnd("\")
-            $alreadyPresent = ($userPath -split ";") |
-                Where-Object {
-                    $_ -and $_.TrimEnd("\").Equals(
-                        $normalizedInstallDir,
-                        [StringComparison]::OrdinalIgnoreCase
-                    )
-                }
-            if (-not $alreadyPresent) {
-                $newUserPath = if ([string]::IsNullOrWhiteSpace($userPath)) {
-                    $InstallDir
-                } else {
-                    "$userPath;$InstallDir"
-                }
-                [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-                Write-Host "Added `"$InstallDir`" to the user PATH."
-            }
-        }
 
         try {
             $ownmeshPath = Join-Path $InstallDir "ownmesh.exe"
@@ -962,6 +1109,29 @@
                 throw "Post-install verification failed and rollback failed; backup retained at $backupDir. $postInstallError"
             }
             throw "Post-install verification failed; previous binaries restored. $postInstallError"
+        }
+
+        # Persist PATH only after the installed binaries passed the health check,
+        # so a rolled-back install never leaves a user PATH entry behind.
+        if ($env:OWNMESH_NO_MODIFY_PATH -notin @("1", "true", "TRUE", "yes", "YES")) {
+            $userPath = [string][Environment]::GetEnvironmentVariable("Path", "User")
+            $normalizedInstallDir = $InstallDir.TrimEnd("\")
+            $alreadyPresent = ($userPath -split ";") |
+                Where-Object {
+                    $_ -and $_.TrimEnd("\").Equals(
+                        $normalizedInstallDir,
+                        [StringComparison]::OrdinalIgnoreCase
+                    )
+                }
+            if (-not $alreadyPresent) {
+                $newUserPath = if ([string]::IsNullOrWhiteSpace($userPath)) {
+                    $InstallDir
+                } else {
+                    "$userPath;$InstallDir"
+                }
+                [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+                Write-Host "Added `"$InstallDir`" to the user PATH."
+            }
         }
 
         if (Test-Path -LiteralPath $backupDir) {

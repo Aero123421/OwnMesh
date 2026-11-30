@@ -441,6 +441,7 @@ pub fn apply_setup(
         }],
         service_socket: ownmesh_config::ServiceSocketConfig::default(),
         notify: ownmesh_config::NotifyConfig::default(),
+        network: ownmesh_config::NetworkConfig::default(),
     };
     cfg.validate()
         .map_err(|e| ApplySetupError::usage(format!("config validation failed: {e}")))?;
