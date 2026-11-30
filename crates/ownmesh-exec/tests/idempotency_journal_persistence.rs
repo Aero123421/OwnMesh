@@ -60,6 +60,7 @@ fn marker_request(marker: &Path, key: &str) -> RunRequest {
         timeout_ms: Some(10_000),
         max_output_bytes: 64 * 1024,
         idempotency_key: Some(key.into()),
+        sandbox: None,
     }
 }
 

@@ -14,6 +14,14 @@
     clippy::too_many_lines
 )]
 
+pub mod approval_v2;
+pub mod dev_commands;
+mod presets;
+pub mod scoped_grant;
+
+pub use dev_commands::{is_safe_dev_command, TAG_SAFE_DEV_COMMAND, TAG_SANDBOX_ENFORCED};
+pub use presets::{preset_document, DEV_ASK_COMMAND_RULE_ID, DEV_SANDBOXED_ALLOW_RULE_ID};
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
@@ -73,6 +81,43 @@ pub enum AccessPreset {
     FullUserAccess,
     FullAccess,
     Custom,
+    /// Recommended plus sandboxed auto-run of vetted developer commands;
+    /// every other command asks.
+    Developer,
+}
+
+impl AccessPreset {
+    /// Every preset, in display order.
+    pub const ALL: [Self; 6] = [
+        Self::WorkspaceOnly,
+        Self::Recommended,
+        Self::Developer,
+        Self::FullUserAccess,
+        Self::FullAccess,
+        Self::Custom,
+    ];
+
+    /// Stable `policy.toml` / IPC wire name.
+    #[must_use]
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::WorkspaceOnly => "workspace_only",
+            Self::Recommended => "recommended",
+            Self::FullUserAccess => "full_user_access",
+            Self::FullAccess => "full_access",
+            Self::Custom => "custom",
+            Self::Developer => "developer",
+        }
+    }
+
+    /// Parse a wire name (ASCII case-insensitive, `-` accepted for `_`).
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.wire_name() == normalized)
+    }
 }
 
 /// Server-captured executable identity used for approval-time pins and
@@ -443,8 +488,8 @@ pub struct PolicyVerdict {
 /// Evaluate `facts` against a document.
 ///
 /// `FullAccess` and `FullUserAccess` default to `Allow` when no rule matches
-/// (so Full Access empty-deny stays open). `WorkspaceOnly`, `Recommended`, and
-/// `Custom` fail closed with `Deny` when no rule matches.
+/// (so Full Access empty-deny stays open). `WorkspaceOnly`, `Recommended`,
+/// `Developer`, and `Custom` fail closed with `Deny` when no rule matches.
 #[must_use]
 pub fn evaluate(doc: &PolicyDocument, facts: &OperationFacts) -> PolicyVerdict {
     let mut matched: Vec<&PolicyRule> = doc.rules.iter().filter(|r| r.matches(facts)).collect();
@@ -455,14 +500,18 @@ pub fn evaluate(doc: &PolicyDocument, facts: &OperationFacts) -> PolicyVerdict {
                 matched_rule_id: None,
                 reason: "no matching rule; default allow".into(),
             },
-            AccessPreset::WorkspaceOnly | AccessPreset::Recommended | AccessPreset::Custom => {
-                PolicyVerdict {
-                    decision: Decision::Deny,
-                    matched_rule_id: None,
-                    reason: "no matching rule; default deny".into(),
-                }
-            }
+            AccessPreset::WorkspaceOnly
+            | AccessPreset::Recommended
+            | AccessPreset::Custom
+            | AccessPreset::Developer => PolicyVerdict {
+                decision: Decision::Deny,
+                matched_rule_id: None,
+                reason: "no matching rule; default deny".into(),
+            },
         };
+    }
+    if let Some(lifted) = presets::developer_sandboxed_lift(doc, &matched, facts) {
+        return lifted;
     }
     // Sort: decision severity desc, then priority desc.
     matched.sort_by(|a, b| {
@@ -515,333 +564,6 @@ pub fn evaluate_combined(
         decision,
         matched_rule_id,
         reason,
-    }
-}
-
-/// Ask before a restricted preset reads a credential-like file.
-///
-/// Specification §7.1 promises that Recommended confirms access to credentials.
-/// Reads are otherwise allowed outright there, so without this rule a workspace
-/// `.env` or private key would reach a connected model with no human in the
-/// loop. The daemon supplies the tag from the resolved path; the rule never
-/// fires on a client- or model-supplied claim.
-///
-/// This is an `Ask`, never a `Deny`: the user can still approve the read, and
-/// the full-access presets do not carry this rule at all.
-fn sensitive_read_ask_rule(id: &str) -> PolicyRule {
-    PolicyRule {
-        id: id.to_owned(),
-        decision: Decision::Ask,
-        priority: 60,
-        capability: "filesystem.read".into(),
-        when_elevated: None,
-        when_kind: None,
-        path_prefix: None,
-        program_equals: None,
-        when_tag: Some(TAG_READS_SENSITIVE_LOCATION.into()),
-        description: Some("confirm reads of credential-like paths".into()),
-    }
-}
-
-/// Ask before a restricted preset writes to a credential-like path.
-fn sensitive_write_ask_rule(id: &str) -> PolicyRule {
-    PolicyRule {
-        id: id.to_owned(),
-        decision: Decision::Ask,
-        priority: 65,
-        capability: "filesystem.write".into(),
-        when_elevated: None,
-        when_kind: None,
-        path_prefix: None,
-        program_equals: None,
-        when_tag: Some(TAG_WRITES_SENSITIVE_LOCATION.into()),
-        description: Some("confirm writes to credential-like paths".into()),
-    }
-}
-
-/// Ask before a restricted preset writes to an execution-trap path.
-fn execution_trap_write_ask_rule(id: &str) -> PolicyRule {
-    PolicyRule {
-        id: id.to_owned(),
-        decision: Decision::Ask,
-        priority: 70,
-        capability: "filesystem.write".into(),
-        when_elevated: None,
-        when_kind: None,
-        path_prefix: None,
-        program_equals: None,
-        when_tag: Some(TAG_WRITES_EXECUTION_TRAP.into()),
-        description: Some("confirm writes to execution-trap paths".into()),
-    }
-}
-
-/// Built-in presets.
-#[must_use]
-// Keeping each complete preset together makes its security rules auditable.
-#[allow(clippy::too_many_lines)]
-pub fn preset_document(preset: AccessPreset) -> PolicyDocument {
-    match preset {
-        AccessPreset::WorkspaceOnly => PolicyDocument {
-            preset,
-            note: Some(
-                "Workspace-relative FS only; command.run denied until OS process confinement exists"
-                    .into(),
-            ),
-            rules: vec![
-                PolicyRule {
-                    id: "ws-deny-elevated".into(),
-                    decision: Decision::Deny,
-                    priority: 100,
-                    capability: "*".into(),
-                    when_elevated: Some(true),
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("elevated ops denied in Workspace Only".into()),
-                },
-                // Arbitrary structured/raw commands can open absolute paths and escape
-                // registered workspace roots. Fail closed until OS-level confinement exists.
-                PolicyRule {
-                    id: "ws-deny-command-until-confinement".into(),
-                    decision: Decision::Deny,
-                    priority: 95,
-                    capability: "command.run".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some(
-                        "command.run denied in workspace_only until OS process confinement"
-                            .into(),
-                    ),
-                },
-                // Interactive PTY/shell sessions are command execution: stdin can run
-                // arbitrary commands outside workspace custody. Deny until confinement.
-                PolicyRule {
-                    id: "ws-deny-session-open-until-confinement".into(),
-                    decision: Decision::Deny,
-                    priority: 95,
-                    capability: "session.open".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some(
-                        "session.open denied in workspace_only until OS process confinement"
-                            .into(),
-                    ),
-                },
-                PolicyRule {
-                    id: "ws-deny-command-unsandboxed".into(),
-                    decision: Decision::Deny,
-                    priority: 95,
-                    capability: CAPABILITY_COMMAND_RUN_UNSANDBOXED.into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some(
-                        "unsandboxed command execution denied in Workspace Only".into(),
-                    ),
-                },
-                execution_trap_write_ask_rule("ws-ask-execution-trap-write"),
-                sensitive_write_ask_rule("ws-ask-sensitive-write"),
-                PolicyRule {
-                    id: "ws-ask-write".into(),
-                    decision: Decision::Ask,
-                    priority: 50,
-                    capability: "filesystem.write".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("confirm writes".into()),
-                },
-                PolicyRule {
-                    id: "ws-allow-read".into(),
-                    decision: Decision::Allow,
-                    priority: 10,
-                    capability: "filesystem.read".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("allow workspace reads".into()),
-                },
-                PolicyRule {
-                    id: "ws-allow-system-diagnose".into(),
-                    decision: Decision::Allow,
-                    priority: 10,
-                    capability: "system.diagnose".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("allow read-only system diagnostics".into()),
-                },
-                PolicyRule {
-                    id: "ws-allow-logs-read".into(),
-                    decision: Decision::Allow,
-                    priority: 10,
-                    capability: "logs.read".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("allow read-only log queries".into()),
-                },
-                sensitive_read_ask_rule("ws-ask-sensitive-read"),
-            ],
-        },
-        AccessPreset::Recommended => PolicyDocument {
-            preset,
-            note: Some(
-                "Balanced defaults: ask on write, allow reads; command.run denied until OS confinement"
-                    .into(),
-            ),
-            rules: vec![
-                PolicyRule {
-                    id: "rec-ask-elevated".into(),
-                    decision: Decision::Ask,
-                    priority: 100,
-                    capability: "*".into(),
-                    when_elevated: Some(true),
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("confirm elevated".into()),
-                },
-                // Same confinement gap as workspace_only: cwd binding alone cannot stop
-                // interpreter/absolute-path escapes. Fail closed until a real sandbox exists.
-                PolicyRule {
-                    id: "rec-deny-command-until-confinement".into(),
-                    decision: Decision::Deny,
-                    priority: 95,
-                    capability: "command.run".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some(
-                        "command.run denied in recommended until OS process confinement".into(),
-                    ),
-                },
-                PolicyRule {
-                    id: "rec-deny-session-open-until-confinement".into(),
-                    decision: Decision::Deny,
-                    priority: 95,
-                    capability: "session.open".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some(
-                        "session.open denied in recommended until OS process confinement".into(),
-                    ),
-                },
-                PolicyRule {
-                    id: "rec-ask-command-unsandboxed".into(),
-                    decision: Decision::Ask,
-                    priority: 95,
-                    capability: CAPABILITY_COMMAND_RUN_UNSANDBOXED.into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("confirm unsandboxed command execution".into()),
-                },
-                execution_trap_write_ask_rule("rec-ask-execution-trap-write"),
-                sensitive_write_ask_rule("rec-ask-sensitive-write"),
-                PolicyRule {
-                    id: "rec-ask-write".into(),
-                    decision: Decision::Ask,
-                    priority: 50,
-                    capability: "filesystem.write".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("confirm writes".into()),
-                },
-                PolicyRule {
-                    id: "rec-allow-read".into(),
-                    decision: Decision::Allow,
-                    priority: 10,
-                    capability: "filesystem.read".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("allow reads".into()),
-                },
-                PolicyRule {
-                    id: "rec-allow-system-diagnose".into(),
-                    decision: Decision::Allow,
-                    priority: 10,
-                    capability: "system.diagnose".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("allow read-only system diagnostics".into()),
-                },
-                PolicyRule {
-                    id: "rec-allow-logs-read".into(),
-                    decision: Decision::Allow,
-                    priority: 10,
-                    capability: "logs.read".into(),
-                    when_elevated: None,
-                    when_kind: None,
-                    path_prefix: None,
-                    program_equals: None,
-                    when_tag: None,
-                    description: Some("allow read-only log queries".into()),
-                },
-                sensitive_read_ask_rule("rec-ask-sensitive-read"),
-            ],
-        },
-        AccessPreset::FullUserAccess => PolicyDocument {
-            preset,
-            note: Some("User-level full access; elevated still asks".into()),
-            rules: vec![PolicyRule {
-                id: "fua-ask-elevated".into(),
-                decision: Decision::Ask,
-                priority: 100,
-                capability: "*".into(),
-                when_elevated: Some(true),
-                when_kind: None,
-                path_prefix: None,
-                program_equals: None,
-                when_tag: None,
-                description: Some("confirm elevated only".into()),
-            }],
-        },
-        AccessPreset::FullAccess => PolicyDocument {
-            preset,
-            note: Some("Full Access: all allow, no hidden denies".into()),
-            // Intentionally empty — default allow. No hidden hard deny.
-            rules: vec![],
-        },
-        AccessPreset::Custom => PolicyDocument {
-            preset,
-            note: Some("Empty custom policy; fails closed (default deny) until rules added".into()),
-            rules: vec![],
-        },
     }
 }
 
@@ -2144,7 +1866,7 @@ mod tests {
                     when_tag: None,
                     description: None,
                 },
-                sensitive_read_ask_rule("t"),
+                presets::sensitive_read_ask_rule("t"),
             ],
         };
         let mut facts = OperationFacts {

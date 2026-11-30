@@ -1,0 +1,280 @@
+//! Per-command OS sandbox enforcement.
+//!
+//! Linux: a live child (this test binary re-executed as a probe) runs under
+//! Landlock + seccomp and reports what it could do. Other platforms: the
+//! public SBPL generator and Windows tier descriptor are checked everywhere.
+
+use ownmesh_exec::sandbox::macos_seatbelt::{seatbelt_profile, SeatbeltContext};
+use ownmesh_exec::sandbox::windows_tier::{windows_capabilities, WindowsTier};
+use ownmesh_exec::sandbox::{EnforcementTier, NetworkPolicy, SandboxProfile};
+use std::path::PathBuf;
+
+/// Newline-separated plan for the probe child: workspace, then secret path.
+const PROBE_PLAN_ENV: &str = "SANDBOX_PROBE_PLAN";
+
+/// Probe body. A no-op unless re-executed by a live test with a plan.
+#[test]
+fn sandbox_probe_child() {
+    let Ok(plan) = std::env::var(PROBE_PLAN_ENV) else {
+        return;
+    };
+    let mut lines = plan.lines();
+    let workspace = PathBuf::from(lines.next().expect("workspace path"));
+    let secret = PathBuf::from(lines.next().expect("secret path"));
+    let report = |name: &str, result: std::io::Result<()>| {
+        let outcome = match result {
+            Ok(()) => "ok".to_owned(),
+            Err(error) => error
+                .raw_os_error()
+                .map_or_else(|| format!("{:?}", error.kind()), |code| code.to_string()),
+        };
+        println!("probe:{name}={outcome}");
+    };
+    report(
+        "ws_write",
+        std::fs::write(workspace.join("out.txt"), b"written"),
+    );
+    report("ws_read", std::fs::read(workspace.join("in.txt")).map(drop));
+    let tmp = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_default());
+    println!("probe:tmpdir={}", tmp.display());
+    report("tmp_write", std::fs::write(tmp.join("scratch"), b"tmp"));
+    report("secret_read", std::fs::read(&secret).map(drop));
+    report(
+        "udp_socket",
+        std::net::UdpSocket::bind("127.0.0.1:0").map(drop),
+    );
+    report(
+        "tcp_socket",
+        std::net::TcpListener::bind("127.0.0.1:0").map(drop),
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod live {
+    use super::PROBE_PLAN_ENV;
+    use ownmesh_exec::sandbox::{probe_host_sandbox, SandboxProfile};
+    use ownmesh_exec::{
+        pin_executable, prepare_executable, run_command, run_prepared_command_cancellable,
+        CommandKind, RunRequest, RunResult,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::{Path, PathBuf};
+
+    /// Linux `EACCES`.
+    const EACCES: &str = "13";
+
+    struct Fixture {
+        _base: tempfile::TempDir,
+        workspace: PathBuf,
+        secret: PathBuf,
+        helper: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("tempdir");
+        let workspace = base.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("in.txt"), b"input").unwrap();
+        let secret = base.path().join("secret.txt");
+        std::fs::write(&secret, b"top secret").unwrap();
+        let helper = base.path().join("probe-helper");
+        std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Fixture {
+            _base: base,
+            workspace,
+            secret,
+            helper,
+        }
+    }
+
+    fn request(fixture: &Fixture, program: &Path, sandbox: Option<SandboxProfile>) -> RunRequest {
+        let plan = format!(
+            "{}\n{}",
+            fixture.workspace.display(),
+            fixture.secret.display()
+        );
+        RunRequest {
+            kind: CommandKind::Structured,
+            program: program.to_string_lossy().into_owned(),
+            args: [
+                "--exact",
+                "sandbox_probe_child",
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            cwd: Some(fixture.workspace.clone()),
+            env: HashMap::from([(PROBE_PLAN_ENV.to_owned(), plan)]),
+            stdin: None,
+            timeout_ms: Some(60_000),
+            max_output_bytes: 64 * 1024,
+            idempotency_key: None,
+            sandbox,
+        }
+    }
+
+    fn probes(result: &RunResult) -> BTreeMap<String, String> {
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "probe child failed: stdout={} stderr={}",
+            result.stdout,
+            result.stderr
+        );
+        result
+            .stdout
+            .lines()
+            // libtest prints the first probe on its `test … ...` status line.
+            .filter_map(|line| line.split_once("probe:").map(|(_, probe)| probe))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    fn assert_confined(probes: &BTreeMap<String, String>) {
+        let eacces = EACCES;
+        assert_eq!(probes["ws_write"], "ok", "{probes:?}");
+        assert_eq!(probes["ws_read"], "ok", "{probes:?}");
+        assert_eq!(probes["tmp_write"], "ok", "{probes:?}");
+        assert_eq!(
+            probes["secret_read"], eacces,
+            "sibling secret must be denied"
+        );
+        assert_eq!(probes["udp_socket"], eacces, "seccomp must deny AF_INET");
+        assert_eq!(probes["tcp_socket"], eacces, "seccomp must deny AF_INET");
+        let tmpdir = Path::new(&probes["tmpdir"]);
+        assert!(tmpdir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("ownmesh-sbx-")));
+        assert!(
+            !tmpdir.exists(),
+            "private TMPDIR must be removed after exit"
+        );
+    }
+
+    fn profile(fixture: &Fixture) -> SandboxProfile {
+        let mut profile = SandboxProfile::workspace(&fixture.workspace);
+        profile.read_exec_paths.push(fixture.helper.clone());
+        profile
+    }
+
+    #[tokio::test]
+    async fn unsandboxed_control_can_read_the_sibling_secret() {
+        let fixture = fixture();
+        let result = run_command(&request(&fixture, &fixture.helper, None), None)
+            .await
+            .unwrap();
+        let probes = probes(&result);
+        assert_eq!(probes["secret_read"], "ok");
+        assert_eq!(probes["udp_socket"], "ok");
+    }
+
+    #[tokio::test]
+    async fn landlock_and_seccomp_confine_an_ordinary_launch() {
+        let fixture = fixture();
+        let capabilities = probe_host_sandbox();
+        let req = request(&fixture, &fixture.helper, Some(profile(&fixture)));
+        let result = run_command(&req, None).await;
+        if !capabilities.can_enforce() {
+            let error = result.expect_err("unenforceable sandbox must fail closed");
+            assert!(error.to_string().contains("sandbox required"), "{error}");
+            return;
+        }
+        assert_confined(&probes(&result.unwrap()));
+        assert!(fixture.workspace.join("out.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn landlock_and_seccomp_confine_a_prepared_memfd_launch() {
+        let fixture = fixture();
+        let capabilities = probe_host_sandbox();
+        let pin = pin_executable(&fixture.helper, CommandKind::Structured).unwrap();
+        let prepared = prepare_executable(&fixture.helper, &pin, &pin, None).unwrap();
+        // The prepared image is a sealed memfd: the on-disk helper path is not
+        // granted, proving execution does not depend on a path rule.
+        let req = request(
+            &fixture,
+            &fixture.helper,
+            Some(SandboxProfile::workspace(&fixture.workspace)),
+        );
+        let result = run_prepared_command_cancellable(&req, prepared, None, None).await;
+        if !capabilities.can_enforce() {
+            assert!(result.is_err(), "unenforceable sandbox must fail closed");
+            return;
+        }
+        assert_confined(&probes(&result.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn invalid_profiles_are_refused_before_spawn() {
+        let fixture = fixture();
+        let marker = fixture.workspace.join("out.txt");
+        let req = request(
+            &fixture,
+            &fixture.helper,
+            Some(SandboxProfile::workspace("relative/ws")),
+        );
+        assert!(run_command(&req, None).await.is_err());
+        assert!(!marker.exists(), "refused launch must not run the child");
+    }
+
+    #[test]
+    fn host_probe_reports_landlock_honestly() {
+        let capabilities = probe_host_sandbox();
+        assert_eq!(capabilities.platform, "linux");
+        assert_eq!(capabilities.mechanism, "landlock+seccomp");
+        if capabilities.can_enforce() {
+            assert!(capabilities.landlock_abi.is_some_and(|abi| abi >= 1));
+            assert!(capabilities.seccomp_filter);
+        } else {
+            assert!(!capabilities.gaps.is_empty());
+        }
+    }
+}
+
+#[test]
+fn seatbelt_profile_denylist_trails_and_protects_custody() {
+    let mut profile = SandboxProfile::workspace("/Users/dev/proj");
+    profile.network = NetworkPolicy::LoopbackProxy { port: 8888 };
+    let context = SeatbeltContext {
+        home: PathBuf::from("/Users/dev"),
+        private_tmp: PathBuf::from("/var/folders/t/ownmesh-sbx"),
+    };
+    let policy = seatbelt_profile(&profile, &context).unwrap();
+    let last_allow = policy.rfind("(allow").unwrap();
+    for protected in [
+        "/Users/dev/Library/Application Support/OwnMesh",
+        "/private/var/run/ownmesh",
+        "/Users/dev/.ssh",
+    ] {
+        let at = policy.find(protected).expect("protected path present");
+        assert!(at > last_allow, "{protected} deny must trail every allow");
+    }
+    assert!(policy.contains("(deny file-write-unlink (literal \"/Users/dev/proj/.git\"))"));
+    assert!(policy.contains("/private/var/folders/t/ownmesh-sbx"));
+    assert!(policy.contains("localhost:8888"));
+    assert!(!policy.contains("(allow network*)"));
+}
+
+#[test]
+fn windows_tiers_fail_closed_below_kernel_confinement() {
+    assert!(!windows_capabilities(None).can_enforce());
+    assert_eq!(
+        windows_capabilities(Some(WindowsTier::JobObjectBaseline)).tier,
+        EnforcementTier::BaselineOnly
+    );
+    let enforceable: Vec<u8> = WindowsTier::ALL
+        .into_iter()
+        .filter(|tier| windows_capabilities(Some(*tier)).can_enforce())
+        .map(WindowsTier::level)
+        .collect();
+    assert_eq!(enforceable, [2, 3]);
+    assert_eq!(
+        windows_capabilities(Some(WindowsTier::BrokerWfpWriteRestricted)).tier,
+        EnforcementTier::Full
+    );
+}

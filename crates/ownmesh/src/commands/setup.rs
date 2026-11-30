@@ -71,20 +71,15 @@ pub fn parse_policy_preset(name: &str) -> Result<AccessPreset, String> {
             Ok(AccessPreset::FullUserAccess)
         }
         "full_access" | "fullaccess" | "full" => Ok(AccessPreset::FullAccess),
+        "developer" | "dev" => Ok(AccessPreset::Developer),
         other => Err(format!(
-            "unknown policy preset `{other}` (expected workspace_only|recommended|full_user_access|full_access)"
+            "unknown policy preset `{other}` (expected workspace_only|recommended|developer|full_user_access|full_access)"
         )),
     }
 }
 
 fn preset_slug(preset: AccessPreset) -> &'static str {
-    match preset {
-        AccessPreset::WorkspaceOnly => "workspace_only",
-        AccessPreset::Recommended => "recommended",
-        AccessPreset::FullUserAccess => "full_user_access",
-        AccessPreset::FullAccess => "full_access",
-        AccessPreset::Custom => "custom",
-    }
+    preset.wire_name()
 }
 
 /// Merge CLI flags + optional JSON document into one request.

@@ -15,6 +15,7 @@ fn shell(script: &str, timeout_ms: u64) -> RunRequest {
         timeout_ms: Some(timeout_ms),
         max_output_bytes: 512 * 1024,
         idempotency_key: None,
+        sandbox: None,
     }
 }
 

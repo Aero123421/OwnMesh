@@ -887,6 +887,8 @@ pub(super) struct PreparedCommand {
     pub command: Command,
     #[cfg(target_os = "linux")]
     _descriptors: Vec<File>,
+    #[cfg(target_os = "linux")]
+    _sandbox_tmp: Option<super::sandbox::PrivateTmp>,
     #[cfg(not(target_os = "linux"))]
     _custody: PreparedImage,
 }
@@ -896,12 +898,24 @@ pub(super) fn build_prepared_command(
     prepared: PreparedExecutable,
 ) -> ExecResult<PreparedCommand> {
     let args = effective_args(req);
+    #[cfg(not(target_os = "linux"))]
+    super::sandbox::reject_unenforceable(req.sandbox.as_ref())?;
+    #[cfg(target_os = "linux")]
+    let (sandbox, sandbox_tmp) = match req.sandbox.as_ref() {
+        Some(profile) => {
+            let (child, tmp) = super::sandbox::prepare_linux(profile)?;
+            (Some(child), Some(tmp))
+        }
+        None => (None, None),
+    };
+    #[cfg(target_os = "linux")]
+    let sandbox = sandbox.zip(sandbox_tmp.as_ref().map(super::sandbox::PrivateTmp::path));
     #[cfg(target_os = "linux")]
     let (mut command, descriptors) = match prepared.image {
         PreparedImage::Descriptor { image, coreutils } => {
             let argv0 = &prepared.approved_argv0;
             let command =
-                linux_descriptor_command(&image, None, argv0, &args, &req.env, coreutils)?;
+                linux_descriptor_command(&image, None, argv0, &args, &req.env, coreutils, sandbox)?;
             (command, vec![image])
         }
         PreparedImage::Script {
@@ -926,6 +940,7 @@ pub(super) fn build_prepared_command(
                 &interpreter_args,
                 &req.env,
                 false,
+                sandbox,
             )?;
             (command, vec![script, interpreter])
         }
@@ -976,6 +991,8 @@ pub(super) fn build_prepared_command(
         command,
         #[cfg(target_os = "linux")]
         _descriptors: descriptors,
+        #[cfg(target_os = "linux")]
+        _sandbox_tmp: sandbox_tmp,
         #[cfg(not(target_os = "linux"))]
         _custody: custody,
     })

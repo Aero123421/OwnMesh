@@ -1303,7 +1303,7 @@ fn draw_wizard(frame: &mut Frame<'_>, app: &App) {
                 )));
             }
             for (i, preset) in WIZARD_PRESETS.iter().enumerate() {
-                let mark = if (wz.preset_changed || wz.original_preset != AccessPreset::Custom)
+                let mark = if (wz.preset_changed || WIZARD_PRESETS.contains(&wz.original_preset))
                     && i == wz.preset_idx
                 {
                     ">"
@@ -1411,7 +1411,7 @@ fn preset_msgs(preset: AccessPreset) -> (Msg, Msg) {
         ),
         AccessPreset::FullUserAccess => (Msg::WizardPresetFullUser, Msg::WizardPresetFullUserDesc),
         AccessPreset::FullAccess => (Msg::WizardPresetFullAccess, Msg::WizardPresetFullAccessDesc),
-        AccessPreset::Custom => (Msg::SettingsPreset, Msg::SettingsHint),
+        AccessPreset::Custom | AccessPreset::Developer => (Msg::SettingsPreset, Msg::SettingsHint),
     }
 }
 

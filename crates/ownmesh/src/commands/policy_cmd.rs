@@ -303,11 +303,5 @@ fn document_from_file(file: &PolicyFile) -> ownmesh_policy::PolicyDocument {
 }
 
 fn parse_preset_name(name: &str) -> AccessPreset {
-    match name.to_ascii_lowercase().replace('-', "_").as_str() {
-        "workspace_only" => AccessPreset::WorkspaceOnly,
-        "full_user_access" => AccessPreset::FullUserAccess,
-        "full_access" => AccessPreset::FullAccess,
-        "custom" => AccessPreset::Custom,
-        _ => AccessPreset::Recommended,
-    }
+    AccessPreset::from_wire_name(name).unwrap_or(AccessPreset::Recommended)
 }

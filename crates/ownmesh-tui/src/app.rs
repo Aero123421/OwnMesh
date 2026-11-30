@@ -677,7 +677,7 @@ impl App {
             AccessPreset::Recommended => Msg::WizardPresetRecommended,
             AccessPreset::FullUserAccess => Msg::WizardPresetFullUser,
             AccessPreset::FullAccess => Msg::WizardPresetFullAccess,
-            AccessPreset::Custom => Msg::SettingsPreset,
+            AccessPreset::Custom | AccessPreset::Developer => Msg::SettingsPreset,
         };
         format!(
             "{} ({})",

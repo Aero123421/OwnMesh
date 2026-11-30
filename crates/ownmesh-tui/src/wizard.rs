@@ -107,24 +107,12 @@ pub const WIZARD_PRESETS: &[AccessPreset] = &[
 /// Wire names stored in `policy.toml`.
 #[must_use]
 pub fn preset_wire_name(preset: AccessPreset) -> &'static str {
-    match preset {
-        AccessPreset::WorkspaceOnly => "workspace_only",
-        AccessPreset::Recommended => "recommended",
-        AccessPreset::FullUserAccess => "full_user_access",
-        AccessPreset::FullAccess => "full_access",
-        AccessPreset::Custom => "custom",
-    }
+    preset.wire_name()
 }
 
 #[must_use]
 pub fn preset_from_wire(name: &str) -> AccessPreset {
-    match name.to_ascii_lowercase().replace('-', "_").as_str() {
-        "workspace_only" => AccessPreset::WorkspaceOnly,
-        "full_user_access" => AccessPreset::FullUserAccess,
-        "full_access" => AccessPreset::FullAccess,
-        "custom" => AccessPreset::Custom,
-        _ => AccessPreset::Recommended,
-    }
+    AccessPreset::from_wire_name(name).unwrap_or(AccessPreset::Recommended)
 }
 
 impl WizardState {
@@ -153,8 +141,10 @@ impl WizardState {
 
     #[must_use]
     pub fn selected_preset(&self) -> AccessPreset {
-        if self.original_preset == AccessPreset::Custom && !self.preset_changed {
-            return AccessPreset::Custom;
+        // Custom and presets the wizard does not list (Developer) are kept
+        // as-is unless the user explicitly picks a listed preset.
+        if !self.preset_changed && !WIZARD_PRESETS.contains(&self.original_preset) {
+            return self.original_preset;
         }
         WIZARD_PRESETS
             .get(self.preset_idx)
@@ -428,6 +418,20 @@ mod tests {
         assert!(moved.enroll);
         assert!(!moved.install_agent);
         assert_eq!(moved.control_plane_url, "https://other.example.test");
+    }
+
+    #[test]
+    fn unlisted_developer_preset_is_preserved_unless_changed() {
+        let wizard = WizardState::from_existing(
+            Lang::EnUs,
+            AccessPreset::Developer,
+            Some("https://mesh.example.test"),
+        );
+        assert_eq!(wizard.selected_preset(), AccessPreset::Developer);
+        let mut changed = wizard.clone();
+        changed.cycle_preset(1);
+        assert_ne!(changed.selected_preset(), AccessPreset::Developer);
+        assert_eq!(preset_from_wire("developer"), AccessPreset::Developer);
     }
 
     #[test]

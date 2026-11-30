@@ -12,6 +12,7 @@
       "enum": [
         "recommended",
         "workspace_only",
+        "developer",
         "full_user_access",
         "full_access",
         "custom"
