@@ -2,7 +2,7 @@
 //!
 //! This is the only Windows-service `unsafe` surface used by `ownmeshd`.
 //! The daemon itself remains `#![forbid(unsafe_code)]`; it supplies a safe
-//! foreground callback and polls [`windows_daemon_service_stop_requested`].
+//! foreground callback and awaits [`wait_for_windows_daemon_service_stop`].
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -27,6 +27,15 @@ const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 const WAIT_HINT: Duration = Duration::from_secs(30);
 
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+// Wakes the daemon's shutdown wait; a permit is stored if no one waits yet.
+static SERVICE_STOP_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn request_service_stop() {
+    SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
+    SERVICE_STOP_NOTIFY
+        .get_or_init(tokio::sync::Notify::new)
+        .notify_one();
+}
 // Serialize status updates so a late control cannot overwrite STOPPED.
 static REPORTER: Mutex<Option<ServiceReporter>> = Mutex::new(None);
 
@@ -101,6 +110,15 @@ pub fn windows_daemon_service_stop_requested() -> bool {
     SERVICE_STOP_REQUESTED.load(Ordering::Acquire)
 }
 
+/// Resolve once an SCM stop/shutdown control or a startup failure requests
+/// daemon shutdown, without polling.
+pub async fn wait_for_windows_daemon_service_stop() {
+    let notify = SERVICE_STOP_NOTIFY.get_or_init(tokio::sync::Notify::new);
+    while !windows_daemon_service_stop_requested() {
+        notify.notified().await;
+    }
+}
+
 /// Called by the IPC server once the daemon's local endpoint is listening.
 pub(crate) fn report_running() -> IpcResult<()> {
     let mut reporter = REPORTER
@@ -112,7 +130,7 @@ pub(crate) fn report_running() -> IpcResult<()> {
     {
         if let Err(err) = service.report(running_status()) {
             service.startup_failed = true;
-            SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
+            request_service_stop();
             return Err(err.into());
         }
     }
@@ -128,7 +146,7 @@ pub(crate) fn report_bind_failure() {
         .filter(|s| s.state == SERVICE_START_PENDING)
     {
         service.startup_failed = true;
-        SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
+        request_service_stop();
     }
 }
 
@@ -138,7 +156,7 @@ unsafe extern "system" fn service_control(control: u32) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(service) = reporter.as_mut().filter(|s| s.state == SERVICE_RUNNING) {
-            SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
+            request_service_stop();
             let _ = service.report(service_status(SERVICE_STOP_PENDING, 0, 1, WAIT_HINT));
         }
     }

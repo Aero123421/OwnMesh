@@ -191,10 +191,10 @@ mod unix_permissions {
     }
 
     #[test]
-    fn tmp_is_0600_before_rename_when_rename_target_blocked() {
-        // Exercise restrict_file_mode on the tmp path: write tmp, then make the
-        // destination a directory so rename fails; tmp must already be 0600 and
-        // the error must propagate (not swallowed).
+    fn blocked_rename_propagates_the_error_and_removes_its_tmp() {
+        // Make the destination a directory so rename fails. The error must
+        // propagate (not be swallowed) and `ownmesh-persist` must not leave
+        // this operation's 0600 tmp behind.
         let dir = tempdir().unwrap();
         let parent = dir.path().join("state");
         fs::create_dir_all(&parent).unwrap();
@@ -209,12 +209,9 @@ mod unix_permissions {
             PersistError::Serde(msg) => panic!("expected PersistError::Io, got serde: {msg}"),
         }
 
-        let temps = operation_temps(&path);
-        assert_eq!(temps.len(), 1, "this operation's tmp should remain");
-        assert_eq!(
-            mode_of(&temps[0]),
-            0o600,
-            "tmp must be 0600 even when rename fails"
+        assert!(
+            operation_temps(&path).is_empty(),
+            "a failed replace must clean up its own tmp"
         );
     }
 }

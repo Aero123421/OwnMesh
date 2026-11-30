@@ -389,7 +389,7 @@ fn durable_journal_fences_corruption_and_quota_fail_closed() {
             max_snapshots: 1,
             max_snapshot_bytes: 1024,
             max_plans: 1,
-            max_plan_bytes: 1024,
+            ..JournalLimits::default()
         },
     )
     .unwrap();
@@ -833,12 +833,12 @@ fn source_only_plan_and_snapshot_retries_are_aggregate_quota_bounded() {
     let store = JournalStore::open(
         dir.path().join("state"),
         JournalLimits {
-            max_journals: 4,
             max_bytes: 4096,
             max_snapshots: 1,
             max_snapshot_bytes: 8,
             max_plans: 2,
             max_plan_bytes: 4096,
+            ..JournalLimits::default()
         },
     )
     .unwrap();
@@ -875,12 +875,12 @@ fn source_only_plan_and_snapshot_retries_are_aggregate_quota_bounded() {
 fn concurrent_store_clones_cannot_overadmit_plan_or_snapshot_quotas() {
     let dir = tempdir().unwrap();
     let limits = JournalLimits {
-        max_journals: 4,
         max_bytes: 4096,
         max_snapshots: 1,
         max_snapshot_bytes: 8,
         max_plans: 1,
         max_plan_bytes: 4096,
+        ..JournalLimits::default()
     };
     let store = JournalStore::open(dir.path().join("plans"), limits).unwrap();
     let first = make_plan(b"one");
@@ -963,12 +963,12 @@ fn concurrent_source_staging_succeeds_when_two_snapshot_reservations_fit() {
     let store = JournalStore::open(
         dir.path().join("state"),
         JournalLimits {
-            max_journals: 4,
             max_bytes: 4096,
             max_snapshots: 2,
             max_snapshot_bytes: 8,
             max_plans: 2,
             max_plan_bytes: 4096,
+            ..JournalLimits::default()
         },
     )
     .unwrap();
@@ -1415,12 +1415,12 @@ fn source_cleanup_receipts_have_count_byte_and_lifetime_bounds() {
         .unwrap()
         .as_secs();
     let limits = JournalLimits {
-        max_journals: 4,
         max_bytes: 4096,
         max_snapshots: 2,
         max_snapshot_bytes: 4096,
         max_plans: 1,
         max_plan_bytes: 4096,
+        ..JournalLimits::default()
     };
     let store = JournalStore::open(dir.path().join("state"), limits).unwrap();
     let mut first_grant = grant();
@@ -1540,12 +1540,12 @@ fn lazy_source_open_failure_removes_its_exact_reservation_and_snapshot() {
     let store = JournalStore::open(
         dir.path().join("state"),
         JournalLimits {
-            max_journals: 1,
             max_bytes: 1024,
             max_snapshots: 1,
             max_snapshot_bytes: 1024,
             max_plans: 1,
             max_plan_bytes: 1024,
+            ..JournalLimits::default()
         },
     )
     .unwrap();

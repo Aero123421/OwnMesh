@@ -40,3 +40,13 @@ condition = "AND"
 regexTarget = "secret"
 regexes = ['''^[0-9a-f]{64}$''']
 paths = ['''^release/mcp-catalog-baseline-v1\.json$''']
+
+[[rules]]
+id = "github-pat"
+
+[[rules.allowlists]]
+description = "Synthetic GitHub token shape asserted by the ownmesh-logs redaction test"
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^ghp_0123456789abcdefABCDEF0123456789abcd$''']
+paths = ['''^crates/ownmesh-logs/src/redact_tests\.rs$''']

@@ -25,8 +25,17 @@
 mod broker_runtime;
 #[path = "review_manifest.rs"]
 mod review_manifest;
+#[path = "runtime_audit.rs"]
+mod runtime_audit;
 #[path = "runtime_fs.rs"]
 mod runtime_fs;
+#[cfg(test)]
+#[path = "runtime_ops_tests.rs"]
+mod runtime_ops_tests;
+#[path = "runtime_output.rs"]
+mod runtime_output;
+#[path = "runtime_retention.rs"]
+mod runtime_retention;
 #[path = "runtime_session.rs"]
 mod runtime_session;
 #[path = "runtime_transfer.rs"]
@@ -595,17 +604,6 @@ pub struct GitDiffParams {
     pub idempotency_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AuditEntry {
-    id: String,
-    event_type: String,
-    created_at_unix: i64,
-    capability: Option<String>,
-    operation_id: Option<String>,
-    decision: Option<String>,
-    detail: String,
-}
-
 /// One registered device-local workspace root.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceEntry {
@@ -666,7 +664,7 @@ pub struct DaemonRuntime {
     exec_journal: IdempotencyJournal,
     lockdown: bool,
     revoked_clients: RevokedClients,
-    audit: Vec<AuditEntry>,
+    audit: runtime_audit::AuditLog,
     /// Default workspace root (also present as id=`ws_default` in the registry).
     #[allow(dead_code)]
     workspace_root: PathBuf,
@@ -738,6 +736,9 @@ pub struct DaemonRuntime {
     /// rehash its entire prefix N times. It is bounded by the immutable-plan
     /// quota and disappears naturally on restart.
     transfer_receivers: HashMap<String, CachedDestinationTransfer>,
+    /// Woken by every `transfer.*` dispatch so the idle cleanup task can park
+    /// while the transfer store holds nothing that could expire.
+    transfer_activity: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     op_journal_persist_fault: AtomicUsize,
     #[cfg(test)]
@@ -1183,20 +1184,16 @@ impl DaemonRuntime {
         std::fs::create_dir_all(&workspace_root).map_err(|e| e.to_string())?;
         let workspaces_path = paths.state_dir.join("workspaces.json");
         let workspaces = load_or_init_workspaces(&workspaces_path, &workspace_root)?;
-        let log_path = paths.state_dir.join("logs").join("audit.log");
-        if let Some(parent) = log_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        if !log_path.exists() {
-            std::fs::write(&log_path, b"").map_err(|e| e.to_string())?;
-        }
+        let (audit, log_path) = runtime_audit::AuditLog::open(&paths.state_dir.join("logs"))?;
         let (op_journal, op_journal_degraded) =
             match load_op_journal(&paths.state_dir.join("op-journal.json")) {
                 Ok(journal) => (journal, None),
                 Err(reason) => (HashMap::new(), Some(reason)),
             };
-        let grants = load_grants(&paths.state_dir.join("grants.json"))?;
-        let approvals = load_approvals(&paths.state_dir.join("approvals.json"))?;
+        let mut grants = load_grants(&paths.state_dir.join("grants.json"))?;
+        runtime_retention::prune_expired_grants(&mut grants, Self::now());
+        let mut approvals = load_approvals(&paths.state_dir.join("approvals.json"))?;
+        runtime_retention::prune_decided_approvals(&mut approvals, Self::now());
         let lockdown = paths.state_dir.join("lockdown.flag").exists();
         let revoked_clients = Arc::new(RwLock::new(load_revoked(
             &paths.state_dir.join("revoked-clients.json"),
@@ -1245,7 +1242,7 @@ impl DaemonRuntime {
             exec_journal,
             lockdown,
             revoked_clients,
-            audit: Vec::new(),
+            audit,
             workspace_root,
             workspaces,
             workspaces_path,
@@ -1274,6 +1271,7 @@ impl DaemonRuntime {
             transfer_senders: HashMap::new(),
             transfer_last_chunks: HashMap::new(),
             transfer_receivers: HashMap::new(),
+            transfer_activity: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             op_journal_persist_fault: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1556,7 +1554,8 @@ retry — refusing the persist rather than claiming compaction succeeded while t
         Ok(())
     }
 
-    fn persist_approvals(&self) -> IpcResult<()> {
+    fn persist_approvals(&mut self) -> IpcResult<()> {
+        runtime_retention::prune_decided_approvals(&mut self.approvals, Self::now());
         #[cfg(test)]
         self.maybe_inject_persist_fault(&self.approvals_persist_fault, "approvals")?;
         write_json(
@@ -1587,7 +1586,8 @@ retry — refusing the persist rather than claiming compaction succeeded while t
         Ok(())
     }
 
-    fn persist_grants(&self) -> IpcResult<()> {
+    fn persist_grants(&mut self) -> IpcResult<()> {
+        runtime_retention::prune_expired_grants(&mut self.grants, Self::now());
         write_json(&self.paths.state_dir.join("grants.json"), &self.grants).map_err(|e| {
             IpcError::Remote {
                 code: app_error::INTERNAL,
@@ -1709,35 +1709,6 @@ retry — refusing the persist rather than claiming compaction succeeded while t
 
     fn new_id(prefix: &str) -> String {
         format!("{prefix}{}", Uuid::new_v4().simple())
-    }
-
-    fn append_audit(
-        &mut self,
-        event_type: &str,
-        capability: Option<&str>,
-        operation_id: Option<&str>,
-        decision: Option<&str>,
-        detail: impl Into<String>,
-    ) {
-        let entry = AuditEntry {
-            id: Self::new_id("aud_"),
-            event_type: event_type.into(),
-            created_at_unix: Self::now(),
-            capability: capability.map(str::to_owned),
-            operation_id: operation_id.map(str::to_owned),
-            decision: decision.map(str::to_owned),
-            detail: detail.into(),
-        };
-        let line = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(f, "{line}")
-            });
-        self.audit.push(entry);
     }
 
     /// Resolve a registered workspace root by id (default → `ws_default`).
@@ -2892,14 +2863,14 @@ outcome is uncertain and must not be retried"
             // the lower-level exec journal as well would create two independent
             // commit points and could poison a key before any process was spawned.
             PendingRequest::Exec(p) => self.execute_exec(p, false).await,
-            PendingRequest::FsList(p) => self.execute_fs_list(p),
-            PendingRequest::FsStat(p) => self.execute_fs_stat(p),
-            PendingRequest::FsRead(p) => self.execute_fs_read(p),
-            PendingRequest::FsWrite(p) => self.execute_fs_write(p),
-            PendingRequest::FsDelete(p) => self.execute_fs_delete(p),
+            PendingRequest::FsList(p) => self.execute_fs_list(p).await,
+            PendingRequest::FsStat(p) => self.execute_fs_stat(p).await,
+            PendingRequest::FsRead(p) => self.execute_fs_read(p).await,
+            PendingRequest::FsWrite(p) => self.execute_fs_write(p).await,
+            PendingRequest::FsDelete(p) => self.execute_fs_delete(p).await,
             PendingRequest::LogsQuery(p) => self.execute_logs_query(p),
-            PendingRequest::GitStatus(p) => self.execute_git_status(p),
-            PendingRequest::GitDiff(p) => self.execute_git_diff(p),
+            PendingRequest::GitStatus(p) => self.execute_git_status(p).await,
+            PendingRequest::GitDiff(p) => self.execute_git_diff(p).await,
             PendingRequest::SystemDiagnose(p) => self.execute_system_diagnose(p).await,
             PendingRequest::AdminPolicyPreset(p) => self.execute_admin_policy_preset(p),
             PendingRequest::AdminPolicyRuleAdd(p) => self.execute_admin_policy_rule_add(p),
@@ -2947,6 +2918,14 @@ outcome is uncertain and must not be retried"
         // Linux v2 broker path below may spawn with privilege.
         if p.elevated {
             let _ = (prepared, kind);
+            let operation_id = self.active_remote_operation_id.clone();
+            self.append_critical_audit(
+                "exec.elevated",
+                Some("exec"),
+                operation_id.as_deref(),
+                Some("allow"),
+                format!("elevated exec of {}", p.program),
+            )?;
             let mut result = self.try_broker_elevated(p).await?;
             result
                 .as_object_mut()
@@ -3420,7 +3399,7 @@ outcome is uncertain and must not be retried"
         let page = provider
             .query(cursor.as_ref(), limit)
             .map_err(|e| match e {
-                LogError::Unavailable(msg) => IpcError::Remote {
+                LogError::Unavailable(msg) | LogError::InvalidArgument(msg) => IpcError::Remote {
                     code: app_error::INVALID_PARAMS,
                     message: msg,
                 },
@@ -3433,53 +3412,6 @@ outcome is uncertain and must not be retried"
             code: app_error::INTERNAL,
             message: e.to_string(),
         })
-    }
-
-    fn execute_git_status(&self, p: &GitStatusParams) -> IpcResult<Value> {
-        let ws = self.workspace_for(p.workspace_id.as_deref())?;
-        let page = git_status(
-            &ws,
-            &GitStatusOpts {
-                path: PathBuf::from(&p.path),
-                cursor: p.cursor,
-                limit: p.limit.unwrap_or(100),
-            },
-        )
-        .map_err(fs_err)?;
-        let mut value = serde_json::to_value(page).map_err(|e| IpcError::Remote {
-            code: app_error::INTERNAL,
-            message: e.to_string(),
-        })?;
-        value
-            .as_object_mut()
-            .expect("git status serializes as an object")
-            .insert("workspace_id".into(), json!(p.workspace_id));
-        Ok(value)
-    }
-
-    fn execute_git_diff(&self, p: &GitDiffParams) -> IpcResult<Value> {
-        let ws = self.workspace_for(p.workspace_id.as_deref())?;
-        let page = git_diff(
-            &ws,
-            &GitDiffOpts {
-                path: PathBuf::from(&p.path),
-                pathspec: p.pathspec.clone(),
-                staged: p.staged,
-                cursor: p.cursor,
-                limit: p.limit.unwrap_or(200),
-                max_bytes: p.max_bytes.unwrap_or(256 * 1024),
-            },
-        )
-        .map_err(fs_err)?;
-        let mut value = serde_json::to_value(page).map_err(|e| IpcError::Remote {
-            code: app_error::INTERNAL,
-            message: e.to_string(),
-        })?;
-        value
-            .as_object_mut()
-            .expect("git diff serializes as an object")
-            .insert("workspace_id".into(), json!(p.workspace_id));
-        Ok(value)
     }
 
     async fn handle_exec(
@@ -4763,6 +4695,13 @@ path or install the tool so detection and execution agree",
             None
         };
 
+        self.append_critical_audit(
+            "approval.approve",
+            Some(&capability),
+            Some(&operation_id),
+            Some("allow"),
+            format!("approval {} approved by {approver}", p.id),
+        )?;
         let approval_before = self.approvals.get(&p.id).cloned();
         let grants_before = self.grants.clone();
         let journal_before = idem_key
@@ -5163,19 +5102,19 @@ path or install the tool so detection and execution agree",
             code: app_error::INVALID_PARAMS,
             message,
         })?;
+        self.append_critical_audit(
+            "grants.mint",
+            None,
+            None,
+            Some("allow"),
+            format!("minted bounded tool grant {}", grant.id),
+        )?;
         let snapshot = self.grants.clone();
         self.grants.push(StoredGrant::BoundedTool(grant.clone()));
         if let Err(e) = self.persist_grants() {
             self.grants = snapshot;
             return Err(e);
         }
-        self.append_audit(
-            "grants.mint",
-            None,
-            None,
-            Some("allow"),
-            format!("minted bounded tool grant {}", grant.id),
-        );
         Ok(json!({ "grant": grant, "ok": true }))
     }
 
@@ -5238,6 +5177,13 @@ path or install the tool so detection and execution agree",
             delegate_remote_mcp: p.delegate_remote_mcp.unwrap_or(self.delegate_remote_mcp),
             rules: Vec::new(),
         };
+        self.append_critical_audit(
+            "policy.preset",
+            None,
+            None,
+            None,
+            format!("preset set to {}", preset_name(preset)),
+        )?;
         save_policy(&self.paths, &file).map_err(|e| IpcError::Remote {
             code: app_error::INTERNAL,
             message: e.to_string(),
@@ -5246,13 +5192,6 @@ path or install the tool so detection and execution agree",
         self.custom_policy_rules.clear();
         self.delegate_remote_mcp = file.delegate_remote_mcp;
         self.enforce_workspace = enforce_workspace;
-        self.append_audit(
-            "policy.preset",
-            None,
-            None,
-            None,
-            format!("preset set to {}", preset_name(preset)),
-        );
         self.handle_policy_show()
     }
 
@@ -5295,19 +5234,19 @@ path or install the tool so detection and execution agree",
             delegate_remote_mcp: self.delegate_remote_mcp,
             rules: custom.clone(),
         };
+        self.append_critical_audit(
+            "policy.rule_add",
+            None,
+            None,
+            Some("allow"),
+            format!("added policy rule {}", params.id),
+        )?;
         save_policy(&self.paths, &file).map_err(|error| IpcError::Remote {
             code: app_error::INVALID_PARAMS,
             message: error.to_string(),
         })?;
         self.custom_policy_rules = custom;
         self.policy = policy_from_file(&file);
-        self.append_audit(
-            "policy.rule_add",
-            None,
-            None,
-            Some("allow"),
-            format!("added policy rule {}", params.id),
-        );
         self.handle_policy_show()
     }
 
@@ -5330,19 +5269,19 @@ path or install the tool so detection and execution agree",
             delegate_remote_mcp: self.delegate_remote_mcp,
             rules: custom.clone(),
         };
+        self.append_critical_audit(
+            "policy.rule_remove",
+            None,
+            None,
+            Some("allow"),
+            format!("removed policy rule {}", params.id),
+        )?;
         save_policy(&self.paths, &file).map_err(|error| IpcError::Remote {
             code: app_error::INVALID_PARAMS,
             message: error.to_string(),
         })?;
         self.custom_policy_rules = custom;
         self.policy = policy_from_file(&file);
-        self.append_audit(
-            "policy.rule_remove",
-            None,
-            None,
-            Some("allow"),
-            format!("removed policy rule {}", params.id),
-        );
         self.handle_policy_show()
     }
 
@@ -5694,13 +5633,13 @@ path or install the tool so detection and execution agree",
     }
 
     fn handle_unlock(&mut self) -> IpcResult<Value> {
+        self.append_critical_audit("daemon.unlock", None, None, Some("allow"), "lockdown off")?;
         let previous = self.lockdown;
         self.lockdown = false;
         if let Err(e) = self.persist_lockdown() {
             self.lockdown = previous;
             return Err(e);
         }
-        self.append_audit("daemon.unlock", None, None, Some("allow"), "lockdown off");
         Ok(json!({ "lockdown": false }))
     }
 
@@ -6241,6 +6180,9 @@ path or install the tool so detection and execution agree",
         client: &ClientIdentity,
     ) -> IpcResult<Value> {
         self.preflight_authenticated_dispatch(method, client)?;
+        if method.starts_with("transfer.") {
+            self.transfer_activity.notify_one();
+        }
         match method {
             methods::ROUTE_STATUS => Ok(self.handle_route_status()),
             methods::OPS_EXEC => self.handle_exec(params, client).await,
@@ -7378,22 +7320,8 @@ run `ownmesh doctor` or inspect {} ",
             // Split oversized text into MAX_CHUNK_BYTES pieces.
             let mut offset = 0usize;
             while offset < text.len() {
-                let end = (offset + ownmesh_session::MAX_CHUNK_BYTES).min(text.len());
-                // Prefer char boundaries for UTF-8 safety.
-                let end = if text.is_char_boundary(end) {
-                    end
-                } else {
-                    text.char_indices()
-                        .map(|(i, _)| i)
-                        .take_while(|i| *i <= end)
-                        .last()
-                        .unwrap_or(offset)
-                        .max(offset + 1)
-                        .min(text.len())
-                };
-                if end <= offset {
-                    break;
-                }
+                let end =
+                    runtime_output::utf8_chunk_end(&text, offset, ownmesh_session::MAX_CHUNK_BYTES);
                 let piece = &text[offset..end];
                 self.sessions
                     .push_output(session_id, piece, SessionStreamKind::Stdout)
@@ -7616,6 +7544,21 @@ run `ownmesh doctor` or inspect {} ",
     #[allow(dead_code)]
     pub fn session_state_for_test(&self) -> Value {
         serde_json::to_value(&self.sessions).expect("session manager must serialize")
+    }
+
+    pub(crate) fn transfer_activity(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.transfer_activity)
+    }
+
+    /// True when nothing in the transfer store can expire later: no cached
+    /// receivers and no private files besides lock files.
+    pub(crate) fn transfer_state_idle(&self) -> bool {
+        self.transfer_receivers.is_empty()
+            && std::fs::read_dir(self.paths.state_dir.join("transfers")).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .all(|entry| entry.file_name().to_string_lossy().ends_with(".lock"))
+            })
     }
 
     /// Sweep expired transfer journals, private parts, and source snapshots.

@@ -19,6 +19,13 @@ use super::{
     TransitionPhase, TransitionRecord, TransitionTarget, Value, OP_JOURNAL_STATE_FIELD,
 };
 
+#[path = "runtime_session_terminate.rs"]
+mod terminate;
+
+#[cfg(test)]
+#[path = "runtime_session_hardening_tests.rs"]
+mod hardening_tests;
+
 /// Structured sidecar pages are capped below the durable MCP result budget.
 /// Both semantic replay and explicit raw diagnostics advance with the same
 /// independent byte cursor, so larger transcripts remain fully pageable.
@@ -301,6 +308,7 @@ operations are fenced until it is resolved — run `ownmesh doctor` or inspect {
             },
         );
         if let Some(object) = payload.as_object_mut() {
+            object.insert("audit".into(), self.audit.health());
             object.insert(
                 "grants".into(),
                 json!({
@@ -1020,12 +1028,11 @@ install it or use an explicit path. {}",
             },
         };
         let now = self.prepare_session_access()?;
-        // Local IPC has no cloud workspace grant proof, so it must already be
-        // a reader. Remote requests reached this point only after the Worker
-        // bound its tenant/principal/workspace grant into the exact operation.
-        if !is_remote_runtime_principal(&client.client_name) {
-            self.require_reader(&p.id, &client.client_name, now)?;
-        }
+        // #325: a workspace grant is not a session invitation. Every principal,
+        // remote included, must already be a reader (creator, released
+        // controller, or `session.give` target); otherwise a self-added
+        // observer could later claim the controller seat.
+        self.require_reader(&p.id, &client.client_name, now)?;
         let bound_ws = self.require_session_workspace(&p.id, p.workspace_id.as_deref())?;
         let principal = client.client_name.clone();
         let snapshot = self.sessions.clone();
@@ -2110,289 +2117,6 @@ install it or use an explicit path. {}",
         self.store_session_mutation_receipt(journal_key.as_ref(), &operation_id, body)
     }
 
-    pub(super) async fn handle_session_terminate(
-        &mut self,
-        params: Option<Value>,
-        client: &ClientIdentity,
-    ) -> IpcResult<Value> {
-        #[derive(Deserialize)]
-        struct P {
-            #[serde(default)]
-            id: Option<String>,
-            /// Public MCP's canonical field; accept it as an exact alias for
-            /// the local IPC `id` without allowing the two to disagree.
-            #[serde(default)]
-            session_id: Option<String>,
-            #[serde(default)]
-            all: bool,
-            #[serde(default)]
-            workspace_id: Option<String>,
-            #[serde(default)]
-            lease_id: Option<String>,
-            #[serde(default)]
-            controller_epoch: Option<u64>,
-            /// Agent transport operation key; enables the exact-once journal.
-            #[serde(default)]
-            idempotency_key: Option<String>,
-        }
-        let p: P = parse_params(params)?;
-        let principal = client.client_name.clone();
-        // Exact-once remote mutation (P0-B review): a retried terminate after
-        // response loss replays the first receipt instead of re-running the
-        // terminal transition (which would fail as a stale lease CAS) or
-        // issuing a second sidecar termination.
-        let journal_key = p
-            .idempotency_key
-            .as_ref()
-            .filter(|key| !key.is_empty())
-            .map(|key| principal_journal_key(&principal, key));
-        if let Some(replayed) = self.remote_mutation_receipt(journal_key.as_ref())? {
-            return Ok(replayed);
-        }
-        let now = self.prepare_session_access()?;
-        if p.all {
-            if is_remote_runtime_principal(&client.client_name) {
-                return Err(IpcError::Remote {
-                    code: app_error::POLICY_DENIED,
-                    message: "remote session.terminate all is forbidden; terminate one exact lease"
-                        .into(),
-                });
-            }
-            // Only sessions this principal actively controls may be mass-terminated.
-            let controlled: Vec<String> = self
-                .sessions
-                .list()
-                .into_iter()
-                .filter(|info| {
-                    info.active_controller(now)
-                        .map(|c| c.principal_id == client.client_name)
-                        .unwrap_or(false)
-                })
-                .map(|info| info.id)
-                .collect();
-            // P0-A fail-closed fencing: mass-terminate must not bypass the
-            // transition journal for a session with an unresolved record.
-            for id in &controlled {
-                self.fence_ambiguous_transition(id)?;
-            }
-            let mut drained = Vec::new();
-            for id in &controlled {
-                let _ = self.drain_live_output_into_session(id);
-                drained.push(id.clone());
-            }
-            let snapshot = self.sessions.clone();
-            let mut n = 0usize;
-            for id in &controlled {
-                self.sessions.terminate(id).map_err(session_err)?;
-                n += 1;
-            }
-            self.commit_sessions(snapshot)?;
-            for id in drained {
-                self.stop_live_host(&id);
-            }
-            return Ok(json!({ "terminated": n, "all": true }));
-        }
-        if p.id.is_some() && p.session_id.is_some() && p.id != p.session_id {
-            return Err(IpcError::Remote {
-                code: app_error::INVALID_PARAMS,
-                message: "id and session_id disagree".into(),
-            });
-        }
-        let id = p.id.or(p.session_id).ok_or_else(|| IpcError::Remote {
-            code: app_error::INVALID_PARAMS,
-            message: "id or all required".into(),
-        })?;
-        let bound_ws = self.require_session_workspace(&id, p.workspace_id.as_deref())?;
-        let remote = is_remote_runtime_principal(&client.client_name);
-        if remote {
-            let lease_id = p
-                .lease_id
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| IpcError::Remote {
-                    code: app_error::INVALID_PARAMS,
-                    message: "session.terminate requires lease_id for remote principals".into(),
-                })?;
-            let epoch = p.controller_epoch.ok_or_else(|| IpcError::Remote {
-                code: app_error::INVALID_PARAMS,
-                message: "session.terminate requires controller_epoch for remote principals".into(),
-            })?;
-            self.sessions
-                .authorize_controller_lease(&id, &client.client_name, lease_id, epoch, now)
-                .map_err(session_err)?;
-        } else {
-            self.require_controller(&id, &client.client_name, now)?;
-        }
-        // P0-A fail-closed fencing: an unresolved sidecar transition record
-        // for this session means a claim/detach/give/close/terminate intent
-        // is ambiguous. Terminating must not race that ambiguity — only the
-        // supervisor replay path may mutate the session's terminal state.
-        self.fence_ambiguous_transition(&id)?;
-        let _ = self.drain_live_output_into_session(&id);
-        let snapshot = self.sessions.clone();
-        let mut preview = self.sessions.clone();
-        let active = self
-            .sessions
-            .get(&id)
-            .map_err(session_err)?
-            .controller
-            .clone()
-            .ok_or_else(|| IpcError::Remote {
-                code: app_error::CONFLICT,
-                message: "session has no active controller".into(),
-            })?;
-        preview.terminate(&id).map_err(session_err)?;
-        // The durable exact-once marker is reserved only after every local
-        // preflight passed; any later error deliberately leaves it in place
-        // (fail-closed: a retry must not re-apply an uncertain sidecar
-        // termination). Every success path below stores the completed receipt.
-        let operation_id = self
-            .active_remote_operation_id
-            .clone()
-            .unwrap_or_else(|| Self::new_id("op_"));
-        self.begin_idempotent(journal_key.as_ref(), &operation_id)?;
-        if let Some(old_binding) = self
-            .sessions
-            .get(&id)
-            .map_err(session_err)?
-            .sidecar_host
-            .clone()
-        {
-            let transition_id = format!(
-                "terminate:{}:{}:{}",
-                id,
-                p.lease_id.as_deref().unwrap_or(&active.lease_id),
-                p.controller_epoch.unwrap_or(active.epoch),
-            );
-            let binding = self.verified_sidecar_binding_from(&id, &old_binding)?;
-            if self.ensure_remote_supervisor().await.is_err() {
-                self.reconcile_terminal_after_supervisor_failure(&id, TransitionKind::Terminate)?;
-                let reconciled = json!({
-                    "terminated": 1,
-                    "reconciled": true,
-                    "session_id": id,
-                    "workspace_id": bound_ws,
-                    // Additive exact-once marker (ADR 0010 §1b).
-                    "operation_id": operation_id,
-                });
-                return self.store_session_mutation_receipt(
-                    journal_key.as_ref(),
-                    &operation_id,
-                    reconciled,
-                );
-            }
-            // Interrupted-open recovery may have acknowledged termination and
-            // closed this row while reconnecting the supervisor. Complete the
-            // requested removal locally instead of sending a different
-            // transition id to the existing termination receipt.
-            match self.sessions.get(&id) {
-                Ok(current) if current.sidecar_host.is_none() => {
-                    let recovered_snapshot = self.sessions.clone();
-                    self.sessions.terminate(&id).map_err(session_err)?;
-                    self.commit_sessions(recovered_snapshot)?;
-                    let reconciled = json!({
-                        "terminated": 1,
-                        "reconciled": true,
-                        "session_id": id,
-                        "workspace_id": bound_ws,
-                        // Additive exact-once marker (ADR 0010 §1b).
-                        "operation_id": operation_id,
-                    });
-                    return self.store_session_mutation_receipt(
-                        journal_key.as_ref(),
-                        &operation_id,
-                        reconciled,
-                    );
-                }
-                Err(ownmesh_session::SessionError::NotFound) => {
-                    let reconciled = json!({
-                        "terminated": 1,
-                        "reconciled": true,
-                        "session_id": id,
-                        "workspace_id": bound_ws,
-                        // Additive exact-once marker (ADR 0010 §1b).
-                        "operation_id": operation_id,
-                    });
-                    return self.store_session_mutation_receipt(
-                        journal_key.as_ref(),
-                        &operation_id,
-                        reconciled,
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => return Err(session_err(error)),
-            }
-            let record = TransitionRecord {
-                transition_id: transition_id.clone(),
-                kind: TransitionKind::Terminate,
-                phase: TransitionPhase::Intent,
-                session_id: id.clone(),
-                device_id: old_binding.device_id.clone(),
-                workspace_id: bound_ws.clone(),
-                authenticated_principal: client.client_name.clone(),
-                old_binding: old_binding.clone(),
-                target: TransitionTarget {
-                    principal: client.client_name.clone(),
-                    controller_epoch: active.epoch,
-                    binding_expires_unix: active.expires_unix,
-                    controller_attached: true,
-                    lease_id: Some(active.lease_id.clone()),
-                    terminal: true,
-                },
-                new_binding: None,
-                created_unix: now,
-                expires_unix: old_binding.host_expires_unix,
-            };
-            self.transition_journal
-                .begin(record)
-                .map_err(|e| IpcError::Remote {
-                    code: app_error::INTERNAL,
-                    message: format!("begin sidecar terminate journal: {e}"),
-                })?;
-            let proxy = self.supervisor.as_ref().ok_or_else(|| IpcError::Remote {
-                code: app_error::CONFLICT,
-                message: "sidecar unavailable after bootstrap".into(),
-            })?;
-            proxy
-                .terminate(&binding, transition_id.clone())
-                .await
-                .map_err(|e| IpcError::Remote {
-                    code: app_error::CONFLICT,
-                    message: format!("sidecar terminate failed: {e}"),
-                })?;
-            self.transition_journal
-                .mark_terminal_applied(&transition_id)
-                .map_err(|e| IpcError::Remote {
-                    code: app_error::INTERNAL,
-                    message: format!("mark sidecar terminate journal: {e}"),
-                })?;
-            // `SessionManager::terminate` removes the entry, which is the
-            // durable binding clear. Do not mutate the already-removed
-            // preview entry here: doing so turns an otherwise successful
-            // exact sidecar tombstone into a spurious `session not found`.
-            self.sessions = preview;
-            self.commit_sessions(snapshot)?;
-            self.transition_journal
-                .clear(&transition_id)
-                .map_err(|e| IpcError::Remote {
-                    code: app_error::INTERNAL,
-                    message: format!("clear sidecar terminate journal: {e}"),
-                })?;
-        } else {
-            self.sessions = preview;
-            self.commit_sessions(snapshot)?;
-            self.stop_live_host(&id);
-        }
-        let body = json!({
-            "terminated": 1,
-            "session_id": id,
-            "workspace_id": bound_ws,
-            // Additive exact-once marker (ADR 0010 §1b).
-            "operation_id": operation_id,
-        });
-        self.store_session_mutation_receipt(journal_key.as_ref(), &operation_id, body)
-    }
-
     pub(super) async fn handle_session_replay(
         &mut self,
         params: Option<Value>,
@@ -2730,22 +2454,15 @@ install it or use an explicit path. {}",
                 .finalize_input_seq(&p.id, seq)
                 .map_err(session_err)?;
         }
-        let receipt = if p.data.len() <= 64 {
-            format!("[stdin-accepted] {}", p.data.replace('\n', "\\n"))
-        } else {
-            format!("[stdin-accepted] <{} bytes>", p.data.len())
-        };
-        let chunk = self
-            .sessions
-            .push_output(&p.id, receipt, SessionStreamKind::System)
-            .map_err(session_err)?;
+        // Stdin may carry passwords: record only its length and sequence, and
+        // keep the replay ring for PTY output.
+        tracing::debug!(session_id = %p.id, bytes = p.data.len(), input_seq = ?applied_seq, "session stdin accepted");
         self.commit_sessions(snapshot)?;
         let drained = self.drain_live_output_into_session(&p.id)?;
         let _ = replayed;
         Ok(json!({
             "accepted": true,
             "replayed": false,
-            "chunk": chunk,
             "bytes": p.data.len(),
             "live_pty": true,
             "live_drained_bytes": drained,
