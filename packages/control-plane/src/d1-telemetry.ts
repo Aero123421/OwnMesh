@@ -159,10 +159,50 @@ function percentile(sorted: number[], p: number): number {
   return sorted[rank] ?? 0;
 }
 
+/**
+ * Isolate-wide D1 write meter for quota tiers (#375). Every recorder feeds it,
+ * so the count spans all stores in this isolate. It resets at UTC midnight
+ * (the D1 daily-budget reset) and is a lower bound on account usage: other
+ * isolates write too, so it can only under-report, never over-report.
+ */
+export class D1WriteMeter {
+  private day = "";
+  private rowsWritten = 0;
+  private quotaErrorAtMs: number | null = null;
+
+  private roll(nowMs: number): void {
+    const day = new Date(nowMs).toISOString().slice(0, 10);
+    if (day === this.day) return;
+    this.day = day;
+    this.rowsWritten = 0;
+    this.quotaErrorAtMs = null;
+  }
+
+  observe(outcome: Pick<D1StatementOutcome, "ok" | "rowsWritten" | "errorCategory">, nowMs = Date.now()): void {
+    this.roll(nowMs);
+    if (outcome.ok) this.rowsWritten += toNonNegativeInt(outcome.rowsWritten);
+    else if (outcome.errorCategory === "quota_exceeded") this.quotaErrorAtMs = nowMs;
+  }
+
+  read(nowMs = Date.now()): { rows_written_today: number; quota_error_at_ms: number | null } {
+    this.roll(nowMs);
+    return { rows_written_today: this.rowsWritten, quota_error_at_ms: this.quotaErrorAtMs };
+  }
+
+  reset(): void {
+    this.day = "";
+    this.rowsWritten = 0;
+    this.quotaErrorAtMs = null;
+  }
+}
+
+export const isolateD1WriteMeter = new D1WriteMeter();
+
 export class D1TelemetryRecorder {
   private readonly buckets = new Map<D1Fingerprint, FingerprintBucket>();
 
   record(outcome: D1StatementOutcome): void {
+    isolateD1WriteMeter.observe(outcome);
     let bucket = this.buckets.get(outcome.fingerprint);
     if (!bucket) {
       bucket = {

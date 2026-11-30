@@ -61,6 +61,7 @@ export const ja: AuthMessages = {
     "ownmesh.exec": "ローカルデバイスポリシーが許可したコマンドを実行します。",
     "ownmesh.session": "許可された対話セッションを開いて操作します。",
     "ownmesh.device": "この環境に登録されたデバイスを検出して指定します。",
+    "ownmesh.admin": "MCP v2 経由のデバイス管理（ポリシー、グラント、デーモンのロック解除）。明示的な許可が必要です。",
     offline_access: "ローテーションする更新トークンで接続を維持します。",
     unknown: "この OAuth クライアントが要求するアクセスです。",
   },
