@@ -10,7 +10,7 @@
  */
 import type { SqlDatabase, SqlStatement } from "./store.ts";
 
-/** Cheap structural readiness of required tables/columns/indexes (0002–0020). */
+/** Cheap structural readiness of required tables/columns/indexes (0002–0027). */
 export type SchemaReadiness = {
   schema_ready: boolean;
   checks: {
@@ -60,6 +60,11 @@ export type SchemaReadiness = {
     /** 0026 outbound approval webhook targets (#389) + MCP v2 session taint (#368) */
     notification_targets: boolean;
     mcp_session_taint: boolean;
+    /** 0027 SRE/DR: containment tombstones, lockdown mirror, audit checkpoints, device token bindings */
+    device_containment: boolean;
+    lockdown_state: boolean;
+    audit_chain_checkpoints: boolean;
+    device_token_bindings: boolean;
   };
 };
 
@@ -377,6 +382,24 @@ export const SCHEMA_READINESS_OBJECTS: Record<
     table: "mcp_session_taint",
     columns: ["session_key", "principal_id", "reason", "tainted_at", "expires_at"],
     indexes: ["idx_mcp_session_taint_expires"],
+  },
+  /** 0027 stolen-device containment (#374) + lockdown mirror and audit checkpoints (#375). */
+  device_containment: {
+    table: "device_containment",
+    columns: ["device_id", "tenant_id", "mode", "contained_at_ms", "tombstone_sig", "wipe_acked_at_ms", "reason"],
+    indexes: ["idx_device_containment_tenant"],
+  },
+  lockdown_state: {
+    table: "lockdown_state",
+    columns: ["id", "epoch", "active", "reason", "triggered_by", "triggered_at_ms", "expires_at_ms"],
+  },
+  audit_chain_checkpoints: {
+    table: "audit_chain_checkpoints",
+    columns: ["seq", "prev_hash", "entry_hash", "manifest_sig", "entry_count", "created_at_ms", "r2_key"],
+  },
+  device_token_bindings: {
+    table: "device_token_bindings",
+    columns: ["device_id", "refresh_family", "created_at"],
   },
 };
 

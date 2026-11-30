@@ -46,7 +46,7 @@ import { serveAsset } from "./auth-assets.ts";
 import { unavailablePage } from "./auth-ui.ts";
 import { DeviceRoom } from "./device-room.ts";
 import { isRetryableStorageError } from "./d1-errors.ts";
-import { checkBudget } from "./quota-guard.ts";
+import { checkBudget, peekBudget } from "./quota-guard.ts";
 import { approvalCommitmentForIds, handleChatGptConnector, ownerLoginRedirect, ownerPresenceRedirect, parseApprovalSelection } from "./owner-auth.ts";
 import { routeOwner } from "./owner-routes.ts";
 import {
@@ -58,6 +58,8 @@ import {
   type PresenceBinding,
 } from "./owner-session.ts";
 import { servePwa } from "./pwa.ts";
+import { lockdownGate, registerLockdownRoom, routeSre, type SreEnv } from "./sre-routes.ts";
+import { containedWsResponse } from "./device-containment.ts";
 import { MCP_PATHS, serveMcp } from "./mcp-route.ts";
 import { approvalTopic } from "./web-push.ts";
 import {
@@ -80,7 +82,7 @@ import {
   UnsupportedMediaTypeError,
 } from "./util.ts";
 
-export interface Env {
+export interface Env extends SreEnv {
   DB?: D1Database;
   DEVICE_ROOM?: DurableObjectNamespace;
   TRANSFER_ROOM?: DurableObjectNamespace;
@@ -206,6 +208,8 @@ async function enforceRateLimit(
 
 export { DeviceRoom, TransferRoom, MCP_TOOLS };
 export { OperationRoom } from "./device-room.ts";
+export { LockdownCoordinatorDO } from "./lockdown-coordinator.ts";
+export { AuditLedgerDO } from "./audit-ledger.ts";
 export type { ControlPlaneStore };
 
 /** Optional injected store for unit tests (avoids global mutable singleton). */
@@ -644,10 +648,9 @@ async function handleFetch(
         const store = storeFor(env);
         const readiness = await schemaReadinessFor(env, store);
         const storage = env.DB ? "d1" : store.kind;
-        // Issue #224 (P4): write-budget awareness. A schema-readable store
-        // whose writes are quota-exhausted must not report ready: OAuth and
-        // MCP both need durable writes to serve traffic.
-        const budget = await checkBudget(store, env);
+        // Issue #224 (P4) / #375: write-budget awareness without a write. The
+        // state comes from write-path probes and the passive quota tier only.
+        const budget = peekBudget(store, env);
         const authWriteReady = budget.mode !== "auth_only";
         // Browser OAuth must be usable before the instance is declared ready.
         const ready =
@@ -702,6 +705,10 @@ async function handleFetch(
     if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
       return json(protectedResourceMetadata(`${issuer}/mcp`, issuer));
     }
+
+    // #374/#375: SRE admin + containment routes (break-glass never builds a store), then the kill-switch gate.
+    const sre = await routeSre(request, env, url, issuer, () => storeFor(env)) ?? await lockdownGate(env, url);
+    if (sre) return sre;
 
     let store: ControlPlaneStore;
     try {
@@ -925,7 +932,7 @@ async function handleFetch(
       if (!originAllowed(request, env, issuer)) return json({ error: "origin_not_allowed" }, { status: 403 });
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
       const device = await store.getDevice(deviceId);
-      if (!device || device.revoked || device.status !== "active") return json({ error: "device_not_active" }, { status: 403 });
+      if (!device || device.revoked || device.status !== "active") return (device?.revoked && await containedWsResponse(env, deviceId)) || json({ error: "device_not_active" }, { status: 403 });
       if (role === "agent") {
         const credential = token ? await store.getDeviceCredential(token) : null;
         if (!credential || credential.device_id !== deviceId || credential.tenant_id !== device.tenant_id || credential.principal_id !== device.principal_id) {
@@ -958,6 +965,7 @@ async function handleFetch(
           { status: 426 },
         );
       }
+      if (!(await registerLockdownRoom(env, deviceId))) return json({ error: "lockdown_coordinator_unavailable" }, { status: 503 });
       const id = env.DEVICE_ROOM.idFromName(deviceId);
       const stub = env.DEVICE_ROOM.get(id);
       const doUrl = new URL(request.url);

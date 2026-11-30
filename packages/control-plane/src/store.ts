@@ -966,6 +966,8 @@ export interface ControlPlaneStore {
     },
   ): Promise<DeviceRecord | null>;
   revokeDevice(id: string, principalId: string): Promise<boolean>;
+  /** #374: record the refresh family whose bearer enrolled this device (revoked on containment). */
+  bindDeviceTokenFamily(deviceId: string, refreshFamily: string): Promise<void>;
   activateDeviceWithChallenge(deviceId: string, challengeId: string): Promise<boolean>;
   activateDeviceAndIssueCredential(deviceId: string, challengeId: string, ttlMs?: number): Promise<{ token: string; expires_at: number } | null>;
   issueDeviceCredential(device: DeviceRecord, ttlMs?: number): Promise<{ token: string; expires_at: number }>;
@@ -1866,6 +1868,13 @@ export class MemoryStore implements ControlPlaneStore {
     this.devices.set(id, d);
     for (const rec of this.deviceCredentials.values()) if (rec.device_id === id) rec.revoked = true;
     return true;
+  }
+  /** Memory twin of device_token_bindings (containment itself is D1-only). */
+  deviceTokenFamilies = new Map<string, Set<string>>();
+  async bindDeviceTokenFamily(deviceId: string, refreshFamily: string): Promise<void> {
+    const families = this.deviceTokenFamilies.get(deviceId) ?? new Set<string>();
+    families.add(refreshFamily);
+    this.deviceTokenFamilies.set(deviceId, families);
   }
   async activateDeviceWithChallenge(deviceId: string, challengeId: string): Promise<boolean> {
     const d = this.devices.get(deviceId);
@@ -4288,6 +4297,12 @@ export class SqlStore implements ControlPlaneStore {
       .run();
     if (sqlChanges(updated) !== 1) return null;
     return this.getDevice(id);
+  }
+
+  async bindDeviceTokenFamily(deviceId: string, refreshFamily: string): Promise<void> {
+    await this.db.prepare(
+      `INSERT OR IGNORE INTO device_token_bindings (device_id, refresh_family, created_at) VALUES (?, ?, ?)`,
+    ).bind(deviceId, refreshFamily, nowIso()).run();
   }
 
   async revokeDevice(id: string, principalId: string): Promise<boolean> {

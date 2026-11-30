@@ -34,6 +34,8 @@
     "MCP_MAX_TIMEOUT_MS": "300000"
     // SESSION_SECRET and the one-time passkey bootstrap hash OWNER_TOKEN_HASH
     // must be provided via Wrangler secrets.
+    // Optional: OWNMESH_BREAK_GLASS_PUBKEY (hex Ed25519 public key of an offline
+    // break-glass key) and OWNMESH_D1_DAILY_WRITE_ROWS (quota tier budget).
     // AUTH_PROVIDER is optional when built-in single-owner auth is configured.
   },
   "d1_databases": [
@@ -81,6 +83,16 @@
         // Issue #224 plan F (P2): tenant-sharded durable operation authority.
         "name": "OPERATION_ROOM",
         "class_name": "OperationRoom"
+      },
+      {
+        // #375: global kill-switch authority (works while D1 is down).
+        "name": "LOCKDOWN_COORDINATOR",
+        "class_name": "LockdownCoordinatorDO"
+      },
+      {
+        // #375: tamper-evident, hash-chained security audit ledger.
+        "name": "AUDIT_LEDGER",
+        "class_name": "AuditLedgerDO"
       }
     ]
   },
@@ -99,6 +111,11 @@
       // Tenant-sharded operation log storage (Issue #224 plan F P2).
       "tag": "v3",
       "new_sqlite_classes": ["OperationRoom"]
+    },
+    {
+      // #375 SRE/DR: lockdown coordinator + audit ledger.
+      "tag": "v4",
+      "new_sqlite_classes": ["LockdownCoordinatorDO", "AuditLedgerDO"]
     }
   ],
   // Issue #224 (P1/P4): scheduled retention drain so request traffic stops

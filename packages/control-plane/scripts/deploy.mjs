@@ -1,6 +1,37 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  botFightGuidance,
+  classifyMcpProbe,
+  deploySecrets,
+  issuerFromDeployOutput,
+  parseDeployArgs,
+  parseSecretsFile,
+  wranglerDeployArgs,
+} from "./deploy-lib.mjs";
+
+const USAGE = `Usage: pnpm run deploy:guided [--domain <host>] [--secrets-file <path>]
+
+  --domain <host>        Serve on a Workers Custom Domain (e.g. mesh.example.com) from day 0.
+                         OAUTH_ISSUER is pinned to https://<host> so passkeys (WebAuthn rpID)
+                         never change later. The zone must be in this Cloudflare account.
+  --secrets-file <path>  JSON or .env secrets uploaded atomically with this version.
+`;
+
+let options;
+try {
+  options = parseDeployArgs(process.argv.slice(2));
+} catch (error) {
+  process.stderr.write(`${error.message}\n\n${USAGE}`);
+  process.exit(2);
+}
+if (options.help) {
+  process.stdout.write(USAGE);
+  process.exit(0);
+}
 
 const pnpmScript = process.env.npm_execpath;
 const command = pnpmScript ? process.execPath : process.platform === "win32" ? "pnpm.cmd" : "pnpm";
@@ -63,13 +94,45 @@ if (matches.length === 0) {
 process.stdout.write("Applying database migrations...\n");
 wrangler(["d1", "migrations", "apply", "DB", "--remote"]);
 
-process.stdout.write("Deploying Worker and Durable Objects...\n");
-const deployOutput = wrangler(["deploy"], { capture: true, combined: true });
+process.stdout.write(options.domain
+  ? `Deploying Worker and Durable Objects to https://${options.domain} ...\n`
+  : "Deploying Worker and Durable Objects...\n");
+let secrets;
+try {
+  const userSecrets = options.secretsFile
+    ? parseSecretsFile(readFileSync(options.secretsFile, "utf8"), options.secretsFile)
+    : undefined;
+  secrets = deploySecrets(userSecrets, options.domain);
+} catch (error) {
+  process.stderr.write(`${error.message}\n`);
+  process.exit(2);
+}
+// Secrets ride with the version in one upload (no window where the new code
+// runs without them). The temporary file is private and always removed.
+const secretsDir = Object.keys(secrets).length > 0 ? mkdtempSync(join(tmpdir(), "ownmesh-deploy-")) : undefined;
+const removeSecrets = () => {
+  if (secretsDir) rmSync(secretsDir, { recursive: true, force: true });
+};
+// wrangler() exits the process on failure, which skips `finally`; the exit hook still runs.
+process.on("exit", removeSecrets);
+let deployOutput;
+try {
+  let secretsPath;
+  if (secretsDir) {
+    secretsPath = join(secretsDir, "secrets.json");
+    writeFileSync(secretsPath, JSON.stringify(secrets), { mode: 0o600 });
+    chmodSync(secretsPath, 0o600);
+  }
+  deployOutput = wrangler(wranglerDeployArgs({ domain: options.domain, secretsPath }), { capture: true, combined: true });
+} finally {
+  removeSecrets();
+}
 process.stdout.write(deployOutput);
-const issuer = deployOutput.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.workers\.dev/i)?.[0];
+const issuer = issuerFromDeployOutput(deployOutput, options.domain);
 if (!issuer) {
-  process.stderr.write("Deployment succeeded, but its workers.dev URL was not found in Wrangler output.\n");
-  process.stderr.write("Run `pnpm run owner:init` after setting OWNMESH_ISSUER to the deployed origin.\n");
+  process.stderr.write("Deployment succeeded, but no workers.dev URL was found in Wrangler output.\n");
+  process.stderr.write("If workers.dev is disabled, redeploy with --domain <your-host> (a zone in this account),\n");
+  process.stderr.write("or run `pnpm run owner:init` with OWNMESH_ISSUER set to the deployed origin.\n");
   process.exit(1);
 }
 
@@ -93,6 +156,7 @@ if (ownerInit.status !== 0) process.exit(ownerInit.status || 1);
 process.stdout.write("Verifying the deployed build...\n");
 const expected = await verifyDeployedBuild(issuer);
 if (!expected) process.exit(1);
+if (!(await postflight(issuer))) process.exit(1);
 
 process.stdout.write(`\nLiveness check:    ${issuer}/health\n`);
 process.stdout.write(`Readiness check:   ${issuer}/health/ready\n`);
@@ -175,6 +239,53 @@ async function verifyDeployedBuild(origin) {
       "Compare that revision against the client's loaded catalog when tools look stale.\n",
   );
   return true;
+}
+
+/**
+ * #369 postflight: the instance must be ready (`/health/ready` is read-only),
+ * and an anonymous MCP client must reach the Worker (401 Bearer challenge),
+ * not a Cloudflare Bot Fight Mode block (403 / Error 1010) or a challenge.
+ */
+async function postflight(origin) {
+  let ok = true;
+  try {
+    const ready = await fetch(`${origin}/health/ready`, { headers: { accept: "application/json" } });
+    const body = await ready.json().catch(() => ({}));
+    if (ready.status === 200 && body?.status === "ok") {
+      process.stdout.write("Readiness: ok.\n");
+    } else {
+      ok = false;
+      const failing = Object.entries(body?.schema_checks ?? {}).filter(([, pass]) => !pass).map(([name]) => name);
+      process.stderr.write(
+        `Readiness: ${origin}/health/ready answered ${ready.status} (${body?.status ?? "no body"}).\n` +
+          (failing.length ? `Missing schema: ${failing.join(", ")} - run \`pnpm run db:migrations:apply\`.\n` : "") +
+          (body?.session_secret_bound === false ? "SESSION_SECRET is not bound.\n" : "") +
+          (body?.browser_auth_bound === false ? "No browser auth: run `pnpm run owner:init`.\n" : ""),
+      );
+    }
+  } catch (error) {
+    ok = false;
+    process.stderr.write(`Readiness: could not reach ${origin}/health/ready (${error.message}).\n`);
+  }
+  try {
+    const probe = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    const verdict = classifyMcpProbe({ status: probe.status, headers: probe.headers, body: await probe.text() });
+    if (verdict.kind === "ok") {
+      process.stdout.write("Anonymous MCP probe: 401 Bearer challenge (expected).\n");
+    } else if (verdict.kind === "bot_fight_mode" || verdict.kind === "challenge") {
+      ok = false;
+      process.stderr.write(`Anonymous MCP probe was blocked by Cloudflare (${verdict.kind}).\n${botFightGuidance(new URL(origin).host)}\n`);
+    } else {
+      process.stderr.write(`Anonymous MCP probe answered ${verdict.status}; expected 401. Check routes and WAF rules.\n`);
+    }
+  } catch (error) {
+    process.stderr.write(`Anonymous MCP probe failed: ${error.message}\n`);
+  }
+  return ok;
 }
 
 /**

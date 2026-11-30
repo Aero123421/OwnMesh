@@ -1,0 +1,150 @@
+/**
+ * #374/#375 owner fresh-passkey authority, end to end through the Worker with
+ * real WebAuthn ceremonies: containment needs the manage step-up, the owner
+ * can trigger a lockdown, a session that predates the trigger cannot lift it
+ * (or act at all), a fresh sign-in can, and the admin read routes, audit
+ * export, and WS-time room registration all go through the Worker.
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import worker, { __setTestStore } from "./index.ts";
+import { AuditLedgerDO, verifyAuditExport } from "./audit-ledger.ts";
+import { DeviceRoom } from "./device-room.ts";
+import { LockdownCoordinatorDO } from "./lockdown-coordinator.ts";
+import { CookieJar, ISSUER, OWNER_CODE, SESSION_SECRET, SoftAuthenticator, ceremony, ownerEnv, sqliteStore, type Fetch } from "./__tests__/owner-harness.ts";
+import { attachment, installWebSocketGlobals, mockSocket, mockState, seedDevice } from "./__tests__/room-harness.ts";
+import { kvState, namespaceOf } from "./__tests__/sre-harness.ts";
+import type { SqlDatabase, SqlStatement } from "./store.ts";
+import { sha256Hex } from "./util.ts";
+
+const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+
+async function setup() {
+  installWebSocketGlobals();
+  const { store } = sqliteStore();
+  const adapter = (store as unknown as { db: SqlDatabase }).db;
+  await store.ensureBootstrap();
+  const rooms = new Map<string, DeviceRoom>();
+  const roomFor = (name: string) => {
+    let room = rooms.get(name);
+    if (!room) {
+      room = new DeviceRoom(mockState(), { DB: adapter as unknown as D1Database, SESSION_SECRET, OAUTH_ISSUER: ISSUER });
+      rooms.set(name, room);
+    }
+    return room;
+  };
+  let coordinatorD1Down = false;
+  const coordinatorDb: SqlDatabase = {
+    prepare(query: string): SqlStatement {
+      if (coordinatorD1Down) throw new Error("D1_ERROR: database unavailable");
+      return adapter.prepare(query);
+    },
+    async batch<T>(statements: SqlStatement[]): Promise<T[]> {
+      if (coordinatorD1Down) throw new Error("D1_ERROR: database unavailable");
+      return adapter.batch!(statements) as Promise<T[]>;
+    },
+  };
+  const deviceRoom = namespaceOf(roomFor);
+  const ledger = new AuditLedgerDO(kvState(), { SESSION_SECRET });
+  const auditNs = namespaceOf(() => ledger);
+  const coordinatorState = kvState();
+  const coordinator = new LockdownCoordinatorDO(coordinatorState, { SESSION_SECRET, DEVICE_ROOM: deviceRoom, AUDIT_LEDGER: auditNs, DB: coordinatorDb });
+  const env = await ownerEnv({ DB: adapter, DEVICE_ROOM: deviceRoom, AUDIT_LEDGER: auditNs, LOCKDOWN_COORDINATOR: namespaceOf(() => coordinator) });
+  __setTestStore(store);
+  const fetcher: Fetch = (request) => worker.fetch(request, env as never, ctx);
+  return { store, roomFor, fetcher, coordinatorState, setCoordinatorD1Down: (down: boolean) => { coordinatorD1Down = down; } };
+}
+
+function post(fetcher: Fetch, jar: CookieJar, path: string, body: unknown): Promise<Response> {
+  return fetcher(new Request(`${ISSUER}${path}`, {
+    method: "POST", headers: { origin: ISSUER, "content-type": "application/json", cookie: jar.header() }, body: JSON.stringify(body),
+  }));
+}
+
+function get(fetcher: Fetch, jar: CookieJar, path: string): Promise<Response> {
+  return fetcher(new Request(`${ISSUER}${path}`, { headers: { cookie: jar.header() } }));
+}
+
+async function stepUp(fetcher: Fetch, jar: CookieJar, authenticator: SoftAuthenticator): Promise<void> {
+  const verified = await ceremony(fetcher, jar, authenticator, "/auth/passkey/manage/step-up", "authenticate");
+  assert.equal(verified.status, 200, await verified.clone().text());
+}
+
+test("owner fresh passkey governs containment and lockdown; a pre-trigger session cannot lift", async () => {
+  const f = await setup();
+  try {
+    const authenticator = await SoftAuthenticator.create();
+    const jar = new CookieJar();
+    const registered = await ceremony(f.fetcher, jar, authenticator, "/auth/passkey/register", "register", { owner_code: OWNER_CODE, return_to: "/settings/passkeys" });
+    assert.equal(registered.status, 200);
+    const admin = await f.store.issueTokens("client_ownmesh_cli", "prin_dev", "ownmesh.read ownmesh.admin");
+
+    // A room registers with the coordinator when the Worker accepts its WS upgrade.
+    const seededLive = await seedDevice(f.store, "dev_live_000001");
+    try {
+      await f.fetcher(new Request(`${ISSUER}/v1/devices/dev_live_000001/ws`, {
+        headers: { upgrade: "websocket", authorization: `Bearer ${seededLive.agentToken}`, origin: ISSUER },
+      }));
+    } catch {
+      /* node:undici cannot represent the 101 the room answers; registration already happened */
+    }
+    assert.equal(typeof f.coordinatorState.data.get("room:dev_live_000001"), "number");
+    const liveRoom = f.roomFor("dev_live_000001");
+    const live = mockSocket(attachment("agent", "dev_live_000001", "ags_live", await sha256Hex(seededLive.agentToken)));
+    liveRoom.wsSessions.set(live as unknown as WebSocket, "ags_live");
+    liveRoom.router.registerSession(live.attachment!);
+
+    // Containment: a session without the manage step-up is refused; with it, the device is contained.
+    await seedDevice(f.store, "dev_owner_00001");
+    const unfresh = await post(f.fetcher, jar, "/v1/devices/dev_owner_00001/contain", { mode: "revoke" });
+    assert.equal(unfresh.status, 403);
+    assert.equal(((await unfresh.json()) as { error: string }).error, "fresh_passkey_required");
+    await stepUp(f.fetcher, jar, authenticator);
+    const contained = await post(f.fetcher, jar, "/v1/devices/dev_owner_00001/contain", { mode: "revoke" });
+    assert.equal(contained.status, 200);
+    assert.equal((await f.store.getDevice("dev_owner_00001"))!.revoked, true);
+
+    // Admin read routes through the Worker.
+    const status = (await (await get(f.fetcher, jar, "/v2/admin/lockdown")).json()) as { bound: boolean; active: boolean };
+    assert.deepEqual([status.bound, status.active], [true, false]);
+
+    // Owner lockdown while the coordinator cannot reach D1: revocation stays pending.
+    f.setCoordinatorD1Down(true);
+    const locked = await post(f.fetcher, jar, "/v2/admin/lockdown", { reason: "owner drill" });
+    assert.equal(locked.status, 200);
+    const lockBody = (await locked.json()) as { lockdown: { triggered_by: string; revocation_pending: boolean }; fanout: { sockets_closed: number } };
+    assert.deepEqual([lockBody.lockdown.triggered_by, lockBody.lockdown.revocation_pending], ["owner", true]);
+    assert.ok(lockBody.fanout.sockets_closed >= 1);
+    assert.deepEqual(live.closed, { code: 4008, reason: "lockdown" }, "the WS-registered room was reached");
+
+    // Pre-trigger credentials cannot act during the lockdown.
+    const bearer = await f.fetcher(new Request(`${ISSUER}/v2/admin/metrics`, { headers: { authorization: `Bearer ${admin.access_token}` } }));
+    assert.equal(((await bearer.json()) as { error: string }).error, "lockdown_active");
+    const staleLift = await post(f.fetcher, jar, "/v2/admin/lockdown/lift", {});
+    assert.equal(staleLift.status, 403);
+    assert.equal(((await staleLift.json()) as { error: string }).error, "session_predates_lockdown");
+    const staleContain = await post(f.fetcher, jar, "/v1/devices/dev_live_000001/contain", { mode: "wipe" });
+    assert.equal(((await staleContain.json()) as { error: string }).error, "session_predates_lockdown");
+
+    // A fresh sign-in (owner routes stay open during lockdown) can read, export, and lift.
+    const freshJar = new CookieJar();
+    const signedIn = await ceremony(f.fetcher, freshJar, authenticator, "/auth/passkey", "authenticate", { return_to: "/settings/passkeys" });
+    assert.equal(signedIn.status, 200);
+    await stepUp(f.fetcher, freshJar, authenticator);
+    const exported = await get(f.fetcher, freshJar, "/v2/admin/audit/export");
+    assert.equal(exported.status, 200);
+    const verdict = await verifyAuditExport(SESSION_SECRET, await exported.text());
+    assert.deepEqual(verdict.ok && verdict.entries.map((e) => e.kind), ["device.contained", "lockdown.triggered"]);
+    const pending = await post(f.fetcher, freshJar, "/v2/admin/lockdown/lift", {});
+    assert.equal(pending.status, 409, "lift waits for the pre-trigger revocation");
+    f.setCoordinatorD1Down(false);
+    const lifted = await post(f.fetcher, freshJar, "/v2/admin/lockdown/lift", {});
+    assert.equal(lifted.status, 200);
+    assert.equal(await f.store.getAccess(admin.access_token), null, "pre-lockdown bearer revoked before lift");
+    assert.equal((await get(f.fetcher, jar, "/v2/admin/lockdown")).status, 401, "pre-lockdown owner session revoked before lift");
+    const after = (await (await get(f.fetcher, freshJar, "/v2/admin/lockdown")).json()) as { active: boolean };
+    assert.equal(after.active, false);
+  } finally {
+    __setTestStore(null);
+  }
+});
