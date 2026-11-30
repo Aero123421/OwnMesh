@@ -14,6 +14,7 @@
 )]
 
 mod error;
+mod file_io;
 mod paths;
 mod schema;
 mod store;

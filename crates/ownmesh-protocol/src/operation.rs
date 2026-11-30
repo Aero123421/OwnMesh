@@ -1,25 +1,16 @@
 //! Versioned operation payload contract carried by device protocol envelopes.
 
+use crate::envelope::{check_frame, MAX_SAFE_JSON_INTEGER};
 use crate::Envelope;
-use ownmesh_domain::{DomainError, ErrorCode, OperationId, WorkspaceId};
+use ownmesh_domain::{
+    DeviceId, DomainError, ErrorCode, Expiry, MessageId, OperationId, Timestamp, WorkspaceId,
+};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Independent version identifier for operation payloads.
 pub const OPERATION_CONTRACT_V1: &str = "ownmesh.operation/1.0";
-
-const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
-const OPERATION_ENVELOPE_KEYS: &[&str] = &[
-    "protocol",
-    "message_id",
-    "type",
-    "device_id",
-    "correlation_id",
-    "seq",
-    "sent_at",
-    "expires_at",
-    "payload",
-];
 
 /// Operation payload contract version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +332,63 @@ fn validate_result(payload: &OperationResultPayload) -> Result<(), DomainError> 
     Ok(())
 }
 
+/// Outer envelope as it appears on the wire for operation messages.
+///
+/// Unlike [`Envelope`], serde itself rejects unknown outer fields and an
+/// explicit `expires_at: null`, and still rejects duplicate outer keys, so one
+/// pass over the bytes enforces the strict operation contract. Converting to
+/// [`Envelope`] constructs every field, so adding one to `Envelope` fails to
+/// compile until this struct carries it too.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperationEnvelopeWire {
+    protocol: String,
+    message_id: MessageId,
+    #[serde(rename = "type")]
+    message_type: String,
+    device_id: DeviceId,
+    #[serde(default)]
+    correlation_id: Option<String>,
+    seq: u64,
+    sent_at: Timestamp,
+    #[serde(default, deserialize_with = "deserialize_present_expiry")]
+    expires_at: Option<Expiry>,
+    payload: Value,
+}
+
+/// Runs only when the key is present, so an explicit `null` is an error.
+fn deserialize_present_expiry<'de, D>(deserializer: D) -> Result<Option<Expiry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Expiry::deserialize(deserializer).map(Some)
+}
+
+impl From<OperationEnvelopeWire> for Envelope {
+    fn from(wire: OperationEnvelopeWire) -> Self {
+        Self {
+            protocol: wire.protocol,
+            message_id: wire.message_id,
+            message_type: wire.message_type,
+            device_id: wire.device_id,
+            correlation_id: wire.correlation_id,
+            seq: wire.seq,
+            sent_at: wire.sent_at,
+            expires_at: wire.expires_at,
+            payload: wire.payload,
+        }
+    }
+}
+
+fn typed_payload<T: DeserializeOwned>(payload: &Value) -> Result<T, DomainError> {
+    T::deserialize(payload).map_err(|error| {
+        DomainError::new(
+            ErrorCode::BadEnvelope,
+            format!("invalid operation payload: {error}"),
+        )
+    })
+}
+
 /// A device envelope whose operation payload has been parsed and validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperationEnvelope {
@@ -350,35 +398,20 @@ pub struct OperationEnvelope {
 
 impl OperationEnvelope {
     /// Parse and validate a typed operation envelope.
+    ///
+    /// The bytes are parsed once. The typed payload is read from the envelope's
+    /// own `payload` value by reference, so only `Value`-typed leaves such as
+    /// `arguments` are copied (the result holds both forms).
     pub fn parse_slice(data: &[u8]) -> Result<Self, DomainError> {
-        let envelope = Envelope::parse_slice(data)?;
-        let raw: Value = serde_json::from_slice(data).map_err(|error| {
+        check_frame(data)?;
+        let wire: OperationEnvelopeWire = serde_json::from_slice(data).map_err(|error| {
             DomainError::new(
                 ErrorCode::BadEnvelope,
                 format!("invalid operation envelope JSON: {error}"),
             )
         })?;
-        let object = raw.as_object().ok_or_else(|| {
-            DomainError::new(
-                ErrorCode::BadEnvelope,
-                "operation envelope must be a JSON object",
-            )
-        })?;
-        if let Some(unknown) = object
-            .keys()
-            .find(|key| !OPERATION_ENVELOPE_KEYS.contains(&key.as_str()))
-        {
-            return Err(DomainError::new(
-                ErrorCode::BadEnvelope,
-                format!("operation envelope contains unknown field '{unknown}'"),
-            ));
-        }
-        if object.get("expires_at").is_some_and(Value::is_null) {
-            return Err(DomainError::new(
-                ErrorCode::BadEnvelope,
-                "operation envelope expires_at must not be null",
-            ));
-        }
+        let envelope = Envelope::from(wire);
+        envelope.validate_structure()?;
         let payload = match envelope.message_type.as_str() {
             "operation.request" => {
                 reject_explicit_nulls(
@@ -386,7 +419,7 @@ impl OperationEnvelope {
                     &["workspace_id"],
                     "operation.request payload",
                 )?;
-                serde_json::from_value(envelope.payload.clone()).map(OperationPayload::Request)
+                typed_payload(&envelope.payload).map(OperationPayload::Request)?
             }
             "operation.progress" => {
                 reject_explicit_nulls(
@@ -394,18 +427,16 @@ impl OperationEnvelope {
                     &["summary", "details"],
                     "operation.progress payload",
                 )?;
-                serde_json::from_value(envelope.payload.clone()).map(OperationPayload::Progress)
+                typed_payload(&envelope.payload).map(OperationPayload::Progress)?
             }
-            "operation.event" => {
-                serde_json::from_value(envelope.payload.clone()).map(OperationPayload::Event)
-            }
+            "operation.event" => typed_payload(&envelope.payload).map(OperationPayload::Event)?,
             "operation.result" => {
                 reject_explicit_nulls(
                     &envelope.payload,
                     &["result", "error"],
                     "operation.result payload",
                 )?;
-                serde_json::from_value(envelope.payload.clone()).map(OperationPayload::Result)
+                typed_payload(&envelope.payload).map(OperationPayload::Result)?
             }
             other => {
                 return Err(DomainError::new(
@@ -413,13 +444,7 @@ impl OperationEnvelope {
                     format!("unsupported operation envelope type '{other}'"),
                 ));
             }
-        }
-        .map_err(|error| {
-            DomainError::new(
-                ErrorCode::BadEnvelope,
-                format!("invalid operation payload: {error}"),
-            )
-        })?;
+        };
 
         let typed = Self { envelope, payload };
         typed.validate_contract()?;
@@ -487,153 +512,5 @@ impl OperationEnvelope {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::SHARED_FIXTURES_DIR;
-    use ownmesh_domain::DeviceId;
-    use std::fs;
-    use std::path::Path;
-
-    #[test]
-    fn operation_contract_constant_matches_wire_enum() {
-        assert_eq!(
-            serde_json::to_value(OperationContract::V1).unwrap(),
-            Value::String(OPERATION_CONTRACT_V1.into())
-        );
-    }
-
-    #[test]
-    fn rejects_mismatched_operation_binding() {
-        let path = Path::new(SHARED_FIXTURES_DIR).join("operation_request_envelope.json");
-        let mut value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        value["correlation_id"] = Value::String("op_different".into());
-        let error =
-            OperationEnvelope::parse_slice(&serde_json::to_vec(&value).unwrap()).unwrap_err();
-        assert_eq!(error.code, ErrorCode::BadEnvelope);
-    }
-
-    #[test]
-    fn rejects_request_without_expiry() {
-        let path = Path::new(SHARED_FIXTURES_DIR).join("operation_request_envelope.json");
-        let mut value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        value.as_object_mut().unwrap().remove("expires_at");
-        let error =
-            OperationEnvelope::parse_slice(&serde_json::to_vec(&value).unwrap()).unwrap_err();
-        assert_eq!(error.code, ErrorCode::BadEnvelope);
-    }
-
-    #[test]
-    fn rejects_unknown_outer_field() {
-        let path = Path::new(SHARED_FIXTURES_DIR).join("operation_request_envelope.json");
-        let mut value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        value["force_allow"] = Value::Bool(true);
-        let error =
-            OperationEnvelope::parse_slice(&serde_json::to_vec(&value).unwrap()).unwrap_err();
-        assert_eq!(error.code, ErrorCode::BadEnvelope);
-    }
-
-    #[test]
-    fn rejects_completed_result_with_error() {
-        let path = Path::new(SHARED_FIXTURES_DIR).join("operation_result_envelope.json");
-        let mut value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        value["payload"]["error"] = serde_json::json!({
-            "code": "OWNMESH_E_INTERNAL",
-            "message": "must not accompany success",
-            "retryable": false
-        });
-        let error =
-            OperationEnvelope::parse_slice(&serde_json::to_vec(&value).unwrap()).unwrap_err();
-        assert_eq!(error.code, ErrorCode::BadEnvelope);
-    }
-
-    #[test]
-    fn rejects_null_expiry_and_unsafe_seq() {
-        let path = Path::new(SHARED_FIXTURES_DIR).join("operation_request_envelope.json");
-        let original: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-
-        let mut null_expiry = original.clone();
-        null_expiry["expires_at"] = Value::Null;
-        assert!(
-            OperationEnvelope::parse_slice(&serde_json::to_vec(&null_expiry).unwrap()).is_err()
-        );
-
-        let mut unsafe_seq = original.clone();
-        unsafe_seq["seq"] = Value::from(MAX_SAFE_JSON_INTEGER + 1);
-        assert!(OperationEnvelope::parse_slice(&serde_json::to_vec(&unsafe_seq).unwrap()).is_err());
-
-        for timestamp in ["2026-02-30T00:00:00Z", "2026-01-01T24:00:00Z"] {
-            let mut invalid = original.clone();
-            invalid["sent_at"] = Value::String(timestamp.into());
-            assert!(
-                OperationEnvelope::parse_slice(&serde_json::to_vec(&invalid).unwrap()).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_explicit_null_optional_payload_fields() {
-        let request_path = Path::new(SHARED_FIXTURES_DIR).join("operation_request_envelope.json");
-        let request: Value =
-            serde_json::from_str(&fs::read_to_string(request_path).unwrap()).unwrap();
-        let mut null_workspace = request;
-        null_workspace["payload"]["workspace_id"] = Value::Null;
-        assert!(
-            OperationEnvelope::parse_slice(&serde_json::to_vec(&null_workspace).unwrap()).is_err()
-        );
-
-        let progress_path = Path::new(SHARED_FIXTURES_DIR).join("operation_progress_envelope.json");
-        let progress: Value =
-            serde_json::from_str(&fs::read_to_string(progress_path).unwrap()).unwrap();
-        for field in ["summary", "details"] {
-            let mut invalid = progress.clone();
-            invalid["payload"][field] = Value::Null;
-            assert!(
-                OperationEnvelope::parse_slice(&serde_json::to_vec(&invalid).unwrap()).is_err()
-            );
-        }
-
-        let result_path = Path::new(SHARED_FIXTURES_DIR).join("operation_result_envelope.json");
-        let result: Value =
-            serde_json::from_str(&fs::read_to_string(result_path).unwrap()).unwrap();
-        for field in ["result", "error"] {
-            let mut invalid = result.clone();
-            invalid["payload"][field] = Value::Null;
-            assert!(
-                OperationEnvelope::parse_slice(&serde_json::to_vec(&invalid).unwrap()).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn preserves_null_error_details_as_intentional_json() {
-        let path = Path::new(SHARED_FIXTURES_DIR).join("operation_result_envelope.json");
-        let mut value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        value["payload"] = serde_json::json!({
-            "operation_contract": OPERATION_CONTRACT_V1,
-            "operation_id": value["correlation_id"],
-            "status": "failed",
-            "error": {
-                "code": "OWNMESH_E_INTERNAL",
-                "message": "failed",
-                "retryable": false,
-                "details": null
-            }
-        });
-        let parsed = OperationEnvelope::parse_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
-        let serialized: Value = serde_json::from_slice(&parsed.to_vec().unwrap()).unwrap();
-        assert!(serialized["payload"]["error"]["details"].is_null());
-    }
-
-    #[test]
-    fn typed_serialization_rechecks_message_type() {
-        let path = Path::new(SHARED_FIXTURES_DIR).join("operation_request_envelope.json");
-        let raw = fs::read_to_string(path).unwrap();
-        let mut typed = OperationEnvelope::parse_str(&raw).unwrap();
-        typed.envelope.message_type = "operation.result".into();
-        assert!(typed.to_vec().is_err());
-        assert_eq!(
-            typed.envelope.device_id,
-            DeviceId::parse("dev_windows-01").unwrap()
-        );
-    }
-}
+#[path = "operation_tests.rs"]
+mod tests;

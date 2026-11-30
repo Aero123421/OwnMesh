@@ -42,6 +42,24 @@ impl SecretBytes {
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
+
+    /// Constant-time equality of the secret contents (length is not hidden).
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        ct_eq(&self.inner, &other.inner)
+    }
+}
+
+/// Constant-time byte comparison: XOR-fold every byte pair, branch once at the end.
+///
+/// The length is compared first and is not treated as secret. `subtle` is not a
+/// dependency of this crate, so this keeps the lockfile unchanged.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 impl fmt::Debug for SecretBytes {
@@ -134,6 +152,8 @@ pub enum SecretPurpose {
     DeviceEnrollmentProof,
     /// Long-lived device credential (issuer + device_id bound envelope).
     DeviceCredential,
+    /// Next device key seed staged by a two-phase rotation, not yet active.
+    DevicePrivateKeyPending,
 }
 
 impl SecretPurpose {
@@ -145,6 +165,7 @@ impl SecretPurpose {
             Self::HumanRefreshToken => "human-refresh-token",
             Self::DeviceEnrollmentProof => "device-enrollment-proof",
             Self::DeviceCredential => "device-credential",
+            Self::DevicePrivateKeyPending => "device-private-key-pending",
         }
     }
 
@@ -156,6 +177,7 @@ impl SecretPurpose {
             Self::HumanRefreshToken => "human OAuth refresh token",
             Self::DeviceEnrollmentProof => "device enrollment proof",
             Self::DeviceCredential => "device connect credential",
+            Self::DevicePrivateKeyPending => "pending device signing private key (rotation)",
         }
     }
 }
@@ -175,6 +197,17 @@ mod tests {
         assert!(!json.contains("super-secret"));
         assert!(debug.contains("redacted") || debug.contains("REDACTED"));
         assert_eq!(secret.expose(), "super-secret-refresh-token-value");
+    }
+
+    #[test]
+    fn ct_eq_matches_byte_equality() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"same", b"same"));
+        assert!(!ct_eq(b"same", b"samE"));
+        assert!(!ct_eq(b"same", b"same-longer"));
+        let a = SecretBytes::new(vec![1, 2, 3]);
+        assert!(a.ct_eq(&SecretBytes::new(vec![1, 2, 3])));
+        assert!(!a.ct_eq(&SecretBytes::new(vec![1, 2, 4])));
     }
 
     #[test]
