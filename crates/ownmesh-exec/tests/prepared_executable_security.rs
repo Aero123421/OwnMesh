@@ -31,6 +31,7 @@ fn request(program: &Path, args: &[&str]) -> RunRequest {
         timeout_ms: Some(5_000),
         max_output_bytes: 64 * 1024,
         idempotency_key: None,
+        sandbox: None,
     }
 }
 

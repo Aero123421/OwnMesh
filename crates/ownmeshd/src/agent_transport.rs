@@ -4,11 +4,27 @@
 //! policy-gated [`DaemonRuntime`]. Without a runtime handle the transport stays
 //! fail-closed (`remote_routing_enabled: false`).
 
+#[path = "agent_containment.rs"]
+mod containment;
+#[cfg(test)]
+#[path = "agent_containment_tests.rs"]
+mod containment_tests;
+#[path = "agent_transport_dial.rs"]
+mod dial;
+#[path = "agent_edge.rs"]
+mod edge;
+#[cfg(test)]
+#[path = "agent_transport_reliability_tests.rs"]
+mod reliability_tests;
+
 use crate::runtime::{
     apply_control_plane_approval_decision_unlocked, dispatch_unlocked, DaemonRuntime,
 };
 use crate::transfer_crypto::{canonical_ephemeral_proof, AgentTransferTicket, TransferEphemeral};
-use futures_util::stream::FuturesUnordered;
+pub use containment::{wait_for_wipe, wipe_exit_requested, ContainmentExit, EXIT_WIPED};
+use dial::{
+    open_bounded_websocket, reconnect_failure_category, ReconnectBackoff, WEBSOCKET_OPEN_TIMEOUT,
+};
 use futures_util::{SinkExt, StreamExt};
 use ownmesh_config::{atomic_write, OwnMeshConfig, OwnMeshPaths};
 use ownmesh_domain::{DeviceId, ErrorCode, MessageId, Timestamp};
@@ -22,24 +38,18 @@ use ownmesh_protocol::{
     PROTOCOL_DEVICE_V1,
 };
 use ownmesh_transfer::TransferChunk;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::handshake::client::Request as ClientHttpRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, ORIGIN, USER_AGENT};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{client_async_tls_with_config, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 use uuid::Uuid;
 
@@ -57,19 +67,7 @@ const MAX_PAYLOAD_BYTES: usize = 1_000_000;
 /// Reject transport state files larger than this before deserialize.
 const MAX_TRANSPORT_STATE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Bounded TCP+TLS+WebSocket connect budget. `HANDSHAKE_TIMEOUT` only guards
-/// the post-connect handshake frames; without this bound a blackholed address
-/// (for example an unreachable AAAA on a dual-stack host) parks the reconnect
-/// loop in SYN-SENT forever (#140).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// RFC 8305 style head start before the next candidate address joins the
-/// connect race, so a working A record is tried while a blackholed AAAA is
-/// still pending instead of after it.
-const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(300);
-/// Cap resolved candidate addresses so a hostile resolver cannot fan out work.
-const MAX_CONNECT_ADDRESSES: usize = 16;
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// Bounded completion queue between worker tasks and the live WebSocket loop.
 /// Prevents unbounded memory growth when the WSS consumer is slow.
 const MAX_COMPLETION_QUEUE: usize = 8;
@@ -86,201 +84,6 @@ const MAX_TRANSFER_SOCKET_BYTES: usize = 96 * 1024;
 const MAX_TRANSFER_TICKET_WIRE_BYTES: usize = 16 * 1024;
 
 type AgentSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-/// Tracks consecutive Agent connection failures. A session that completes the
-/// authenticated ready handshake starts a fresh reconnect history, even if the
-/// peer later closes the live socket.
-#[derive(Default)]
-struct ReconnectBackoff {
-    attempt: u32,
-}
-
-impl ReconnectBackoff {
-    fn reset_after_ready(&mut self) {
-        self.attempt = 0;
-    }
-
-    fn next_cap(&mut self) -> Duration {
-        self.attempt = self.attempt.saturating_add(1).min(10);
-        let shift = self.attempt.min(5);
-        Duration::from_secs(1_u64 << shift).min(MAX_RECONNECT_DELAY)
-    }
-
-    fn next_delay_from_sample(&mut self, sample: u64) -> Duration {
-        let cap = self.next_cap();
-        let cap_millis = u64::try_from(cap.as_millis()).unwrap_or(u64::MAX - 1);
-        Duration::from_millis(sample % cap_millis.saturating_add(1))
-    }
-
-    /// Full jitter prevents a Cloudflare recovery from synchronizing every
-    /// enrolled Agent on the same 2s/4s/8s reconnect boundaries.
-    fn next_delay(&mut self) -> Duration {
-        let mut bytes = [0_u8; 8];
-        let sample = if SystemRandom::new().fill(&mut bytes).is_ok() {
-            u64::from_le_bytes(bytes)
-        } else {
-            // Entropy failure must not disable reconnect or create a hot loop.
-            u64::MAX / 2
-        };
-        self.next_delay_from_sample(sample)
-    }
-}
-
-fn reconnect_failure_category(error: &str) -> &'static str {
-    if error.contains("control plane rejected") || error.contains("unsupported device protocol") {
-        "protocol_rejection"
-    } else if error.contains("connect timed out") {
-        "connect_timeout"
-    } else if error.contains("socket closed")
-        || error.contains("control plane closed")
-        || error.contains("WebSocket stream ended")
-        || error.contains("ConnectionClosed")
-    {
-        "peer_closed"
-    } else {
-        "transport_error"
-    }
-}
-
-/// Interleave resolved addresses by family, RFC 8305 style: the first attempt
-/// uses the family the resolver ranked first (usually IPv6), and candidates
-/// alternate families afterwards while preserving relative order inside each
-/// family. A blackholed AAAA therefore no longer blocks a working A record.
-fn order_connect_addresses(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let mut ordered = Vec::with_capacity(addrs.len());
-    let mut prefer_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
-    let mut v6 = addrs.iter().filter(|addr| addr.is_ipv6());
-    let mut v4 = addrs.iter().filter(|addr| addr.is_ipv4());
-    while ordered.len() < addrs.len() {
-        let next = if prefer_v6 {
-            v6.next().or_else(|| v4.next())
-        } else {
-            v4.next().or_else(|| v6.next())
-        };
-        match next {
-            Some(addr) => ordered.push(*addr),
-            None => break,
-        }
-        prefer_v6 = !prefer_v6;
-    }
-    ordered
-}
-
-type DialFuture = Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send>>;
-type Dialer = Arc<dyn Fn(SocketAddr) -> DialFuture + Send + Sync>;
-
-fn tcp_dialer() -> Dialer {
-    Arc::new(|addr| Box::pin(TcpStream::connect(addr)) as DialFuture)
-}
-
-/// Dial every resolved address with a bounded, staggered race (RFC 8305
-/// Happy Eyeballs): attempts start in interleaved family order, each later
-/// candidate waits [`HAPPY_EYEBALLS_DELAY`] for its predecessors, and the
-/// first established connection wins. The whole operation is bounded by
-/// `timeout`, so neither a refused port nor a blackholed address can park a
-/// reconnect forever.
-async fn dial_addresses_bounded(
-    addrs: Vec<SocketAddr>,
-    timeout: Duration,
-    dial: Dialer,
-) -> Result<(TcpStream, SocketAddr), String> {
-    type Attempt = tokio::task::JoinHandle<(SocketAddr, std::io::Result<TcpStream>)>;
-    if addrs.is_empty() {
-        return Err("WebSocket host resolved to no addresses".into());
-    }
-    let timeout_error = format!("WebSocket connect timed out after {}s", timeout.as_secs());
-    let exhausted_error = "WebSocket connect failed on every resolved address";
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
-    let mut attempts: FuturesUnordered<Attempt> = FuturesUnordered::new();
-    let push_attempt = |attempts: &mut FuturesUnordered<Attempt>, addr: SocketAddr| {
-        let dial = Arc::clone(&dial);
-        attempts.push(tokio::spawn(async move {
-            let result = dial(addr).await;
-            (addr, result)
-        }));
-    };
-    for (index, addr) in addrs.iter().copied().enumerate() {
-        if index > 0 && !attempts.is_empty() {
-            // Give earlier attempts their head start; leave early on success.
-            let head_start = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
-            tokio::pin!(head_start);
-            let mut winner: Option<(SocketAddr, TcpStream)> = None;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = &mut deadline => return Err(timeout_error),
-                    () = &mut head_start => break,
-                    settled = attempts.next(), if !attempts.is_empty() => match settled {
-                        Some(Ok((addr, Ok(stream)))) => {
-                            winner = Some((addr, stream));
-                            break;
-                        }
-                        Some(_) => {}
-                        None => break,
-                    },
-                }
-            }
-            if let Some((addr, stream)) = winner {
-                return Ok((stream, addr));
-            }
-        }
-        push_attempt(&mut attempts, addr);
-    }
-    // Phase 2: drain the remaining attempts, still bounded by the deadline.
-    loop {
-        if attempts.is_empty() {
-            return Err(exhausted_error.into());
-        }
-        tokio::select! {
-            biased;
-            () = &mut deadline => return Err(timeout_error),
-            settled = attempts.next() => match settled {
-                Some(Ok((addr, Ok(stream)))) => return Ok((stream, addr)),
-                Some(_) => {}
-                None => return Err(exhausted_error.into()),
-            },
-        }
-    }
-}
-
-/// Resolve the request URL and open the TLS WebSocket over a bounded,
-/// family-interleaved TCP connect. This replaces `connect_async_with_config`,
-/// which dials only the resolver's first answer and can hang forever when
-/// that address blackholes (#140).
-async fn open_bounded_websocket(
-    request: ClientHttpRequest,
-    max_bytes: usize,
-    label: &'static str,
-) -> Result<AgentSocket, String> {
-    let uri = request.uri();
-    let host = uri
-        .host()
-        .ok_or_else(|| format!("{label}: URL has no host"))?
-        .to_owned();
-    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-        Some("wss") => 443,
-        _ => 80,
-    });
-    let addrs: Vec<SocketAddr> = lookup_host((host.as_str(), port))
-        .await
-        .map_err(|error| format!("{label}: DNS resolution failed: {error}"))?
-        .take(MAX_CONNECT_ADDRESSES)
-        .collect();
-    let ordered = order_connect_addresses(&addrs);
-    let ws_config = WebSocketConfig::default()
-        .max_message_size(Some(max_bytes))
-        .max_frame_size(Some(max_bytes));
-    let (stream, _) = dial_addresses_bounded(ordered, CONNECT_TIMEOUT, tcp_dialer())
-        .await
-        .map_err(|error| format!("{label}: {error}"))?;
-    // Match the nagle behavior of connect_async_with_config(.., disable_nagle=true).
-    let _ = stream.set_nodelay(true);
-    let (socket, _) = client_async_tls_with_config(request, stream, Some(ws_config), None)
-        .await
-        .map_err(|error| format!("{label}: {error}"))?;
-    Ok(socket)
-}
 
 /// Fully bound transport inputs. Secret-bearing fields intentionally have no
 /// `Debug` implementation.
@@ -305,9 +108,10 @@ pub struct AgentTransportConfig {
     /// live session can publish an incremental `workspace.registry` snapshot
     /// without waiting for the next ready handshake. `None` in tests.
     workspace_registry_notify: Option<Arc<tokio::sync::Notify>>,
-    /// In-process operation.request tasks. Survives Agent reconnect so a live
-    /// detached spawn is not re-entered as a journal CONFLICT.
-    in_process_dispatches: Arc<Mutex<HashSet<String>>>,
+    /// Remote-operation bookkeeping that must survive an Agent reconnect.
+    remote_ops: Arc<RemoteOps>,
+    /// Calibrated control-plane clock, proxy, and extra CA roots.
+    edge: Arc<edge::AgentEdge>,
 }
 
 struct PreflightEphemeral {
@@ -1044,7 +848,8 @@ pub fn configured_transport(
         orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
         orphan_notify: Arc::new(tokio::sync::Notify::new()),
         workspace_registry_notify,
-        in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+        remote_ops: Arc::default(),
+        edge: Arc::new(edge::AgentEdge::from_config(cfg)?),
         state_path: paths.state_dir.join(TRANSPORT_STATE_FILE),
     }))
 }
@@ -1125,12 +930,8 @@ pub async fn connect_transfer_socket(
     ticket_wire: &str,
     ticket: &AgentTransferTicket,
 ) -> Result<AgentSocket, String> {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "system time is before UNIX epoch")?
-        .as_millis()
-        .try_into()
-        .map_err(|_| "system time exceeds transfer ticket range")?;
+    let now_ms = u64::try_from(config.edge.now().date_time().unix_timestamp_nanos() / 1_000_000)
+        .map_err(|_| "system time is outside the transfer ticket range")?;
     ticket.validate_for(config.device_id.as_str(), &ticket.role, now_ms)?;
     if ticket_wire.is_empty()
         || ticket_wire.len() > 16 * 1024
@@ -1166,8 +967,18 @@ pub async fn connect_transfer_socket(
         request,
         MAX_TRANSFER_SOCKET_BYTES,
         "transfer WebSocket connect failed",
+        WEBSOCKET_OPEN_TIMEOUT,
+        &config.edge,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        // Only the Agent session may carry a containment signal; a transfer
+        // endpoint 410 is an ordinary transfer failure.
+        match containment::Signal::from_error(&error) {
+            Some(_) => "transfer WebSocket connect failed: HTTP 410 Gone".to_owned(),
+            None => error,
+        }
+    })?;
     Ok(socket)
 }
 
@@ -1212,6 +1023,10 @@ struct AgentTransportState {
     last_server_seq: u64,
     #[serde(default)]
     seen_message_ids: VecDeque<String>,
+    /// O(1) replay lookup over `seen_message_ids`. Never serialized, so the
+    /// state file keeps its array shape; `load` rebuilds it.
+    #[serde(skip)]
+    seen_message_index: HashSet<String>,
     #[serde(default)]
     completed_replies: VecDeque<CompletedReply>,
     /// Crash outbox: raw envelopes accepted but not yet completed.
@@ -1228,6 +1043,7 @@ impl AgentTransportState {
             next_outbound_seq: 0,
             last_server_seq: 0,
             seen_message_ids: VecDeque::new(),
+            seen_message_index: HashSet::new(),
             completed_replies: VecDeque::new(),
             pending_dispatches: VecDeque::new(),
         }
@@ -1277,6 +1093,10 @@ impl AgentTransportState {
             return Err("transport state sequence exceeds JSON safe-integer range".into());
         }
         trim_front(&mut state.seen_message_ids, MAX_REPLAY_ENTRIES);
+        // Drop a hand-edited duplicate so the deque and index hold the same ids.
+        state
+            .seen_message_ids
+            .retain(|id| state.seen_message_index.insert(id.clone()));
         trim_front(&mut state.completed_replies, MAX_COMPLETED_REPLIES);
         state.enforce_completed_reply_budgets();
         state.enforce_pending_dispatch_budgets();
@@ -1304,14 +1124,19 @@ impl AgentTransportState {
     }
 
     fn has_seen_message(&self, message_id: &str) -> bool {
-        self.seen_message_ids
-            .iter()
-            .any(|candidate| candidate == message_id)
+        self.seen_message_index.contains(message_id)
     }
 
     fn remember_message(&mut self, message_id: String) {
+        if !self.seen_message_index.insert(message_id.clone()) {
+            return;
+        }
         self.seen_message_ids.push_back(message_id);
-        trim_front(&mut self.seen_message_ids, MAX_REPLAY_ENTRIES);
+        if self.seen_message_ids.len() > MAX_REPLAY_ENTRIES {
+            if let Some(evicted) = self.seen_message_ids.pop_front() {
+                self.seen_message_index.remove(&evicted);
+            }
+        }
     }
 
     fn completed(&self, correlation_id: &str) -> Option<&CompletedReply> {
@@ -1560,7 +1385,7 @@ pub async fn run(
     runtime: Option<Arc<Mutex<DaemonRuntime>>>,
     mut shutdown: watch::Receiver<bool>,
     presence: Option<watch::Sender<AgentRoutePresence>>,
-) {
+) -> Option<ContainmentExit> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut state = match AgentTransportState::load(
         &config.state_path,
@@ -1570,16 +1395,26 @@ pub async fn run(
         Ok(state) => state,
         Err(error) => {
             tracing::error!(error = %error, "remote Agent transport state rejected; transport disabled");
-            return;
+            return None;
         }
     };
+    let state_dir = config.state_path.parent().unwrap_or(Path::new("."));
+    if let Some(blocked) = containment::persisted(state_dir, &config.device_id) {
+        // Never reconnect a contained/locked-down device; local IPC stays up.
+        tracing::error!(
+            ?blocked,
+            "containment flag present; remote Agent transport disabled"
+        );
+        return None;
+    }
     let mut backoff = ReconnectBackoff::default();
+    let mut contained = None;
     loop {
         if *shutdown.borrow() {
             if let Some(presence) = &presence {
                 let _ = presence.send_replace(AgentRoutePresence::Offline);
             }
-            return;
+            break;
         }
         let mut reached_ready = false;
         // A new attempt starts without a live route; a hung or failing
@@ -1597,8 +1432,15 @@ pub async fn run(
         )
         .await
         {
-            Ok(()) => return,
+            Ok(()) => break,
             Err(error) => {
+                if let Some(signal) = containment::Signal::from_error(&error) {
+                    let (exit, persisted) =
+                        containment::enforce(state_dir, &config.device_id, signal);
+                    tracing::error!(?signal, ?exit, persisted = ?persisted, "control plane contained this device; not reconnecting");
+                    contained = Some(exit);
+                    break;
+                }
                 tracing::warn!(
                     issuer = %ownmesh_config::redact_control_plane_url(&config.issuer),
                     phase = if reached_ready { "authenticated_ready" } else { "pre_ready" },
@@ -1624,11 +1466,17 @@ pub async fn run(
             () = tokio::time::sleep(delay) => {}
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    return;
+                    break;
                 }
             }
         }
     }
+    if let Some(presence) = &presence {
+        let _ = presence.send_replace(AgentRoutePresence::Offline);
+    }
+    // Detached remote ops outlive every session but not the daemon.
+    config.remote_ops.cancel.cancel_all().await;
+    contained
 }
 
 async fn connect_and_run(
@@ -1664,7 +1512,13 @@ async fn connect_and_run(
             .parse()
             .map_err(|_| "Agent version cannot be encoded as an HTTP header".to_owned())?,
     );
-    let connect = open_bounded_websocket(request, MAX_PAYLOAD_BYTES, "WebSocket connect failed");
+    let connect = open_bounded_websocket(
+        request,
+        MAX_PAYLOAD_BYTES,
+        "WebSocket connect failed",
+        WEBSOCKET_OPEN_TIMEOUT,
+        &config.edge,
+    );
     let mut socket = tokio::select! {
         result = connect => result?,
         changed = shutdown.changed() => {
@@ -1733,7 +1587,11 @@ async fn perform_handshake(
     )
     .await?;
 
+    let hello_sent = Instant::now();
     let challenge = wait_for_type(socket, config, state, "challenge").await?;
+    config
+        .edge
+        .observe_server_time(&challenge.payload, hello_sent);
     let challenge_message = challenge
         .payload
         .get("message")
@@ -1814,7 +1672,14 @@ async fn wait_for_type(
 ) -> Result<Envelope, String> {
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         loop {
-            match receive_frame(socket, config, state).await? {
+            let frame = receive_frame(socket, config, state).await?;
+            let (InboundFrame::New { envelope, .. } | InboundFrame::Duplicate(envelope)) = &frame;
+            // Containment may interrupt the handshake; surface the exact
+            // sentinel so `run()` enforces it instead of reconnecting.
+            if let Some(signal) = containment::Signal::from_frame_type(&envelope.message_type) {
+                return Err(signal.error().to_owned());
+            }
+            match frame {
                 InboundFrame::Duplicate(_) => {}
                 InboundFrame::New { envelope, .. } if envelope.message_type == expected => {
                     return Ok(envelope);
@@ -1865,6 +1730,35 @@ impl CancelRegistry {
     async fn forget(&self, operation_id: &str) {
         let mut guard = self.inner.lock().await;
         guard.remove(operation_id);
+    }
+
+    async fn cancel_all(&self) {
+        for tx in self.inner.lock().await.values() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Remote-operation state shared by every Agent session. It lives on the
+/// config, not the live loop, so a reconnect neither drops a pending cancel
+/// nor resets the concurrency cap (#332).
+struct RemoteOps {
+    /// Correlations whose task runs in this process. A redelivery is skipped
+    /// before it can take a permit or replace the live run's cancel handle,
+    /// so a live detached spawn is not re-entered as a journal CONFLICT.
+    dispatching: Mutex<HashSet<String>>,
+    cancel: CancelRegistry,
+    /// Caps concurrent remote dispatches (running + waiting to send a result).
+    in_flight: Arc<Semaphore>,
+}
+
+impl Default for RemoteOps {
+    fn default() -> Self {
+        Self {
+            dispatching: Mutex::default(),
+            cancel: CancelRegistry::default(),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REMOTE_OPS)),
+        }
     }
 }
 
@@ -2014,11 +1908,8 @@ async fn live_loop(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
     let mut last_receive = Instant::now();
-    let cancel_registry = Arc::new(CancelRegistry::default());
     // Bounded queue + semaphore: slow WSS consumers must not grow RSS without limit.
     let (finish_tx, mut finish_rx) = mpsc::channel::<FinishedRemoteOp>(MAX_COMPLETION_QUEUE);
-    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REMOTE_OPS));
-    let active_dispatches = Arc::clone(&config.in_process_dispatches);
     // #146: set when the device-local registry changed mid-session.
     let mut registry_dirty = false;
     let mut reconcile_scan = OperationReconcileScan {
@@ -2098,6 +1989,7 @@ async fn live_loop(
                 if last_receive.elapsed() > DEFAULT_HEARTBEAT.saturating_mul(3) {
                     return Err("Agent heartbeat timed out".into());
                 }
+                config.edge.ping_sent();
                 send_envelope(
                     socket,
                     config,
@@ -2139,10 +2031,7 @@ async fn live_loop(
                         runtime,
                         state,
                         frame,
-                        &cancel_registry,
                         &finish_tx,
-                        &in_flight,
-                        &active_dispatches,
                         &mut reconcile_scan,
                     ).await?;
                 }
@@ -2185,6 +2074,13 @@ async fn handle_wire_message(
         }
         Message::Pong(_) | Message::Frame(_) => Ok(None),
         Message::Close(frame) => {
+            let code = frame
+                .as_ref()
+                .map(|f| u16::from(f.code))
+                .unwrap_or_default();
+            if let Some(signal) = containment::Signal::from_close_code(code) {
+                return Err(signal.error().to_owned());
+            }
             let detail = frame
                 .as_ref()
                 .map(|f| format!("code={} reason={}", f.code, f.reason))
@@ -2230,6 +2126,14 @@ fn parse_and_record_inbound(
     let envelope = Envelope::parse_str(raw).map_err(|error| error.to_string())?;
     if envelope.device_id != config.device_id {
         return Err("control-plane envelope device_id mismatch".into());
+    }
+    // Out-of-band containment (`seq: 0`) is honoured without touching the
+    // replay cursor: it neither advances `last_server_seq` nor is persisted.
+    if envelope.seq == 0 && containment::Signal::from_frame_type(&envelope.message_type).is_some() {
+        return Ok(InboundFrame::New {
+            raw: raw.to_owned(),
+            envelope,
+        });
     }
     if envelope.seq > MAX_SAFE_JSON_INTEGER {
         return Err("control-plane envelope seq exceeds JSON safe-integer range".into());
@@ -2286,7 +2190,11 @@ fn parse_and_record_inbound(
             })?;
         }
     }
-    state.save(&config.state_path)?;
+    // An idle `pong` has nothing to recover, so it skips the fsync (#348); the
+    // next persisted frame carries the advanced `last_server_seq` with it.
+    if envelope.message_type != "pong" {
+        state.save(&config.state_path)?;
+    }
     Ok(InboundFrame::New {
         raw: raw.to_owned(),
         envelope,
@@ -2299,18 +2207,21 @@ async fn handle_live_frame(
     runtime: Option<&Arc<Mutex<DaemonRuntime>>>,
     state: &mut AgentTransportState,
     frame: InboundFrame,
-    cancel_registry: &Arc<CancelRegistry>,
     finish_tx: &mpsc::Sender<FinishedRemoteOp>,
-    in_flight: &Arc<Semaphore>,
-    active_dispatches: &Arc<Mutex<HashSet<String>>>,
     reconcile_scan: &mut OperationReconcileScan,
 ) -> Result<(), String> {
     let (raw, envelope) = match frame {
         InboundFrame::New { raw, envelope } => (Some(raw), envelope),
         InboundFrame::Duplicate(envelope) => (None, envelope),
     };
+    if let Some(signal) = containment::Signal::from_frame_type(&envelope.message_type) {
+        return Err(signal.error().to_owned());
+    }
     match envelope.message_type.as_str() {
-        "pong" => Ok(()),
+        "pong" => {
+            config.edge.observe_pong(&envelope.payload);
+            Ok(())
+        }
         "workspace.registry.ack" => validate_workspace_registry_ack(&envelope.payload),
         "ping" => {
             send_envelope(
@@ -2418,7 +2329,12 @@ async fn handle_live_frame(
             let OperationPayload::Request(request) = operation.payload else {
                 return Err("operation.request parsed as a different payload type".into());
             };
-            if let Err(error) = operation.envelope.validate_expiry_now() {
+            // Calibrated control-plane time: host clock skew cannot revive or kill work.
+            let now = config.edge.now();
+            if let Err(error) = operation
+                .envelope
+                .validate_expiry_at(now, config.edge.grace())
+            {
                 if error.code != ErrorCode::Expired {
                     return Err(error.to_string());
                 }
@@ -2505,7 +2421,7 @@ async fn handle_live_frame(
                 let signalled = if target.is_empty() {
                     false
                 } else {
-                    cancel_registry.cancel(&target).await
+                    config.remote_ops.cancel.cancel(&target).await
                 };
                 // The authenticated control-plane cancel is authoritative even
                 // when the target is not currently in this process. Remove its
@@ -2551,11 +2467,23 @@ async fn handle_live_frame(
                 return send_cached_result(socket, config, state, &completed).await;
             };
 
+            // In-process exact-once: do not start a second side effect while one runs
+            // (Duplicate redelivery, crash-outbox resume, or a redelivery after an
+            // Agent reconnect). This runs before the permit and cancel register, so
+            // a redelivery can neither be refused as backpressure nor cancel the
+            // live run. Skip is safe only because the original task parks its
+            // completion and live_loop publishes every parked row on each turn.
+            let ops = &config.remote_ops;
+            if !ops.dispatching.lock().await.insert(correlation.to_owned()) {
+                return Ok(());
+            }
+
             // Fail closed under backpressure rather than enqueueing unbounded work.
             // try_acquire avoids blocking the live loop (which would deadlock finish_rx).
-            let permit = match Arc::clone(in_flight).try_acquire_owned() {
+            let permit = match Arc::clone(&ops.in_flight).try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
+                    ops.dispatching.lock().await.remove(correlation);
                     let payload = agent_backpressure_payload(&request.operation_id);
                     let completed = CompletedReply {
                         correlation_id: correlation.to_owned(),
@@ -2568,31 +2496,21 @@ async fn handle_live_frame(
                 }
             };
 
-            // In-process exact-once: do not start a second side effect while one runs
-            // (Duplicate redelivery or crash-outbox resume during the same session).
-            // Skip is safe only because the original task parks its completion
-            // and live_loop publishes every parked row on each turn.
-            {
-                let mut active = active_dispatches.lock().await;
-                if !active.insert(correlation.to_owned()) {
-                    return Ok(());
-                }
-            }
-
             // Persist the side-effect boundary before the task can run. If the
             // process dies after this write, reconnect must use the runtime's
             // idempotency journal even when the original envelope has expired.
-            state.mark_dispatch_started(correlation)?;
-            state.save(&config.state_path)?;
+            let started = state.mark_dispatch_started(correlation);
+            if let Err(error) = started.and_then(|()| state.save(&config.state_path)) {
+                ops.dispatching.lock().await.remove(correlation);
+                return Err(error);
+            }
 
             // Register cancel before spawn so a concurrent cancel cannot miss the
             // window between accept and dispatch start.
             let operation_id = request.operation_id.to_string();
-            let cancel_rx = cancel_registry.register(&operation_id).await;
+            let cancel_rx = ops.cancel.register(&operation_id).await;
             let correlation_owned = correlation.to_owned();
-            let cancel_registry = Arc::clone(cancel_registry);
             let finish_tx = finish_tx.clone();
-            let active_dispatches = Arc::clone(active_dispatches);
             let device_id = config.device_id.clone();
             let device_key = Arc::clone(&config.key);
             let preflight_ephemerals = Arc::clone(&config.preflight_ephemerals);
@@ -2615,11 +2533,11 @@ async fn handle_live_frame(
                     &transfer_config,
                     &request,
                     envelope_expires_at.as_deref(),
-                    &cancel_registry,
                     Some(cancel_rx),
                 )
                 .await;
-                cancel_registry.forget(&operation_id).await;
+                let ops = &transfer_config.remote_ops;
+                ops.cancel.forget(&operation_id).await;
                 let completed = CompletedReply {
                     correlation_id: correlation_owned.clone(),
                     operation_id,
@@ -2639,8 +2557,7 @@ async fn handle_live_frame(
                 {
                     transfer_config.remember_orphan_completion(completed);
                 }
-                let mut active = active_dispatches.lock().await;
-                active.remove(&correlation_owned);
+                ops.dispatching.lock().await.remove(&correlation_owned);
             });
             Ok(())
         }
@@ -3871,7 +3788,6 @@ async fn dispatch_remote_operation(
     transfer_config: &AgentTransportConfig,
     request: &OperationRequestPayload,
     envelope_expires_at: Option<&str>,
-    cancel_registry: &CancelRegistry,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Value {
     let operation_id = request.operation_id.to_string();
@@ -3942,7 +3858,7 @@ async fn dispatch_remote_operation(
         let signalled = if target.is_empty() {
             false
         } else {
-            cancel_registry.cancel(target).await
+            transfer_config.remote_ops.cancel.cancel(target).await
         };
         return json!({
             "operation_contract": OPERATION_CONTRACT_V1,
@@ -4490,7 +4406,7 @@ mod tests {
     /// Owner-only tempdir: `tempfile` respects the process umask, and the
     /// daemon custody attestation rejects group/world-writable ancestors, so
     /// tests pin mode 0700 to stay umask-independent.
-    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    pub(super) fn tempdir() -> std::io::Result<tempfile::TempDir> {
         let dir = tempfile::tempdir()?;
         #[cfg(unix)]
         {
@@ -4517,156 +4433,6 @@ mod tests {
         let loopback = agent_connect_url("http://127.0.0.1:8787", "dev_alpha").unwrap();
         assert_eq!(loopback.scheme(), "ws");
         assert_eq!(loopback.port(), Some(8787));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reconnect_backoff_resets_after_authenticated_ready_session() {
-        let mut backoff = ReconnectBackoff::default();
-
-        // Two failures before the ready handshake retain exponential backoff.
-        let first_delay = backoff.next_delay_from_sample(2_000);
-        assert_eq!(first_delay, Duration::from_secs(2));
-        paused_sleep_completes_after(first_delay).await;
-
-        let second_delay = backoff.next_delay_from_sample(4_000);
-        assert_eq!(second_delay, Duration::from_secs(4));
-        paused_sleep_completes_after(second_delay).await;
-
-        // A peer disconnect after an authenticated ready session is a new
-        // reconnect history, so its delay returns to the existing base delay.
-        backoff.reset_after_ready();
-        let post_ready_delay = backoff.next_delay_from_sample(2_000);
-        assert_eq!(post_ready_delay, Duration::from_secs(2));
-        paused_sleep_completes_after(post_ready_delay).await;
-    }
-
-    #[test]
-    fn reconnect_backoff_applies_full_jitter_inside_each_cap() {
-        let mut minimum = ReconnectBackoff::default();
-        assert_eq!(minimum.next_delay_from_sample(0), Duration::ZERO);
-
-        let mut middle = ReconnectBackoff::default();
-        assert_eq!(middle.next_delay_from_sample(1_000), Duration::from_secs(1));
-
-        let mut maximum = ReconnectBackoff::default();
-        assert_eq!(
-            maximum.next_delay_from_sample(2_000),
-            Duration::from_secs(2)
-        );
-    }
-
-    async fn paused_sleep_completes_after(delay: Duration) {
-        let (complete_tx, mut complete_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            let _ = complete_tx.send(());
-        });
-        tokio::task::yield_now().await;
-        assert!(matches!(
-            complete_rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        tokio::time::advance(delay).await;
-        complete_rx.await.unwrap();
-    }
-
-    #[test]
-    fn order_connect_addresses_interleaves_families_keeping_resolver_order() {
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-        let v4 = |last: u8| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), 443);
-        let v6 = |last: u16| {
-            SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, last)),
-                443,
-            )
-        };
-        // Resolver ranked IPv6 first: the dial order alternates families.
-        let ordered = order_connect_addresses(&[v6(1), v6(2), v4(1), v4(2)]);
-        assert_eq!(ordered, vec![v6(1), v4(1), v6(2), v4(2)]);
-        // Resolver ranked IPv4 first keeps that preference.
-        let ordered = order_connect_addresses(&[v4(1), v6(1), v4(2)]);
-        assert_eq!(ordered, vec![v4(1), v6(1), v4(2)]);
-        // Single-family lists are untouched.
-        assert_eq!(order_connect_addresses(&[v4(3), v4(4)]), vec![v4(3), v4(4)]);
-        // Exhausting one family falls back to the other without reordering.
-        let ordered = order_connect_addresses(&[v6(1), v4(1), v4(2)]);
-        assert_eq!(ordered, vec![v6(1), v4(1), v4(2)]);
-    }
-
-    #[test]
-    fn reconnect_failure_category_classifies_connect_timeout() {
-        assert_eq!(
-            reconnect_failure_category(
-                "WebSocket connect failed: WebSocket connect timed out after 15s"
-            ),
-            "connect_timeout"
-        );
-        assert_eq!(
-            reconnect_failure_category(
-                "WebSocket connect failed: DNS resolution failed: failed to lookup"
-            ),
-            "transport_error"
-        );
-        assert_eq!(
-            reconnect_failure_category("WebSocket connect failed on every resolved address"),
-            "transport_error"
-        );
-    }
-
-    /// Dial stub: the blackhole port hangs forever (a SYN with no reply); any
-    /// other port performs a real loopback connect.
-    fn test_dial(blackhole_port: u16) -> Dialer {
-        Arc::new(move |addr| {
-            if addr.port() == blackhole_port {
-                Box::pin(std::future::pending()) as DialFuture
-            } else {
-                Box::pin(TcpStream::connect(addr))
-            }
-        })
-    }
-
-    #[tokio::test]
-    async fn dial_abandons_blackholed_first_address_for_working_fallback() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let working = listener.local_addr().unwrap();
-        // The first candidate never completes; the second is a live loopback.
-        let addrs = vec![
-            SocketAddr::from(([127, 0, 0, 1], working.port() + 1)),
-            working,
-        ];
-        let attempt = dial_addresses_bounded(addrs, CONNECT_TIMEOUT, test_dial(working.port() + 1));
-        // Real wall-clock time: the fallback must win after the Happy
-        // Eyeballs head start, well inside the connect budget.
-        let (stream, addr) = tokio::time::timeout(Duration::from_secs(10), attempt)
-            .await
-            .expect("fallback connect must resolve after the head start")
-            .unwrap();
-        assert_eq!(addr, working);
-        drop(stream);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dial_times_out_when_every_candidate_hangs_forever() {
-        let addrs = vec![
-            SocketAddr::from(([127, 0, 0, 1], 1)),
-            SocketAddr::from(([127, 0, 0, 1], 2)),
-        ];
-        // Every candidate hangs; only the bounded deadline can end the dial.
-        let dial: Dialer = Arc::new(|_addr| Box::pin(std::future::pending()) as DialFuture);
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(60),
-            dial_addresses_bounded(addrs, CONNECT_TIMEOUT, dial),
-        )
-        .await;
-        match outcome {
-            // The paused clock auto-advances to the dial deadline.
-            Ok(Err(error)) => {
-                assert!(error.contains("timed out"), "unexpected error: {error}");
-                assert_eq!(reconnect_failure_category(&error), "connect_timeout");
-            }
-            Ok(Ok((_, addr))) => panic!("unexpected connect success to {addr}"),
-            Err(error) => panic!("watchdog elapsed before the bounded dial deadline: {error}"),
-        }
     }
 
     #[test]
@@ -4702,7 +4468,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let mut state = AgentTransportState::fresh(&config.issuer, &device);
@@ -4747,7 +4514,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         config.remember_orphan_completion(CompletedReply {
@@ -4782,7 +4550,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         config.remember_orphan_completion(CompletedReply {
@@ -4822,7 +4591,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let mut state = AgentTransportState::fresh(&config.issuer, &device);
@@ -4902,7 +4672,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let mut state = AgentTransportState::fresh(&config.issuer, &device);
@@ -5017,7 +4788,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let (mut socket, _) = tokio_tungstenite::connect_async(config.ws_url.as_str())
@@ -5084,7 +4856,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let runtime_dir = tempdir().unwrap();
@@ -5207,7 +4980,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: Some(Arc::clone(&registry_notify)),
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let runtime_dir = tempdir().unwrap();
@@ -5370,7 +5144,8 @@ mod tests {
             orphan_completions: Arc::new(std::sync::Mutex::new(Vec::new())),
             orphan_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_registry_notify: None,
-            in_process_dispatches: Arc::new(Mutex::new(HashSet::new())),
+            remote_ops: Arc::default(),
+            edge: Arc::default(),
             state_path: dir.path().join("transport.json"),
         };
         let runtime_dir = tempdir().unwrap();
@@ -5397,7 +5172,6 @@ mod tests {
             &config,
             &started_request,
             Some(&started_expires_at.to_rfc3339()),
-            &CancelRegistry::default(),
             None,
         )
         .await;
@@ -5787,7 +5561,7 @@ mod tests {
         );
     }
 
-    async fn receive_test_envelope<S>(socket: &mut WebSocketStream<S>) -> Envelope
+    pub(super) async fn receive_test_envelope<S>(socket: &mut WebSocketStream<S>) -> Envelope
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
@@ -5905,7 +5679,7 @@ mod tests {
             .unwrap();
     }
 
-    fn test_operation_request_raw(
+    pub(super) fn test_operation_request_raw(
         device_id: &DeviceId,
         seq: u64,
         message_id: &str,
@@ -6369,7 +6143,7 @@ mod tests {
         assert!(parse_transfer_ticket_wire("substituted.invalid").is_err());
     }
 
-    fn sample_bound_cancel(
+    pub(super) fn sample_bound_cancel(
         device_id: &str,
         target_operation_id: &str,
         expires_skew_secs: i64,

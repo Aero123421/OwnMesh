@@ -7,7 +7,7 @@
 
 use crate::{IpcError, IpcResult};
 use std::ffi::CStr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 
 const SOL_LOCAL: libc::c_int = 0;
@@ -79,7 +79,7 @@ impl MacOsUnixPeerFacts {
 }
 
 /// Read the immutable audit token attached to an accepted local socket.
-pub fn macos_unix_peer_facts(stream: &tokio::net::UnixStream) -> IpcResult<MacOsUnixPeerFacts> {
+pub fn macos_unix_peer_facts(stream: &impl AsFd) -> IpcResult<MacOsUnixPeerFacts> {
     let mut token = AuditToken { value: [0; 8] };
     let mut length = libc::socklen_t::try_from(std::mem::size_of::<AuditToken>())
         .map_err(|_| IpcError::Unauthorized("macOS audit-token size overflow".into()))?;
@@ -87,7 +87,7 @@ pub fn macos_unix_peer_facts(stream: &tokio::net::UnixStream) -> IpcResult<MacOs
     // writable objects of the exact sizes passed to getsockopt.
     let status = unsafe {
         libc::getsockopt(
-            stream.as_raw_fd(),
+            stream.as_fd().as_raw_fd(),
             SOL_LOCAL,
             LOCAL_PEERTOKEN,
             std::ptr::from_mut(&mut token).cast(),

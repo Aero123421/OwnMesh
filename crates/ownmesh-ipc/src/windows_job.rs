@@ -31,9 +31,9 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 /// A suspended process that is already assigned to a private kill-on-close Job
@@ -323,16 +323,19 @@ pub fn spawn_suspended_windows_job(
         startup_ex.lpAttributeList = attr_list.as_mut_ptr();
 
         let mut info: PROCESS_INFORMATION = std::mem::zeroed();
-        // A single NUL (rather than NULL) gives CreateProcessW a deliberately
-        // empty environment block. NULL would inherit broker secrets.
-        let empty_environment = [0_u16];
+        // A double-NUL Unicode block supplies an empty environment. A null
+        // pointer would instead inherit broker secrets.
+        let empty_environment = [0_u16; 2];
         let created = CreateProcessW(
             program_wide.as_ptr(),
             command_line_wide.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT,
             empty_environment.as_ptr().cast(),
             cwd_wide.as_ptr(),
             std::ptr::from_ref(&startup_ex).cast::<STARTUPINFOW>(),

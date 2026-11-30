@@ -68,7 +68,7 @@ timeout_minutes = 10
 [security-boundary]
 description = "Affected Rust privacy/redaction boundary subset (once; deep suite stays weekly in security.yml)"
 commands = [
-  "cargo test --locked -p ownmesh-diagnostics -p ownmesh-config -p ownmesh-update -p ownmesh-transfer -p ownmesh-policy -p ownmesh-identity -- --nocapture",
+  "cargo test --locked -p ownmesh-diagnostics -p ownmesh-config -p ownmesh-update -p ownmesh-transfer -p ownmesh-policy -p ownmesh-identity -p ownmesh-client -p ownmesh-notify -p ownmesh-net -- --nocapture",
 ]
 timeout_minutes = 10
 

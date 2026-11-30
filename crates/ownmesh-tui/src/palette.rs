@@ -1,166 +1,107 @@
-//! Ctrl+K command palette.
+//! Ctrl+K command palette catalog and filtering (pure).
 
-use crate::app::Screen;
 use crate::i18n::{t, Lang, Msg};
+use crate::state::View;
 
-/// A palette entry.
-#[derive(Debug, Clone)]
-pub struct PaletteCommand {
-    pub id: &'static str,
-    pub label_msg: Msg,
-    pub keywords: &'static str,
-    pub action: PaletteAction,
-}
-
-/// Action dispatched when a command runs.
+/// What a palette entry does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaletteAction {
-    Goto(Screen),
-    OpenWizard,
-    OpenHelp,
+pub enum Command {
+    Goto(View),
+    Refresh,
+    Approve,
+    Deny,
+    Reauthenticate,
+    Connector,
+    Wizard,
+    Help,
     Quit,
-    ApproveSelected,
-    DenySelected,
 }
 
-/// Static command catalog.
-pub fn all_commands() -> &'static [PaletteCommand] {
-    &COMMANDS
-}
-
-const COMMANDS: [PaletteCommand; 14] = [
-    PaletteCommand {
-        id: "goto.dashboard",
-        label_msg: Msg::CmdGotoDashboard,
-        keywords: "home dashboard status",
-        action: PaletteAction::Goto(Screen::Dashboard),
-    },
-    PaletteCommand {
-        id: "goto.devices",
-        label_msg: Msg::CmdGotoDevices,
-        keywords: "device machines",
-        action: PaletteAction::Goto(Screen::Devices),
-    },
-    PaletteCommand {
-        id: "goto.workspaces",
-        label_msg: Msg::CmdGotoWorkspaces,
-        keywords: "workspace folder root",
-        action: PaletteAction::Goto(Screen::Workspaces),
-    },
-    PaletteCommand {
-        id: "goto.sessions",
-        label_msg: Msg::CmdGotoSessions,
-        keywords: "session pty shell",
-        action: PaletteAction::Goto(Screen::Sessions),
-    },
-    PaletteCommand {
-        id: "goto.approvals",
-        label_msg: Msg::CmdGotoApprovals,
-        keywords: "approval queue ask permit",
-        action: PaletteAction::Goto(Screen::Approvals),
-    },
-    PaletteCommand {
-        id: "goto.transfers",
-        label_msg: Msg::CmdGotoTransfers,
-        keywords: "transfer file copy relay",
-        action: PaletteAction::Goto(Screen::Transfers),
-    },
-    PaletteCommand {
-        id: "goto.activity",
-        label_msg: Msg::CmdGotoActivity,
-        keywords: "activity audit log",
-        action: PaletteAction::Goto(Screen::Activity),
-    },
-    PaletteCommand {
-        id: "goto.diagnostics",
-        label_msg: Msg::CmdGotoDiagnostics,
-        keywords: "doctor diagnostics health",
-        action: PaletteAction::Goto(Screen::Diagnostics),
-    },
-    PaletteCommand {
-        id: "goto.settings",
-        label_msg: Msg::CmdGotoSettings,
-        keywords: "settings config language policy",
-        action: PaletteAction::Goto(Screen::Settings),
-    },
-    PaletteCommand {
-        id: "wizard",
-        label_msg: Msg::CmdOpenWizard,
-        keywords: "wizard setup onboarding",
-        action: PaletteAction::OpenWizard,
-    },
-    PaletteCommand {
-        id: "help",
-        label_msg: Msg::CmdOpenHelp,
-        keywords: "help f1",
-        action: PaletteAction::OpenHelp,
-    },
-    PaletteCommand {
-        id: "approve",
-        label_msg: Msg::CmdApproveSelected,
-        keywords: "approve allow yes",
-        action: PaletteAction::ApproveSelected,
-    },
-    PaletteCommand {
-        id: "deny",
-        label_msg: Msg::CmdDenySelected,
-        keywords: "deny reject no",
-        action: PaletteAction::DenySelected,
-    },
-    PaletteCommand {
-        id: "quit",
-        label_msg: Msg::CmdQuit,
-        keywords: "quit exit q",
-        action: PaletteAction::Quit,
-    },
+const ACTIONS: [(Command, Msg, &str); 8] = [
+    (Command::Refresh, Msg::CmdRefresh, "refresh reload r"),
+    (Command::Approve, Msg::CmdApprove, "approve allow yes a"),
+    (Command::Deny, Msg::CmdDeny, "deny reject no d"),
+    (
+        Command::Reauthenticate,
+        Msg::CmdReauth,
+        "login reauth sign in account",
+    ),
+    (
+        Command::Connector,
+        Msg::CmdConnector,
+        "chatgpt connector mcp url",
+    ),
+    (Command::Wizard, Msg::CmdWizard, "wizard setup onboarding w"),
+    (Command::Help, Msg::CmdHelp, "help keys f1 ?"),
+    (Command::Quit, Msg::CmdQuit, "quit exit q"),
 ];
 
-/// Filter commands by query (case-insensitive substring on label + keywords + id).
-///
-/// Case folding is Unicode-aware: `to_ascii_lowercase` left Cyrillic labels
-/// (`Устройства`) untouched, so a lowercase query never matched them.
+/// Display label for `command`.
 #[must_use]
-pub fn filter_commands(lang: Lang, query: &str) -> Vec<&'static PaletteCommand> {
-    let q = query.trim().to_lowercase();
-    all_commands()
+pub fn label(lang: Lang, command: Command) -> String {
+    match command {
+        Command::Goto(view) => format!("{} {}", t(lang, Msg::CmdGoto), t(lang, view.title())),
+        other => ACTIONS
+            .iter()
+            .find(|(c, _, _)| *c == other)
+            .map(|(_, msg, _)| t(lang, *msg).to_owned())
+            .unwrap_or_default(),
+    }
+}
+
+fn keywords(command: Command) -> &'static str {
+    match command {
+        Command::Goto(view) => view.keywords(),
+        other => ACTIONS
+            .iter()
+            .find(|(c, _, _)| *c == other)
+            .map_or("", |(_, _, words)| words),
+    }
+}
+
+/// Every command in display order.
+#[must_use]
+pub fn all() -> Vec<Command> {
+    View::ALL
         .iter()
-        .filter(|c| {
-            if q.is_empty() {
-                return true;
-            }
-            let label = t(lang, c.label_msg).to_lowercase();
-            label.contains(&q) || c.keywords.contains(q.as_str()) || c.id.contains(q.as_str())
+        .map(|view| Command::Goto(*view))
+        .chain(ACTIONS.iter().map(|(command, _, _)| *command))
+        .collect()
+}
+
+/// Commands whose localized label, English keywords, or view name contain
+/// `query` (Unicode case-insensitive, so Cyrillic labels match too).
+#[must_use]
+pub fn filter(lang: Lang, query: &str) -> Vec<Command> {
+    let needle = query.trim().to_lowercase();
+    all()
+        .into_iter()
+        .filter(|command| {
+            needle.is_empty()
+                || label(lang, *command).to_lowercase().contains(&needle)
+                || keywords(*command).contains(needle.as_str())
         })
         .collect()
 }
 
-/// Mutable palette UI state.
-#[derive(Debug, Clone, Default)]
-pub struct PaletteState {
-    pub open: bool,
-    pub query: String,
-    pub cursor: usize,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl PaletteState {
-    pub fn open(&mut self) {
-        self.open = true;
-        self.query.clear();
-        self.cursor = 0;
-    }
-
-    pub fn close(&mut self) {
-        self.open = false;
-        self.query.clear();
-        self.cursor = 0;
-    }
-
-    pub fn move_cursor(&mut self, delta: isize, len: usize) {
-        if len == 0 {
-            self.cursor = 0;
-            return;
+    #[test]
+    fn every_command_has_a_label_in_every_language() {
+        for lang in Lang::ALL {
+            for command in all() {
+                assert!(!label(lang, command).trim().is_empty(), "{command:?}");
+            }
         }
-        let n = len as isize;
-        self.cursor = (self.cursor as isize + delta).rem_euclid(n) as usize;
+    }
+
+    #[test]
+    fn filter_matches_localized_labels_and_english_keywords() {
+        assert_eq!(filter(Lang::EnUs, "").len(), all().len());
+        assert!(filter(Lang::RuRu, "устрой").contains(&Command::Goto(View::Devices)));
+        assert!(filter(Lang::JaJp, "approve").contains(&Command::Approve));
+        assert!(filter(Lang::EnUs, "zzzz-no-match").is_empty());
     }
 }

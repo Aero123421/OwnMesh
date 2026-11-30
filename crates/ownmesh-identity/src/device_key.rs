@@ -3,10 +3,11 @@
 use crate::error::{IdentityError, IdentityResult};
 use crate::secret::{SecretBytes, SecretPurpose, SecretString};
 use crate::store::SecretStore;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// Public device identity material that is safe to log / upload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +43,7 @@ impl DeviceKeyPair {
                 seed.len()
             )));
         }
-        let mut bytes = [0_u8; 32];
+        let mut bytes = Zeroizing::new([0_u8; 32]);
         bytes.copy_from_slice(seed);
         Ok(Self {
             signing: SigningKey::from_bytes(&bytes),
@@ -52,7 +53,8 @@ impl DeviceKeyPair {
     /// Raw 32-byte seed (secret).
     #[must_use]
     pub fn seed_bytes(&self) -> SecretBytes {
-        SecretBytes::new(self.signing.to_bytes().to_vec())
+        let seed = Zeroizing::new(self.signing.to_bytes());
+        SecretBytes::new(seed.to_vec())
     }
 
     /// Public identity.
@@ -71,11 +73,21 @@ impl DeviceKeyPair {
         }
     }
 
-    /// Sign a message.
+    /// Sign raw caller-framed bytes (legacy, no domain separation).
+    ///
+    /// Still used by `ownmesh` enrollment and `ownmeshd` transport/transfer proofs whose
+    /// verifiers (control plane, peer daemons) check the raw message. New protocol code must
+    /// use [`Self::sign_enrollment_challenge`] / [`Self::sign_transport_challenge`]; callers
+    /// migrate in Phase 1b together with the control-plane verifier, after which this method
+    /// is removed.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> SecretBytes {
         let sig: Signature = self.signing.sign(message);
         SecretBytes::new(sig.to_bytes().to_vec())
+    }
+
+    pub(crate) fn sign_raw(&self, message: &[u8]) -> [u8; 64] {
+        self.signing.sign(message).to_bytes()
     }
 
     /// Verify a signature with this key's public half.
@@ -99,7 +111,7 @@ impl std::fmt::Debug for DeviceKeyPair {
     }
 }
 
-fn verify_with_public(
+pub(crate) fn verify_with_public(
     verifying: &VerifyingKey,
     message: &[u8],
     signature: &[u8],
@@ -113,8 +125,10 @@ fn verify_with_public(
     let mut sig_bytes = [0_u8; 64];
     sig_bytes.copy_from_slice(signature);
     let sig = Signature::from_bytes(&sig_bytes);
+    // `verify_strict` rejects small-order keys/R and non-canonical encodings that the
+    // permissive `verify` accepts (signature malleability).
     verifying
-        .verify(message, &sig)
+        .verify_strict(message, &sig)
         .map_err(|err| IdentityError::Crypto(format!("signature verification failed: {err}")))
 }
 
@@ -129,19 +143,21 @@ pub fn verify_from_public_key_hex(
     message: &[u8],
     signature_hex: &str,
 ) -> IdentityResult<()> {
-    let pk_bytes = hex_decode(public_key_hex.trim())?;
-    if pk_bytes.len() != 32 {
-        return Err(IdentityError::Invalid(format!(
-            "public key must be 32 bytes, got {}",
-            pk_bytes.len()
-        )));
-    }
-    let mut pk = [0_u8; 32];
-    pk.copy_from_slice(&pk_bytes);
-    let verifying = VerifyingKey::from_bytes(&pk)
-        .map_err(|err| IdentityError::Invalid(format!("invalid ed25519 public key: {err}")))?;
+    let verifying = verifying_key_from_hex(public_key_hex)?;
     let sig_bytes = hex_decode(signature_hex.trim())?;
     verify_with_public(&verifying, message, &sig_bytes)
+}
+
+pub(crate) fn verifying_key_from_hex(public_key_hex: &str) -> IdentityResult<VerifyingKey> {
+    let pk_bytes = hex_decode(public_key_hex.trim())?;
+    let pk: [u8; 32] = pk_bytes.as_slice().try_into().map_err(|_| {
+        IdentityError::Invalid(format!(
+            "public key must be 32 bytes, got {}",
+            pk_bytes.len()
+        ))
+    })?;
+    VerifyingKey::from_bytes(&pk)
+        .map_err(|err| IdentityError::Invalid(format!("invalid ed25519 public key: {err}")))
 }
 
 /// Issuer + device bound device-connect credential (long-lived).
@@ -169,46 +185,52 @@ impl DeviceCredentialEnvelope {
         normalize_issuer(&self.issuer) == normalize_issuer(issuer) && self.device_id == device_id
     }
 
-    fn to_secret_bytes(&self) -> SecretBytes {
-        // Stored only inside SecretStore backends (keychain / encrypted file).
-        let payload = serde_json::json!({
-            "v": 1,
-            "issuer": self.issuer,
-            "device_id": self.device_id,
-            "credential": self.credential.expose(),
-        });
-        SecretBytes::new(payload.to_string().into_bytes())
+    fn to_secret_bytes(&self) -> IdentityResult<SecretBytes> {
+        #[derive(Serialize)]
+        struct Stored<'a> {
+            v: u32,
+            issuer: &'a str,
+            device_id: &'a str,
+            credential: &'a str,
+        }
+        // Stored only inside SecretStore backends (keychain / encrypted file). Serialize
+        // straight into the zeroizing buffer; no intermediate `Value` copy of the token.
+        serde_json::to_vec(&Stored {
+            v: 1,
+            issuer: &self.issuer,
+            device_id: &self.device_id,
+            credential: self.credential.expose(),
+        })
+        .map(SecretBytes::new)
+        .map_err(|err| IdentityError::Invalid(format!("device credential envelope: {err}")))
     }
 
     fn from_secret_bytes(bytes: &SecretBytes) -> IdentityResult<Self> {
-        let value: serde_json::Value = serde_json::from_slice(bytes.expose()).map_err(|err| {
+        #[derive(Deserialize)]
+        struct Stored {
+            issuer: Option<String>,
+            device_id: Option<String>,
+            credential: Option<SecretString>,
+        }
+        let stored: Stored = serde_json::from_slice(bytes.expose()).map_err(|err| {
             IdentityError::Invalid(format!("device credential envelope corrupt: {err}"))
         })?;
-        let issuer = value
-            .get("issuer")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-        let device_id = value
-            .get("device_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-        let credential = value
-            .get("credential")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-        if issuer.is_empty() || device_id.is_empty() || credential.is_empty() {
-            return Err(IdentityError::Invalid(
+        match (stored.issuer, stored.device_id, stored.credential) {
+            (Some(issuer), Some(device_id), Some(credential))
+                if !issuer.is_empty()
+                    && !device_id.is_empty()
+                    && !credential.expose().is_empty() =>
+            {
+                Ok(Self {
+                    issuer,
+                    device_id,
+                    credential,
+                })
+            }
+            _ => Err(IdentityError::Invalid(
                 "device credential envelope missing issuer, device_id, or credential".into(),
-            ));
+            )),
         }
-        Ok(Self {
-            issuer,
-            device_id,
-            credential: SecretString::new(credential),
-        })
     }
 }
 
@@ -257,7 +279,10 @@ pub fn store_device_credential(
         device_id: device_id.to_owned(),
         credential: credential.clone(),
     };
-    store.store(SecretPurpose::DeviceCredential, &envelope.to_secret_bytes())?;
+    store.store(
+        SecretPurpose::DeviceCredential,
+        &envelope.to_secret_bytes()?,
+    )?;
     // Do not leave the long-lived credential under the legacy purpose.
     let _ = store.delete(SecretPurpose::DeviceEnrollmentProof);
     Ok(())
@@ -309,7 +334,7 @@ pub fn delete_device_credential(store: &dyn SecretStore) -> IdentityResult<()> {
     Ok(())
 }
 
-fn normalize_issuer(issuer: &str) -> String {
+pub(crate) fn normalize_issuer(issuer: &str) -> String {
     issuer.trim().trim_end_matches('/').to_owned()
 }
 
@@ -371,7 +396,7 @@ pub fn load_human_refresh_token(store: &dyn SecretStore) -> IdentityResult<Optio
         .map(|b| SecretString::new(String::from_utf8_lossy(b.expose()).into_owned())))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -458,6 +483,31 @@ mod tests {
         verify_from_public_key_hex(&pk, msg, &sig_hex).unwrap();
         assert!(verify_from_public_key_hex(&pk, b"tampered", &sig_hex).is_err());
         assert!(verify_from_public_key_hex(&pk, msg, &"00".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn strict_verification_rejects_small_order_key_forgery() {
+        // Identity point as public key + identity R + S = 0 satisfies the permissive
+        // cofactorless equation for every message; `verify_strict` must reject it.
+        let identity_pk = format!("01{}", "00".repeat(31));
+        let forged_sig = format!("01{}", "00".repeat(63));
+        let err = verify_from_public_key_hex(&identity_pk, b"any message", &forged_sig)
+            .expect_err("weak-key forgery must not verify");
+        assert!(matches!(err, IdentityError::Crypto(_)), "{err}");
+    }
+
+    #[test]
+    fn device_credential_envelope_rejects_missing_fields() {
+        for raw in [
+            &br#"{"v":1,"issuer":"i","device_id":"d"}"#[..],
+            br#"{"v":1,"issuer":"","device_id":"d","credential":"c"}"#,
+            b"not json",
+        ] {
+            assert!(
+                DeviceCredentialEnvelope::from_secret_bytes(&SecretBytes::new(raw.to_vec()))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

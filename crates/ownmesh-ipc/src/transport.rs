@@ -4,6 +4,9 @@
 //! [`LocalListener::configure_unix_security`]: owner/group/mode at bind time and
 //! allowed peer uids at accept time. ACL application failures are fail-closed.
 
+#[cfg(windows)]
+mod windows_connect;
+
 use crate::auth::OsPeerIdentity;
 use crate::endpoint::Endpoint;
 use crate::error::{IpcError, IpcResult};
@@ -15,9 +18,7 @@ use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{
-    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-};
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 #[cfg(windows)]
 use tokio::sync::Mutex as TokioMutex;
 
@@ -536,10 +537,7 @@ impl LocalListener {
         match &endpoint {
             #[cfg(windows)]
             Endpoint::NamedPipe(name) => {
-                let first = ServerOptions::new()
-                    .first_pipe_instance(true)
-                    .reject_remote_clients(true)
-                    .create(name)?;
+                let first = create_owner_only_pipe(name, true)?;
                 Ok(Self {
                     pipe_name: name.clone(),
                     secure_broker_daemon_sid: None,
@@ -595,6 +593,14 @@ impl LocalListener {
         &self.endpoint
     }
 
+    #[cfg(windows)]
+    fn next_pipe_instance(&self) -> IpcResult<NamedPipeServer> {
+        match &self.secure_broker_daemon_sid {
+            Some(sid) => create_secure_broker_pipe(&self.pipe_name, sid, false),
+            None => create_owner_only_pipe(&self.pipe_name, false),
+        }
+    }
+
     /// Accept the next client connection and capture OS peer credentials.
     ///
     /// On Unix, when `allowed_uids` was configured, peer uid must match (fail-closed).
@@ -606,24 +612,21 @@ impl LocalListener {
         #[cfg(windows)]
         {
             let mut guard = self.pending.lock().await;
-            let server = match guard.take() {
-                Some(s) => s,
-                None => match &self.secure_broker_daemon_sid {
-                    Some(daemon_sid) => {
-                        create_secure_broker_pipe(&self.pipe_name, daemon_sid, false)?
-                    }
-                    None => ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&self.pipe_name)?,
-                },
-            };
-            server.connect().await?;
-            *guard = Some(match &self.secure_broker_daemon_sid {
-                Some(daemon_sid) => create_secure_broker_pipe(&self.pipe_name, daemon_sid, false)?,
-                None => ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.pipe_name)?,
-            });
+            if guard.is_none() {
+                *guard = Some(self.next_pipe_instance()?);
+            }
+            // Keep the pending instance owned by the listener during the await:
+            // a cancelled accept must not release the protected pipe name.
+            let pending = guard
+                .as_ref()
+                .ok_or_else(|| IpcError::Protocol("missing pending pipe".into()))?;
+            if let Err(error) = pending.connect().await {
+                *guard = Some(self.next_pipe_instance()?);
+                return Err(error.into());
+            }
+            let server = guard
+                .replace(self.next_pipe_instance()?)
+                .ok_or_else(|| IpcError::Protocol("missing connected pipe".into()))?;
             // SID attribution via pipe impersonation is deferred until after the
             // server reads the first message from this exact pipe instance.
             let pid = unsafe { named_pipe_client_pid(server.as_raw_handle()) }.map_err(|err| {
@@ -671,30 +674,9 @@ impl Drop for LocalListener {
 pub async fn connect(endpoint: &Endpoint) -> IpcResult<ClientConnection> {
     match endpoint {
         #[cfg(windows)]
-        Endpoint::NamedPipe(name) => {
-            let mut last_err = None;
-            for _ in 0..80 {
-                match ClientOptions::new().open(name) {
-                    Ok(client) => {
-                        return Ok(ClientConnection {
-                            inner: ConnInner::PipeClient(client),
-                        });
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
-                }
-            }
-            Err(IpcError::Disconnected(format!(
-                "failed to open named pipe {name}: {}; a daemon started by a release that \
-                 predates the digest-scoped pipe name listens on a different pipe — run \
-                 `ownmesh service restart` after upgrading",
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown".into())
-            )))
-        }
+        Endpoint::NamedPipe(name) => Ok(ClientConnection {
+            inner: ConnInner::PipeClient(windows_connect::open_pipe(name).await?),
+        }),
         #[cfg(unix)]
         Endpoint::UnixSocket(path) => {
             let stream = UnixStream::connect(path).await.map_err(|err| {
@@ -1758,15 +1740,30 @@ fn validate_windows_sid_text(value: &str) -> IpcResult<String> {
     Ok(value.to_owned())
 }
 
-/// Create one protected privileged-broker pipe instance.  The only unsafe call
-/// to Tokio's raw-security API is contained here, after the descriptor has been
-/// constructed and before its lifetime ends; callers receive an ordinary safe
-/// `NamedPipeServer` only after the actual handle DACL is re-attested.
+#[cfg(windows)]
+fn create_owner_only_pipe(name: &str, first: bool) -> IpcResult<NamedPipeServer> {
+    let sddl = crate::registry::current_process_owner_only_sddl(false)?;
+    create_protected_pipe(name, first, sddl.trim_end_matches('\0'))
+}
+
+/// Create and attest one protected privileged-broker pipe instance.
 #[cfg(windows)]
 fn create_secure_broker_pipe(
     pipe_name: &str,
     daemon_sid: &str,
     first_instance: bool,
+) -> IpcResult<NamedPipeServer> {
+    let sddl = format!("D:P(A;;GRGW;;;{daemon_sid})(A;;GA;;;SY)(A;;GA;;;BA)");
+    let server = create_protected_pipe(pipe_name, first_instance, &sddl)?;
+    verify_secure_broker_pipe_dacl(server.as_raw_handle(), daemon_sid)?;
+    Ok(server)
+}
+
+#[cfg(windows)]
+fn create_protected_pipe(
+    pipe_name: &str,
+    first_instance: bool,
+    sddl: &str,
 ) -> IpcResult<NamedPipeServer> {
     use std::ptr;
     use windows_sys::Win32::Foundation::LocalFree;
@@ -1775,9 +1772,9 @@ fn create_secure_broker_pipe(
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
-    let sddl_text = format!("D:P(A;;GRGW;;;{daemon_sid})(A;;GA;;;SY)(A;;GA;;;BA)");
-    let sddl: Vec<u16> = sddl_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: sddl is a terminated UTF-16 string and descriptor is a writable out pointer.
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -1789,7 +1786,7 @@ fn create_secure_broker_pipe(
         || descriptor.is_null()
     {
         return Err(IpcError::Protocol(format!(
-            "construct protected broker pipe DACL failed (fail-closed): {}",
+            "construct protected pipe DACL failed (fail-closed): {}",
             std::io::Error::last_os_error()
         )));
     }
@@ -1798,24 +1795,16 @@ fn create_secure_broker_pipe(
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let result = (|| {
-        let server = unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(first_instance)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(
-                    pipe_name,
-                    std::ptr::from_mut(&mut attrs).cast(),
-                )
-        }
-        .map_err(IpcError::Io)?;
-        verify_secure_broker_pipe_dacl(server.as_raw_handle(), daemon_sid)?;
-        Ok(server)
-    })();
-    unsafe {
-        let _ = LocalFree(descriptor);
-    }
-    result
+    // SAFETY: attrs and its descriptor remain live for the synchronous create call.
+    let result = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first_instance)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(pipe_name, std::ptr::from_mut(&mut attrs).cast())
+    };
+    // SAFETY: the descriptor was allocated by the conversion call and is no longer used.
+    unsafe { LocalFree(descriptor) };
+    result.map_err(IpcError::Io)
 }
 
 /// Inspect the live pipe handle rather than trusting the requested SDDL.  The
@@ -2206,8 +2195,14 @@ fn enforce_allowed_uid(peer: &OsPeerIdentity, allowed_uids: &[u32]) -> IpcResult
 /// Apply owner/group/mode to a freshly bound Unix socket. Fail-closed on any error.
 #[cfg(unix)]
 fn apply_unix_socket_security(path: &Path, security: &UnixSocketSecurity) -> IpcResult<()> {
-    use std::os::unix::fs::{chown, PermissionsExt};
+    use std::os::unix::fs::{lchown, FileTypeExt, MetadataExt, PermissionsExt};
 
+    let bound = std::fs::symlink_metadata(path)?;
+    if !bound.file_type().is_socket() {
+        return Err(IpcError::Protocol(
+            "bound Unix endpoint is not a socket (fail-closed)".into(),
+        ));
+    }
     let mode = security.mode.unwrap_or(0o600);
     validate_mode_bits(mode)?;
     if mode & 0o070 != 0 && security.group_gid.is_none() {
@@ -2225,8 +2220,7 @@ fn apply_unix_socket_security(path: &Path, security: &UnixSocketSecurity) -> Ipc
     })?;
 
     if security.owner_uid.is_some() || security.group_gid.is_some() {
-        // std::os::unix::fs::chown is fail-closed: any OS error aborts serve.
-        chown(path, security.owner_uid, security.group_gid).map_err(|err| {
+        lchown(path, security.owner_uid, security.group_gid).map_err(|err| {
             IpcError::Protocol(format!(
                 "failed to chown socket {} to owner={:?} group={:?}: {err} (fail-closed)",
                 path.display(),
@@ -2237,12 +2231,12 @@ fn apply_unix_socket_security(path: &Path, security: &UnixSocketSecurity) -> Ipc
     }
 
     // Verify mode stuck (detect races / bad FS).
-    let meta = std::fs::metadata(path).map_err(|err| {
-        IpcError::Protocol(format!(
-            "failed to stat socket {} after ACL apply: {err} (fail-closed)",
-            path.display()
-        ))
-    })?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() || (meta.dev(), meta.ino()) != (bound.dev(), bound.ino()) {
+        return Err(IpcError::Protocol(
+            "bound Unix socket was replaced during ACL apply (fail-closed)".into(),
+        ));
+    }
     let got = meta.permissions().mode() & 0o777;
     if got != mode {
         return Err(IpcError::Protocol(format!(

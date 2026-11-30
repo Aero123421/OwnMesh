@@ -3,6 +3,7 @@
 //! Multiple observers, single controller lease, claim/release/give,
 //! detached persistence across daemon restarts, PTY size/view metadata.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::doc_markdown,
     clippy::ignored_unit_patterns,
@@ -106,6 +107,8 @@ pub type SessionResult<T> = Result<T, SessionError>;
 
 /// Hard cap on concurrent sessions retained by one manager (memory + disk).
 pub const MAX_SESSIONS: usize = 64;
+/// Hard cap on observers per session (the controller does not count).
+pub const MAX_OBSERVERS: usize = 64;
 /// Default max replay chunks retained per session (ring).
 pub const DEFAULT_REPLAY_CHUNK_LIMIT: usize = 256;
 /// Hard cap on a single push/write chunk payload (UTF-8 bytes).
@@ -268,6 +271,19 @@ pub struct SidecarHostBinding {
 }
 
 impl SessionInfo {
+    // A full observer list must not prevent lease expiry or revocation. A
+    // demoted controller may lose read access rather than bypass the cap.
+    fn remember_observer(&mut self, principal: String) -> bool {
+        if self.observers.contains(&principal) {
+            return true;
+        }
+        if self.observers.len() >= MAX_OBSERVERS {
+            return false;
+        }
+        self.observers.push(principal);
+        true
+    }
+
     /// Active (non-expired) controller lease at `now_unix`, if any.
     #[must_use]
     pub fn active_controller(&self, now_unix: i64) -> Option<&ControllerLease> {
@@ -343,6 +359,7 @@ impl SessionManager {
             }
         }
         for session in self.sessions.values_mut() {
+            session.info.observers.truncate(MAX_OBSERVERS);
             session.replay_limit = session
                 .replay_limit
                 .clamp(1, self.default_replay_limit.max(DEFAULT_REPLAY_CHUNK_LIMIT));
@@ -548,28 +565,19 @@ impl SessionManager {
         &mut self,
         id: &str,
         principal: impl Into<String>,
-        now_unix: i64,
+        _now_unix: i64,
     ) -> SessionResult<()> {
         let s = self.sessions.get_mut(id).ok_or(SessionError::NotFound)?;
         if s.info.state == SessionState::Closed {
             return Err(SessionError::Closed);
         }
         let p = principal.into();
-        // Do not treat an expired controller as still holding the seat for attach bookkeeping.
-        let active_controller = s
-            .info
-            .active_controller(now_unix)
-            .map(|c| c.principal_id.as_str());
-        if !s.info.observers.contains(&p) && active_controller != Some(p.as_str()) {
-            // If this principal is the expired controller still listed on the lease field,
-            // keep them as observer once demoted; attach is a no-op until expire runs.
-            let is_expired_controller = matches!(
-                &s.info.controller,
-                Some(c) if c.principal_id == p && !c.is_active(now_unix)
-            );
-            if !is_expired_controller {
-                s.info.observers.push(p);
-            }
+        if !matches!(&s.info.controller, Some(lease) if lease.principal_id == p)
+            && !s.info.remember_observer(p)
+        {
+            return Err(SessionError::Invalid(
+                "session observer limit exceeded".into(),
+            ));
         }
         Ok(())
     }
@@ -624,16 +632,11 @@ impl SessionManager {
         let s = self.sessions.get_mut(id).ok_or(SessionError::NotFound)?;
         match &s.info.controller {
             Some(c) if c.principal_id == from && c.is_active(now_unix) => {}
-            // Expired former controller loses mutation rights (fail closed).
             Some(c) if c.principal_id == from => return Err(SessionError::NotController),
             Some(c) => return Err(SessionError::LeaseHeld(c.principal_id.clone())),
             None => return Err(SessionError::NotController),
         }
-        if !s.info.observers.iter().any(|o| o == from) {
-            s.info.observers.push(from.to_string());
-        }
         let to = to.into();
-        s.info.observers.retain(|o| o != &to);
         let epoch = s
             .info
             .controller_epoch
@@ -645,13 +648,16 @@ impl SessionManager {
             epoch,
             expires_unix: now_unix + self.default_lease_ttl_secs,
         };
+        s.info.observers.retain(|o| o != &lease.principal_id);
+        if from != lease.principal_id {
+            s.info.remember_observer(from.to_owned());
+        }
         s.info.controller = Some(lease.clone());
         s.info.controller_epoch = epoch;
         Ok(lease)
     }
 
-    /// Release controller (session becomes detached; observers remain).
-    /// Requires an active lease; expired controllers cannot release (fail closed).
+    /// Release an active controller lease; the session becomes detached.
     pub fn release_controller(
         &mut self,
         id: &str,
@@ -661,9 +667,7 @@ impl SessionManager {
         let s = self.sessions.get_mut(id).ok_or(SessionError::NotFound)?;
         match &s.info.controller {
             Some(c) if c.principal_id == principal && c.is_active(now_unix) => {
-                if !s.info.observers.iter().any(|o| o == principal) {
-                    s.info.observers.push(principal.to_string());
-                }
+                s.info.remember_observer(principal.to_owned());
                 s.info.controller = None;
                 s.info.state = SessionState::Detached;
                 Ok(())
@@ -1072,9 +1076,7 @@ impl SessionManager {
             return Err(SessionError::Closed);
         }
         if !attached {
-            if !s.info.observers.iter().any(|o| o == principal) {
-                s.info.observers.push(principal.to_string());
-            }
+            s.info.remember_observer(principal.to_owned());
             s.info.controller = None;
             s.info.state = SessionState::Detached;
             s.info.controller_epoch = epoch;
@@ -1140,9 +1142,7 @@ impl SessionManager {
                     let p = c.principal_id.clone();
                     s.info.controller = None;
                     s.info.state = SessionState::Detached;
-                    if !s.info.observers.contains(&p) {
-                        s.info.observers.push(p);
-                    }
+                    s.info.remember_observer(p);
                     n += 1;
                 }
             }

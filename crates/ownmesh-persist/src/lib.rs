@@ -7,6 +7,7 @@
 //! `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`. Therefore replacing a sibling target
 //! does not require a target delete and has no delete/create window.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::doc_markdown,
     clippy::items_after_statements,
@@ -40,13 +41,12 @@ pub enum CreateOnce {
 /// reuse another writer's temporary path. `prepare` runs on the newly created file before data
 /// is written and is intended for required permission changes. The target is never pre-deleted.
 ///
-/// On Unix the parent directory is opened before writing and synced before the rename, so an
-/// ordinary directory-open/sync failure is reported before commit. The directory is synced
-/// again after rename. A failure of that post-commit sync is not returned as a not-committed
-/// error: once rename succeeds, callers must not roll memory back while the target has advanced.
+/// On Unix the parent directory is opened before writing and synced after rename. A failure of
+/// that post-commit sync is not reported as a failed commit: once rename succeeds, callers must
+/// not roll memory back while the target has advanced.
 ///
-/// Callers must create the target's parent directory first. A pre-commit failure can leave only
-/// this operation's uniquely named temporary file for diagnosis.
+/// Callers must create the target's parent directory first. A preparation, write or file-sync
+/// failure can leave this operation's uniquely named temporary file for diagnosis.
 ///
 /// # Errors
 ///
@@ -64,8 +64,6 @@ where
     file.sync_all()?;
     drop(file);
 
-    // Flush creation of the temporary directory entry while failure is still pre-commit.
-    parent.sync_before_commit()?;
     replace_sibling(&tmp, target)?;
 
     // Rename is the commit point. Do not turn a later durability warning into an ordinary
@@ -111,7 +109,6 @@ where
     output.sync_all()?;
     drop(output);
     drop(input);
-    parent.sync_before_commit()?;
     replace_sibling(&tmp, target)?;
     parent.sync_after_commit();
     Ok(copied)
@@ -156,21 +153,16 @@ where
     file.write_all(data)?;
     file.sync_all()?;
     drop(file);
-    parent.sync_before_commit()?;
 
-    match fs::hard_link(&tmp, target) {
+    let published = fs::hard_link(&tmp, target);
+    let _ = fs::remove_file(&tmp);
+    match published {
         Ok(()) => {
-            // The target now names the complete inode. Cleanup and the second directory sync are
-            // post-commit and therefore must not be reported as if creation had not happened.
-            let _ = fs::remove_file(&tmp);
+            // The target now names the complete inode. Directory sync is post-commit.
             parent.sync_after_commit();
             Ok(CreateOnce::Created)
         }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            // This path belongs to this operation, so removing it cannot disrupt the winner.
-            let _ = fs::remove_file(&tmp);
-            Ok(CreateOnce::AlreadyExists)
-        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(CreateOnce::AlreadyExists),
         Err(err) => Err(err),
     }
 }
@@ -201,7 +193,26 @@ fn replace_sibling(tmp: &Path, target: &Path) -> io::Result<()> {
             "atomic replacement paths must be siblings",
         ));
     }
-    fs::rename(tmp, target)
+    let result = rename_with_retry(tmp, target);
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn rename_with_retry(source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for delay_ms in [5, 10, 20, 40, 80, 160] {
+        // Windows can report access denied, sharing violation, or lock violation
+        // while a reader briefly denies replacement. Retry only for these codes.
+        match fs::rename(source, target) {
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    fs::rename(source, target)
 }
 
 #[cfg(unix)]
@@ -211,10 +222,6 @@ struct ParentDirectory(File);
 impl ParentDirectory {
     fn open(target: &Path) -> io::Result<Self> {
         File::open(parent_path(target)).map(Self)
-    }
-
-    fn sync_before_commit(&self) -> io::Result<()> {
-        self.0.sync_all()
     }
 
     fn sync_after_commit(&self) {
@@ -230,10 +237,6 @@ struct ParentDirectory;
 impl ParentDirectory {
     fn open(_target: &Path) -> io::Result<Self> {
         Ok(Self)
-    }
-
-    fn sync_before_commit(&self) -> io::Result<()> {
-        Ok(())
     }
 
     fn sync_after_commit(&self) {}
@@ -298,6 +301,20 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&target).unwrap(), b"old-secret");
         assert_eq!(temp_files(&target).len(), 1);
+    }
+
+    #[test]
+    fn failed_replace_cleans_up_write_and_copy_temps() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, b"new").unwrap();
+
+        assert!(write_atomically(&target, b"new").is_err());
+        assert!(copy_atomically_with(&source, &target, |_| Ok(())).is_err());
+        assert!(target.is_dir());
+        assert!(temp_files(&target).is_empty());
     }
 
     #[test]
@@ -370,5 +387,6 @@ mod tests {
         assert_eq!(bytes, b"stable-old");
         drop(guard);
         assert_eq!(fs::read(&target).unwrap(), b"stable-old");
+        assert!(temp_files(&target).is_empty());
     }
 }

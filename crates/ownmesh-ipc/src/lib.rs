@@ -84,8 +84,9 @@ pub use transport::{
 pub use windows_job::{spawn_suspended_windows_job, WindowsJobProcess};
 #[cfg(windows)]
 pub use windows_service::{
-    run_ownmesh_daemon_service_dispatcher, windows_daemon_service_stop_requested,
-    WindowsServiceDispatcherOutcome, OWN_MESH_DAEMON_SERVICE_NAME,
+    run_ownmesh_daemon_service_dispatcher, wait_for_windows_daemon_service_stop,
+    windows_daemon_service_stop_requested, WindowsServiceDispatcherOutcome,
+    OWN_MESH_DAEMON_SERVICE_NAME,
 };
 
 /// Stable crate name used by diagnostics and tests.

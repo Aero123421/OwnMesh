@@ -446,7 +446,7 @@ fn retry_after_delay(headers: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(seconds.max(1)).min(MAX_RETRY_AFTER))
 }
 
-async fn load_bound_access(
+pub(crate) async fn load_bound_access(
     session_paths: &SessionPaths,
     http: &reqwest::Client,
 ) -> Result<(String, String), McpClientError> {

@@ -220,7 +220,7 @@ Legend: ✅ covered by automated tests in v1.2.16 · ⚠ partial / best-effort �
 - [x] complete stdout/stderr と file body は標準で device のみに保存  
   **Tests:** no default upload paths; telemetry flags off
 - [x] audit metadata retention/pruning が設定可能 ⚠  
-  **Tests:** local audit.log append retained; CP audit list APIs; pruning hooks best-effort
+  **Tests:** local hash-chained `audit.jsonl` (10 MiB x 5 rotation, 256-entry memory ring, pre-chain `audit.log` kept as `audit.legacy.log`, privilege-widening actions refused when unaudited: `runtime_audit_tests`); CP audit list APIs; pruning hooks best-effort
 - [x] Cloudflare logs に request body、command text、file content を出さない  
   **Tests:** security-harden expectations on MCP error envelopes (no raw secrets)
 

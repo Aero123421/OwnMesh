@@ -1,12 +1,16 @@
 //! In-process state behind the persistent local session-supervisor IPC service.
 
 use crate::pty_host::RawDrainOutput;
-use crate::{HostIoMode, HostManifest, LiveHost, OwnerSpool, SpoolPage, StructuredProcessHost};
+use crate::{
+    HostIoMode, HostManifest, LiveHost, OwnerSpool, SpoolPage, StructuredProcessHost,
+    SUPERVISOR_SPOOL_MAX_BYTES,
+};
 use ownmesh_session::{PtyCommand, PtySize};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
-use tokio::sync::Mutex;
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 const MAX_STDIN_BYTES: usize = 64 * 1024;
 const MAX_HOSTS: usize = 64;
@@ -51,10 +55,38 @@ pub struct SupervisorStatus {
 }
 
 struct Hosted {
+    meta: Arc<Mutex<HostMetadata>>,
+    input: Arc<Mutex<()>>,
+    host: HostedHost,
+}
+
+struct HostMetadata {
     manifest: HostManifest,
     spool: OwnerSpool,
     stderr_spool: Option<OwnerSpool>,
-    host: HostedHost,
+    retired: bool,
+}
+
+impl Hosted {
+    async fn active(&self) -> Result<OwnedMutexGuard<HostMetadata>, String> {
+        let meta = Arc::clone(&self.meta).lock_owned().await;
+        if meta.retired {
+            return Err("supervisor host unavailable".into());
+        }
+        Ok(meta)
+    }
+
+    async fn for_transition(&self) -> Result<OwnedMutexGuard<HostMetadata>, String> {
+        let meta = self.active().await?;
+        // An accepted write may still be in the OS. Do not issue a successor
+        // capability until that write finishes. Termination can still kill it.
+        drop(
+            self.input
+                .try_lock()
+                .map_err(|_| "supervisor stdin write in progress")?,
+        );
+        Ok(meta)
+    }
 }
 
 enum HostedHost {
@@ -83,10 +115,10 @@ impl HostedHost {
             Self::Structured(h) => h.drain_stdout(max),
         }
     }
-    fn terminate(&mut self) -> Result<(), String> {
+    fn terminate(&self) -> Result<(), String> {
         match self {
-            Self::Pty(h) => h.terminate(),
-            Self::Structured(h) => h.terminate(),
+            Self::Pty(h) => h.terminate_shared(),
+            Self::Structured(h) => h.terminate_shared(),
         }
     }
     fn status(&self) -> SupervisorStatus {
@@ -107,23 +139,19 @@ impl HostedHost {
 /// Bounded supervisor host map. A disconnected daemon client leaves this
 /// singleton state alive; an actual sidecar process exit drops `LiveHost` and
 /// terminates its process tree as a deliberate crash-cleanup policy.
+type HostRegistry = Arc<Mutex<HashMap<String, Option<Arc<Hosted>>>>>;
+
 pub struct SupervisorState {
-    hosts: Mutex<HashMap<String, Hosted>>,
-    /// Hosts removed from `hosts` whose termination is still in flight. A
-    /// liveness probe must keep reporting them live until the sweep confirms
-    /// death: `host_live` is the daemon's authoritative sidecar-liveness
-    /// proof for expired transition records, and a host whose kill has been
-    /// issued but not confirmed dead must never be reported dead (P0-A
-    /// review, sweep window).
-    terminating: Mutex<HashSet<String>>,
+    // A None entry reserves quota and identity during spawn. A live entry
+    // remains tracked until death is confirmed, including during termination.
+    hosts: HostRegistry,
     root: std::path::PathBuf,
 }
 
 impl SupervisorState {
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self {
-            hosts: Mutex::new(HashMap::new()),
-            terminating: Mutex::new(HashSet::new()),
+            hosts: HostRegistry::default(),
             root: root.as_ref().to_path_buf(),
         }
     }
@@ -145,77 +173,87 @@ impl SupervisorState {
         size: PtySize,
         io_mode: HostIoMode,
     ) -> Result<SupervisorBinding, String> {
-        // Refuse bad TTLs before allocating a PTY/process tree.
+        manifest.validate()?;
         manifest.validate_runtime_lifetimes(unix_now())?;
-        let mut hosts = self.hosts.lock().await;
-        if hosts.len() >= MAX_HOSTS {
-            return Err("supervisor host quota reached".into());
-        }
-        if hosts.contains_key(&manifest.session_id) {
-            return Err("supervisor host already live".into());
-        }
-        let host = match io_mode {
-            HostIoMode::Pty => HostedHost::Pty(LiveHost::spawn(&command, size)?),
-            HostIoMode::StructuredPipes => {
-                HostedHost::Structured(StructuredProcessHost::spawn(&command, size)?)
+        {
+            let mut hosts = self.hosts.lock().await;
+            if hosts.len() >= MAX_HOSTS {
+                return Err("supervisor host quota reached".into());
             }
-        };
-        // Do not reserve durable identity until a PTY exists. If custody/spool
-        // creation fails, dropping this newly spawned host cleans its tree.
-        let spool = OwnerSpool::create(&self.root, manifest.clone())?;
-        let stderr_spool = matches!(io_mode, HostIoMode::StructuredPipes)
-            .then(|| OwnerSpool::create_stderr(&self.root, &manifest.session_id))
-            .transpose()?;
+            if hosts.contains_key(&manifest.session_id) {
+                return Err("supervisor host already live".into());
+            }
+            hosts.insert(manifest.session_id.clone(), None);
+        }
+        let hosts = Arc::clone(&self.hosts);
+        let root = self.root.clone();
         let binding = binding_of(&manifest);
-        hosts.insert(
-            manifest.session_id.clone(),
-            Hosted {
-                manifest,
-                spool,
-                stderr_spool,
-                host,
-            },
-        );
+        // The worker owns reservation completion even if the RPC is dropped.
+        let id = binding.session_id.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let hosted = spawn_host(&root, manifest, &command, size, io_mode);
+            let mut hosts = hosts.blocking_lock();
+            match hosted {
+                Ok(hosted) => {
+                    hosts.insert(id, Some(Arc::new(hosted)));
+                    Ok(())
+                }
+                Err(err) => {
+                    hosts.remove(&id);
+                    Err(err)
+                }
+            }
+        })
+        .await;
+        match done {
+            Ok(result) => result?,
+            Err(error) => {
+                self.hosts.lock().await.remove(&binding.session_id);
+                return Err(error.to_string());
+            }
+        }
         Ok(binding)
     }
 
     pub async fn reattach(&self, binding: &SupervisorBinding) -> Result<SupervisorStatus, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&binding.session_id)
-            .ok_or("supervisor host unavailable")?;
-        exact_identity(binding, &hosted.manifest)?;
-        Ok(hosted.host.status())
+        let host = self.host(&binding.session_id).await?;
+        let meta = host.active().await?;
+        exact_identity(binding, &meta.manifest)?;
+        Ok(host.host.status())
     }
 
-    /// Whether a host for `session_id` is still tracked by this supervisor.
-    ///
-    /// Read-only and binding-independent: daemon transition recovery uses it
-    /// as authoritative sidecar-liveness proof for expired transition records
-    /// (P0-A). A host is reported live while it is either in the live map or
-    /// in the in-flight `terminating` set, and is removed from the live map
-    /// only after its termination is confirmed; failed terminations are
-    /// re-tracked (`sweep_expired`). "Not tracked" therefore means the
-    /// sidecar was never spawned under this supervisor or was confirmed
-    /// terminated — never "we forgot about a live child" and never "we
-    /// issued a kill and are still waiting for it to die".
+    /// Binding-independent liveness proof used by daemon transition recovery.
     pub async fn host_live(&self, session_id: &str) -> bool {
-        if self.hosts.lock().await.contains_key(session_id) {
-            return true;
-        }
-        self.terminating.lock().await.contains(session_id)
+        self.hosts.lock().await.contains_key(session_id)
+    }
+
+    async fn host(&self, session_id: &str) -> Result<Arc<Hosted>, String> {
+        self.hosts
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(Clone::clone)
+            .ok_or_else(|| "supervisor host unavailable".into())
     }
 
     pub async fn write(&self, binding: &SupervisorBinding, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > MAX_STDIN_BYTES {
             return Err("supervisor stdin frame exceeds budget".into());
         }
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&binding.session_id)
-            .ok_or("supervisor host unavailable")?;
-        exact(binding, &hosted.manifest)?;
-        hosted.host.write(bytes)
+        let hosted = self.host(&binding.session_id).await?;
+        let meta = hosted.active().await?;
+        exact(binding, &meta.manifest)?;
+        let input = Arc::clone(&hosted.input)
+            .try_lock_owned()
+            .map_err(|_| "supervisor stdin write in progress")?;
+        drop(meta);
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _input = input;
+            hosted.host.write(&bytes)
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     pub async fn resize(
@@ -227,11 +265,9 @@ impl SupervisorState {
         if cols == 0 || rows == 0 || cols > 512 || rows > 512 {
             return Err("invalid supervisor PTY size".into());
         }
-        let hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get(&binding.session_id)
-            .ok_or("supervisor host unavailable")?;
-        exact(binding, &hosted.manifest)?;
+        let hosted = self.host(&binding.session_id).await?;
+        let meta = hosted.active().await?;
+        exact(binding, &meta.manifest)?;
         hosted.host.resize(cols, rows)
     }
 
@@ -242,26 +278,32 @@ impl SupervisorState {
         max_bytes: usize,
         stderr: bool,
     ) -> Result<SpoolPage, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&binding.session_id)
-            .ok_or("supervisor host unavailable")?;
-        exact(binding, &hosted.manifest)?;
-        let (bytes, truncated, _, _, _) = hosted.host.drain(stderr, max_bytes)?;
-        let spool = if stderr {
-            hosted
-                .stderr_spool
-                .as_mut()
-                .ok_or("stderr stream unavailable")?
-        } else {
-            &mut hosted.spool
-        };
-        if !bytes.is_empty() {
-            spool.append(&bytes)?;
+        if !(1..=SUPERVISOR_SPOOL_MAX_BYTES).contains(&max_bytes) {
+            return Err("invalid supervisor spool page budget".into());
         }
-        let mut page = spool.read_page(offset, max_bytes)?;
-        page.truncated |= truncated;
-        Ok(page)
+        let hosted = self.host(&binding.session_id).await?;
+        let meta = hosted.active().await?;
+        exact(binding, &meta.manifest)?;
+        // Keep the exact generation locked across the durable append, but do
+        // not block the runtime or other hosts on this host's filesystem I/O.
+        tokio::task::spawn_blocking(move || {
+            let spool = if stderr {
+                meta.stderr_spool
+                    .as_ref()
+                    .ok_or("stderr stream unavailable")?
+            } else {
+                &meta.spool
+            };
+            let (bytes, truncated, _, _, _) = hosted.host.drain(stderr, max_bytes)?;
+            if !bytes.is_empty() {
+                spool.append(&bytes)?;
+            }
+            let mut page = spool.read_page(offset, max_bytes)?;
+            page.truncated |= truncated;
+            Ok(page)
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     /// Transfer a live PTY only after exact possession of its previous binding.
@@ -275,20 +317,16 @@ impl SupervisorState {
         next_epoch: u64,
         next_binding_expires_unix: i64,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        exact(previous, &hosted.manifest)?;
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        exact(previous, &meta.manifest)?;
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let next = hosted.manifest.successor(
-            next_owner_principal,
-            next_epoch,
-            next_binding_expires_unix,
-        )?;
+        let next =
+            meta.manifest
+                .successor(next_owner_principal, next_epoch, next_binding_expires_unix)?;
         next.validate_runtime_lifetimes(unix_now())?;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
@@ -304,27 +342,23 @@ impl SupervisorState {
         transition_id: &str,
         payload_digest: &str,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        if hosted
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        if meta
             .manifest
             .matches_transition(transition_id, payload_digest)?
         {
-            return Ok(binding_of(&hosted.manifest));
+            return Ok(binding_of(&meta.manifest));
         }
-        exact(previous, &hosted.manifest)?;
+        exact(previous, &meta.manifest)?;
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let mut next = hosted.manifest.successor(
-            next_owner_principal,
-            next_epoch,
-            next_binding_expires_unix,
-        )?;
+        let mut next =
+            meta.manifest
+                .successor(next_owner_principal, next_epoch, next_binding_expires_unix)?;
         next.validate_runtime_lifetimes(unix_now())?;
         next.record_transition(transition_id, payload_digest)?;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
@@ -338,25 +372,21 @@ impl SupervisorState {
         next_epoch: u64,
         next_binding_expires_unix: i64,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        if !previous.matches(&hosted.manifest) {
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        if !previous.matches(&meta.manifest) {
             return Err("supervisor binding mismatch".into());
         }
-        if hosted.manifest.binding_expires_unix > unix_now() {
+        if meta.manifest.binding_expires_unix > unix_now() {
             return Err("supervisor binding has not expired".into());
         }
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let next = hosted.manifest.successor(
-            next_owner_principal,
-            next_epoch,
-            next_binding_expires_unix,
-        )?;
+        let next =
+            meta.manifest
+                .successor(next_owner_principal, next_epoch, next_binding_expires_unix)?;
         next.validate_runtime_lifetimes(unix_now())?;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
@@ -368,20 +398,18 @@ impl SupervisorState {
         previous: &SupervisorBinding,
         next_epoch: u64,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        exact(previous, &hosted.manifest)?;
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        exact(previous, &meta.manifest)?;
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let mut next = hosted.manifest.successor(
-            hosted.manifest.owner_principal.clone(),
+        let mut next = meta.manifest.successor(
+            meta.manifest.owner_principal.clone(),
             next_epoch,
-            hosted.manifest.binding_expires_unix,
+            meta.manifest.binding_expires_unix,
         )?;
         next.controller_attached = false;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
@@ -394,27 +422,25 @@ impl SupervisorState {
         transition_id: &str,
         payload_digest: &str,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        if hosted
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        if meta
             .manifest
             .matches_transition(transition_id, payload_digest)?
         {
-            return Ok(binding_of(&hosted.manifest));
+            return Ok(binding_of(&meta.manifest));
         }
-        exact(previous, &hosted.manifest)?;
+        exact(previous, &meta.manifest)?;
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let mut next = hosted.manifest.successor(
-            hosted.manifest.owner_principal.clone(),
+        let mut next = meta.manifest.successor(
+            meta.manifest.owner_principal.clone(),
             next_epoch,
-            hosted.manifest.binding_expires_unix,
+            meta.manifest.binding_expires_unix,
         )?;
         next.controller_attached = false;
         next.record_transition(transition_id, payload_digest)?;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
@@ -427,27 +453,24 @@ impl SupervisorState {
         next_epoch: u64,
         next_binding_expires_unix: i64,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        exact_identity(previous, &hosted.manifest)?;
-        if hosted.manifest.controller_attached {
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        exact_identity(previous, &meta.manifest)?;
+        if meta.manifest.controller_attached {
             return Err("supervisor controller is still attached".into());
         }
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let next = hosted.manifest.successor(
-            next_owner_principal,
-            next_epoch,
-            next_binding_expires_unix,
-        )?;
+        let next =
+            meta.manifest
+                .successor(next_owner_principal, next_epoch, next_binding_expires_unix)?;
         next.validate_runtime_lifetimes(unix_now())?;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
-    /// Receipt-aware claim of a controller-free durable host.
+    /// Receipt-aware claim of a controller-free durable host. As with
+    /// [`Self::claim_detached_binding`], an expired binding requires reclaim.
     pub async fn claim_idempotent(
         &self,
         previous: &SupervisorBinding,
@@ -457,34 +480,30 @@ impl SupervisorState {
         transition_id: &str,
         payload_digest: &str,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        if hosted
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        if meta
             .manifest
             .matches_transition(transition_id, payload_digest)?
         {
-            return Ok(binding_of(&hosted.manifest));
+            return Ok(binding_of(&meta.manifest));
         }
-        exact_identity(previous, &hosted.manifest)?;
-        if hosted.manifest.controller_attached {
+        exact_identity(previous, &meta.manifest)?;
+        if meta.manifest.controller_attached {
             return Err("supervisor controller is still attached".into());
         }
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let mut next = hosted.manifest.successor(
-            next_owner_principal,
-            next_epoch,
-            next_binding_expires_unix,
-        )?;
+        let mut next =
+            meta.manifest
+                .successor(next_owner_principal, next_epoch, next_binding_expires_unix)?;
         next.validate_runtime_lifetimes(unix_now())?;
         next.record_transition(transition_id, payload_digest)?;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
-    /// Receipt-aware reclaim of an expired active capability.
+    /// Receipt-aware reclaim of an expired binding, attached or detached.
     pub async fn reclaim_idempotent(
         &self,
         previous: &SupervisorBinding,
@@ -494,32 +513,28 @@ impl SupervisorState {
         transition_id: &str,
         payload_digest: &str,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        if hosted
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        if meta
             .manifest
             .matches_transition(transition_id, payload_digest)?
         {
-            return Ok(binding_of(&hosted.manifest));
+            return Ok(binding_of(&meta.manifest));
         }
-        if !previous.matches(&hosted.manifest) {
+        if !previous.matches(&meta.manifest) {
             return Err("supervisor binding mismatch".into());
         }
-        if hosted.manifest.binding_expires_unix > unix_now() {
+        if meta.manifest.binding_expires_unix > unix_now() {
             return Err("supervisor binding has not expired".into());
         }
         rotate_epoch(previous.controller_epoch, next_epoch)?;
-        let mut next = hosted.manifest.successor(
-            next_owner_principal,
-            next_epoch,
-            next_binding_expires_unix,
-        )?;
+        let mut next =
+            meta.manifest
+                .successor(next_owner_principal, next_epoch, next_binding_expires_unix)?;
         next.validate_runtime_lifetimes(unix_now())?;
         next.record_transition(transition_id, payload_digest)?;
-        hosted.spool.rotate_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.rotate_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
@@ -532,90 +547,68 @@ impl SupervisorState {
         transition_id: &str,
         payload_digest: &str,
     ) -> Result<SupervisorBinding, String> {
-        let mut hosts = self.hosts.lock().await;
-        let hosted = hosts
-            .get_mut(&previous.session_id)
-            .ok_or("supervisor host unavailable")?;
-        if hosted
+        let host = self.host(&previous.session_id).await?;
+        let mut meta = host.for_transition().await?;
+        if meta
             .manifest
             .matches_transition(transition_id, payload_digest)?
         {
-            return Ok(binding_of(&hosted.manifest));
+            return Ok(binding_of(&meta.manifest));
         }
-        exact(previous, &hosted.manifest)?;
-        let mut next = hosted.manifest.successor(
-            hosted.manifest.owner_principal.clone(),
-            hosted.manifest.controller_epoch,
+        exact(previous, &meta.manifest)?;
+        let mut next = meta.manifest.successor(
+            meta.manifest.owner_principal.clone(),
+            meta.manifest.controller_epoch,
             next_binding_expires_unix,
         )?;
         next.validate_runtime_lifetimes(unix_now())?;
         next.record_transition(transition_id, payload_digest)?;
-        hosted.spool.renew_manifest(next.clone())?;
-        hosted.manifest = next.clone();
+        meta.spool.renew_manifest(next.clone())?;
+        meta.manifest = next.clone();
         Ok(binding_of(&next))
     }
 
-    /// Terminate expired hosts in a bounded sweep. A running sidecar invokes
-    /// this periodically; every operation independently enforces expiry too.
-    ///
-    /// A host is moved into the in-flight `terminating` set *before* its
-    /// termination begins and leaves it only after the attempt completes, and
-    /// it is removed from the live map only after its termination is
-    /// confirmed; a host whose termination fails (unkillable child, transient
-    /// OS error, or a child that did not confirm exit within the bounded poll
-    /// window) is re-tracked so the next sweep retries it. Removal from the
-    /// registry is therefore the authoritative "this sidecar is dead" signal
-    /// the daemon relies on when it clears an expired transition record, and
-    /// a concurrent liveness probe can never observe an in-flight kill as
-    /// proof of death (P0-A review). Returns the number of hosts confirmed
-    /// terminated this pass.
+    /// Sweep hard host expirations. Recheck under the per-host lock and keep
+    /// failed or in-flight terminations visible to recovery.
     pub async fn sweep_expired(&self) -> usize {
-        let now = unix_now();
+        let hosts: Vec<_> = self
+            .hosts
+            .lock()
+            .await
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         let mut confirmed = 0;
-        let mut to_sweep = Vec::new();
-        {
-            let mut hosts = self.hosts.lock().await;
-            let mut terminating = self.terminating.lock().await;
-            let ids: Vec<_> = hosts
-                .iter()
-                .filter(|(_, hosted)| hosted.manifest.host_expires_unix <= now)
-                .map(|(id, _)| id.clone())
-                .take(MAX_HOSTS)
-                .collect();
-            for id in ids {
-                if let Some(hosted) = hosts.remove(&id) {
-                    // The kill is issued outside the lock; keep the host
-                    // visible to liveness probes for the whole attempt.
-                    terminating.insert(id.clone());
-                    to_sweep.push((id, hosted));
-                }
+        for host in hosts {
+            let Ok(mut meta) = Arc::clone(&host.meta).try_lock_owned() else {
+                continue;
+            };
+            if meta.retired || meta.manifest.host_expires_unix > unix_now() {
+                continue;
+            }
+            let id = meta.manifest.session_id.clone();
+            let registry = Arc::clone(&self.hosts);
+            let result = tokio::task::spawn_blocking(move || {
+                host.host.terminate()?;
+                retire(&registry, &mut meta);
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|result| result);
+            match result {
+                Ok(()) => confirmed += 1,
+                Err(err) => eprintln!("supervisor sweep: failed to terminate expired host {id} ({err}); retained for retry"),
             }
         }
-        for (id, mut hosted) in to_sweep {
-            let terminated = hosted.host.terminate();
-            match terminated {
-                Ok(()) => {
-                    // Confirmed dead: clear the in-flight marker. "Untracked"
-                    // now really means the sidecar is gone.
-                    self.terminating.lock().await.remove(&id);
-                    confirmed += 1;
-                }
-                Err(error) => {
-                    // Never claim a host is gone while its child may still be
-                    // alive: re-track it BEFORE clearing the in-flight marker
-                    // so a concurrent liveness probe can never observe an
-                    // untracked host between the two steps, and the next
-                    // sweep retries the kill.
-                    eprintln!(
-                        "supervisor sweep: failed to terminate expired host {id} ({error}); \
-retained for retry"
-                    );
-                    let mut hosts = self.hosts.lock().await;
-                    let mut terminating = self.terminating.lock().await;
-                    hosts.insert(id.clone(), hosted);
-                    terminating.remove(&id);
-                }
-            }
+        let root = self.root.clone();
+        match tokio::task::spawn_blocking(move || OwnerSpool::collect_terminated_output(&root))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("supervisor spool cleanup: {error}"),
+            Err(error) => eprintln!("supervisor spool cleanup task: {error}"),
         }
         confirmed
     }
@@ -629,20 +622,24 @@ retained for retry"
         transition_id: &str,
         payload_digest: &str,
     ) -> Result<(), String> {
-        let mut hosts = self.hosts.lock().await;
-        if let Some(hosted) = hosts.get_mut(&binding.session_id) {
-            exact(binding, &hosted.manifest)?;
-            hosted.host.terminate()?;
-            // Do not remove the host until the terminal receipt is durable:
-            // a persistence failure remains retryable without claiming a
-            // process was cleaned up when it was not.
-            hosted
-                .spool
-                .record_termination(transition_id, payload_digest)?;
-            hosts.remove(&binding.session_id);
-            return Ok(());
+        if let Ok(hosted) = self.host(&binding.session_id).await {
+            if let Ok(mut meta) = hosted.active().await {
+                exact(binding, &meta.manifest)?;
+                let transition_id = transition_id.to_owned();
+                let payload_digest = payload_digest.to_owned();
+                let registry = Arc::clone(&self.hosts);
+                return tokio::task::spawn_blocking(move || {
+                    hosted.host.terminate()?;
+                    // Keep the host tracked if persisting the receipt fails.
+                    meta.spool
+                        .record_termination(&transition_id, &payload_digest)?;
+                    retire(&registry, &mut meta);
+                    Ok(())
+                })
+                .await
+                .map_err(|err| err.to_string())?;
+            }
         }
-        drop(hosts);
         let receipt = OwnerSpool::termination_receipt(&self.root, &binding.session_id)?
             .ok_or("supervisor host unavailable")?;
         let matches_binding = receipt.session_id == binding.session_id
@@ -669,6 +666,48 @@ retained for retry"
         self.terminate_idempotent(binding, "legacy-in-process-terminate", "legacy")
             .await
     }
+}
+
+fn spawn_host(
+    root: &Path,
+    manifest: HostManifest,
+    command: &PtyCommand,
+    size: PtySize,
+    io_mode: HostIoMode,
+) -> Result<Hosted, String> {
+    manifest.validate_runtime_lifetimes(unix_now())?;
+    // Reserve the durable identity before launching any external side effect.
+    // An existing claim (including a retired host) must never start a child.
+    let spool = OwnerSpool::create(root, manifest.clone())?;
+    let stderr_spool = matches!(io_mode, HostIoMode::StructuredPipes)
+        .then(|| OwnerSpool::create_stderr(root, &manifest.session_id))
+        .transpose()?;
+    let host = match io_mode {
+        HostIoMode::Pty => HostedHost::Pty(LiveHost::spawn(command, size)?),
+        HostIoMode::StructuredPipes => {
+            HostedHost::Structured(StructuredProcessHost::spawn(command, size)?)
+        }
+    };
+    Ok(Hosted {
+        meta: Arc::new(Mutex::new(HostMetadata {
+            manifest,
+            spool,
+            stderr_spool,
+            retired: false,
+        })),
+        input: Arc::default(),
+        host,
+    })
+}
+
+fn retire(registry: &HostRegistry, meta: &mut HostMetadata) {
+    // Called with the host's metadata locked; operations that had already
+    // cloned its Arc must still reject the retired generation.
+    meta.retired = true;
+    if let Err(error) = meta.spool.prune_output() {
+        eprintln!("supervisor spool cleanup: {error}");
+    }
+    registry.blocking_lock().remove(&meta.manifest.session_id);
 }
 
 fn binding_of(manifest: &HostManifest) -> SupervisorBinding {
@@ -945,101 +984,6 @@ mod tests {
             0,
             "a second sweep has nothing left to terminate"
         );
-        let _ = binding;
-    }
-
-    /// P0-A review (sweep window): a host whose termination is in flight must
-    /// still be reported live by `host_live`. The old code removed the host
-    /// from the registry before issuing the kill, so a concurrent liveness
-    /// probe — the daemon's authoritative sidecar-death proof for expired
-    /// transition records — could observe "not tracked" while the sidecar was
-    /// still alive, and recovery could clear the record over a live host.
-    /// The in-flight `terminating` set closes that window: probes see live
-    /// until the sweep confirms death, and only then is the host untracked.
-    #[tokio::test]
-    async fn host_live_reports_in_flight_termination_as_live_until_confirmed() {
-        let root = tempdir().unwrap();
-        let state = SupervisorState::new(root.path());
-        let binding = state
-            .spawn(
-                HostManifest::new(
-                    "ses_inflight",
-                    "dev",
-                    "ws",
-                    "owner",
-                    1,
-                    unix_now() + 1,
-                    unix_now() + 2,
-                )
-                .unwrap(),
-                shell_command(),
-                PtySize::default(),
-            )
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-        // Simulate the exact in-flight window `sweep_expired` now maintains:
-        // the host is out of the live map (kill issued) but still in
-        // `terminating` until the attempt completes. Liveness probes must
-        // report live in this window.
-        {
-            let mut hosts = state.hosts.lock().await;
-            let hosted = hosts.remove("ses_inflight").expect("expired host present");
-            state.terminating.lock().await.insert("ses_inflight".into());
-            // Dropping `hosted` runs its best-effort Drop cleanup; the
-            // registry state is what the probe observes, and it must not
-            // report dead.
-            drop(hosted);
-        }
-        assert!(
-            state.host_live("ses_inflight").await,
-            "an in-flight termination must still be reported live so recovery retains the record"
-        );
-
-        // Once the attempt completes (confirmed dead), the host is untracked
-        // and probes report dead — the authoritative "sidecar is dead" signal.
-        state.terminating.lock().await.remove("ses_inflight");
-        assert!(
-            !state.host_live("ses_inflight").await,
-            "a confirmed-terminated host must no longer be reported live"
-        );
-        let _ = binding;
-    }
-
-    /// P0-A review (sweep window): `sweep_expired` must keep the host
-    /// visible to liveness probes across the whole termination attempt and
-    /// leave no in-flight residue — a failed terminate re-tracks the host
-    /// (still live), and a confirmed terminate untracks it (dead).
-    #[tokio::test]
-    async fn sweep_expired_keeps_hosts_tracked_until_death_is_confirmed() {
-        let root = tempdir().unwrap();
-        let state = SupervisorState::new(root.path());
-        let binding = state
-            .spawn(
-                HostManifest::new(
-                    "ses_sweep_window",
-                    "dev",
-                    "ws",
-                    "owner",
-                    1,
-                    unix_now() + 1,
-                    unix_now() + 2,
-                )
-                .unwrap(),
-                shell_command(),
-                PtySize::default(),
-            )
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-        assert_eq!(state.sweep_expired().await, 1);
-        assert!(
-            state.terminating.lock().await.is_empty(),
-            "sweep must leave no in-flight termination residue"
-        );
-        assert!(!state.host_live("ses_sweep_window").await);
         let _ = binding;
     }
 

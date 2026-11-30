@@ -29,13 +29,17 @@ mod engine;
 mod error;
 mod github;
 mod install;
+mod install_fs;
 mod limits;
+mod package_manager;
 mod platform;
 mod redaction;
 mod semver_util;
 mod settings;
+pub mod slot_manager;
 mod transport;
 mod trust;
+pub mod tuf_chain;
 mod verify;
 
 pub use archive::extract_required_binaries;
@@ -45,14 +49,15 @@ pub use error::{UpdateError, UpdateResult};
 pub use github::{ReleaseMeta, SelectedRelease, DEFAULT_REPOSITORY};
 pub use install::{
     apply_binaries, current_install_dir, finalize_apply, finalize_interrupted_commit,
-    interrupted_apply_pending, is_homebrew_install, recover_interrupted_apply, rollback_apply,
-    verify_applied_binaries, ApplyReport,
+    interrupted_apply_pending, recover_interrupted_apply, rollback_apply, verify_applied_binaries,
+    ApplyReport,
 };
 pub use limits::{
     ALLOWED_DOC_FILES, DOWNLOAD_TIMEOUT_SECS, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_CHECKSUMS_BYTES, MAX_ENTRY_UNCOMPRESSED_BYTES, MAX_METADATA_BYTES, MAX_SIGNATURE_BYTES,
     MAX_TOTAL_UNCOMPRESSED_BYTES, METADATA_TIMEOUT_SECS,
 };
+pub use package_manager::{detect_package_manager, PackageManager};
 pub use platform::{
     binary_file_name, binary_file_name_for, select_platform_asset, select_platform_asset_for,
     ArchiveKind, PlatformAsset, REQUIRED_BINARIES,
@@ -64,8 +69,8 @@ pub use settings::{
     UpdateSettings,
 };
 pub use transport::{
-    host_allowed, validate_url_host, FetchKind, FetchRequest, FetchResponse, HttpTransport,
-    MapTransport, ALLOWED_HOSTS,
+    host_allowed, validate_redirect_hop, validate_url_host, FetchKind, FetchRequest, FetchResponse,
+    HttpTransport, MapTransport, ALLOWED_HOSTS, MAX_REDIRECT_HOPS,
 };
 pub use trust::{TrustRoot, EMBEDDED_MINISIGN_PUB, MINISIGN_FINGERPRINT_SHA256, MINISIGN_KEY_ID};
 pub use verify::{download_and_verify, VerifiedArtifacts};
@@ -133,6 +138,12 @@ mod tests {
         assert!(host_allowed("github.com"));
         assert!(host_allowed("objects.githubusercontent.com"));
         assert!(!host_allowed("evil.example"));
+        assert!(!host_allowed("evil.github.com"));
+        assert!(!host_allowed("github-releases.githubusercontent.com"));
+        assert!(!host_allowed("objects.githubusercontent.com.evil.example"));
+        assert!(validate_redirect_hop(0, "https://objects.githubusercontent.com/a").is_ok());
+        assert!(validate_redirect_hop(MAX_REDIRECT_HOPS, "https://github.com/a").is_err());
+        assert!(validate_redirect_hop(1, "https://evil.github.com/a").is_err());
         assert!(validate_url_host("https://evil.example/a").is_err());
         assert!(validate_url_host("http://github.com/a").is_err());
     }

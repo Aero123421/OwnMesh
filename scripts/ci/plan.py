@@ -76,6 +76,9 @@ SECURITY_PREFIXES = (
     "crates/ownmesh-fs/",
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
+    "crates/ownmesh-client/",
+    "crates/ownmesh-notify/",
+    "crates/ownmesh-net/",
     "packages/control-plane/src/oauth.ts",
     "packages/control-plane/src/owner-auth.ts",
     "packages/control-plane/src/mcp.ts",
@@ -92,6 +95,7 @@ WINDOWS_SENSITIVE = (
     "crates/ownmesh-broker/",
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
+    "crates/ownmesh-notify/",
     "installers/",
     "packaging/",
 )
@@ -103,6 +107,7 @@ MACOS_SENSITIVE = (
     "crates/ownmesh-broker/",
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
+    "crates/ownmesh-notify/",
     "installers/",
     "packaging/",
 )

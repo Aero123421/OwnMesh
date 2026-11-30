@@ -16,8 +16,12 @@
     clippy::needless_borrows_for_generic_args
 )]
 
+mod collect;
 mod env_sanitize;
 mod prepared;
+pub mod sandbox;
+#[cfg(unix)]
+pub mod unix_io;
 
 pub use env_sanitize::{is_denied_env_key, sanitize_caller_env};
 pub use prepared::{
@@ -34,8 +38,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::watch;
 
 /// Stable crate name used by diagnostics and tests.
@@ -128,17 +131,17 @@ const SHELL_BINARIES: &[&str] = &[
 /// Interpreter / script-host stems always classified as raw (conservative).
 const INTERPRETER_BINARIES: &[&str] = &[
     "python",
-    "python2",
-    "python3",
     "py",
     "node",
     "nodejs",
     "deno",
     "bun",
+    "pypy",
     "ruby",
     "perl",
     "php",
     "lua",
+    "luajit",
     "tclsh",
     "wish",
     "osascript",
@@ -147,6 +150,23 @@ const INTERPRETER_BINARIES: &[&str] = &[
     "mshta",
     "csi",
     "pwsh-preview",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "find",
+    "xargs",
+    "busybox",
+    "timeout",
+    "nohup",
+    "stdbuf",
+    "setsid",
+    "strace",
+    "gdb",
+];
+
+const VERSIONED_INTERPRETERS: &[&str] = &[
+    "python", "pypy", "ruby", "perl", "php", "lua", "luajit", "tclsh", "wish", "node", "nodejs",
 ];
 
 /// Script-like extensions that must never be treated as pinned native binaries.
@@ -230,8 +250,13 @@ pub fn program_basename(program: &str) -> &str {
 fn strip_windows_executable_ext(name: &str) -> &str {
     const EXTS: &[&str] = &[".exe", ".bat", ".cmd", ".com"];
     for ext in EXTS {
-        if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            return &name[..name.len() - ext.len()];
+        if let Some(split) = name.len().checked_sub(ext.len()) {
+            if name
+                .get(split..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+            {
+                return &name[..split];
+            }
         }
     }
     name
@@ -250,15 +275,17 @@ fn known_shell_name(program: &str) -> bool {
 }
 
 fn known_interpreter_name(program: &str) -> bool {
-    let base = program_basename(program);
-    if base.is_empty() {
-        return false;
-    }
-    let stem = strip_windows_executable_ext(base);
-    !stem.is_empty()
-        && INTERPRETER_BINARIES
-            .iter()
-            .any(|name| stem.eq_ignore_ascii_case(name))
+    let stem = strip_windows_executable_ext(program_basename(program));
+    INTERPRETER_BINARIES
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+        || VERSIONED_INTERPRETERS.iter().any(|name| {
+            stem.get(..name.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                && stem[name.len()..]
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 fn script_extension(program: &str) -> bool {
@@ -1137,17 +1164,15 @@ fn cmd_bare_unsafe(token: &str) -> bool {
         .any(|c| matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^'))
 }
 
-/// True when `token` can be passed as one *separate* argv entry to a spawner
-/// that quotes tokens containing whitespace (portable-pty `append_quoted`).
-/// Quoted cmd metacharacters are literal, so a token with whitespace (and
-/// therefore quoted) may safely contain `& | < > ( ) ^`; a bare token with
-/// those characters cannot.
+/// Only ASCII space reliably triggers quoting in both Windows spawners.
+/// Do not pass quoted trailing backslashes through `cmd.exe`'s different
+/// quote parser, or accept Unicode whitespace as a quoting boundary.
 fn cmd_token_safe(token: &str) -> bool {
-    if cmd_always_unsafe(token) {
+    if cmd_always_unsafe(token) || token.chars().any(|c| c.is_whitespace() && c != ' ') {
         return false;
     }
-    if token.contains(char::is_whitespace) {
-        return true;
+    if token.contains(' ') {
+        return !token.ends_with('\\') && !token.contains('^');
     }
     !cmd_bare_unsafe(token)
 }
@@ -1287,6 +1312,30 @@ pub fn windows_system_cmd_exe(system_root: Option<&str>) -> String {
         .filter(|root| !root.is_empty())
         .unwrap_or("C:\\Windows");
     format!("{}\\System32\\cmd.exe", root.trim_end_matches(['/', '\\']))
+}
+
+/// Return an absolute path for the Windows process-tree termination fallback.
+#[cfg(windows)]
+#[must_use]
+pub fn windows_system_taskkill_exe(system_root: Option<&Path>) -> PathBuf {
+    system_root
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| Path::new(r"C:\Windows"))
+        .join(r"System32\taskkill.exe")
+}
+
+/// Signal a dedicated Unix child process group. Callers must retain ownership
+/// of the unreaped group leader until all signals have been sent.
+#[cfg(unix)]
+pub fn signal_child_process_group(pid: u32, force: bool) -> std::io::Result<()> {
+    use rustix::process::{kill_process_group, Pid, Signal};
+    let group = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .filter(|group| group.as_raw_nonzero().get() > 0)
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    kill_process_group(group, if force { Signal::KILL } else { Signal::TERM })?;
+    Ok(())
 }
 
 /// Build a `cmd.exe` argv that launches a `.cmd`/`.bat` script while
@@ -1685,16 +1734,20 @@ pub struct RunRequest {
     /// Wall-clock timeout. `None` = no timeout.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
-    /// Max combined captured bytes for stdout+stderr.
+    /// Max combined captured bytes for stdout+stderr. After reaching the cap,
+    /// keep the beginning and a rolling tail while draining both streams.
     #[serde(default = "default_max_output")]
     pub max_output_bytes: usize,
     /// Client-supplied idempotency key (optional).
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Required OS confinement; launch fails closed when it cannot be enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<sandbox::SandboxProfile>,
 }
 
 fn default_max_output() -> usize {
-    256 * 1024
+    192 * 1024
 }
 
 /// Absolute ceiling for captured stdout+stderr (bytes).
@@ -1869,27 +1922,38 @@ impl IdempotencyJournal {
 #[must_use]
 pub fn request_fingerprint(req: &RunRequest) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(format!("{:?}", req.kind).as_bytes());
-    hasher.update(req.program.as_bytes());
-    for a in &req.args {
-        hasher.update(a.as_bytes());
-        hasher.update([0]);
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    field(req.kind.as_str().as_bytes());
+    field(req.program.as_bytes());
+    field(&(req.args.len() as u64).to_le_bytes());
+    for arg in &req.args {
+        field(arg.as_bytes());
     }
+    field(&[u8::from(req.cwd.is_some())]);
     if let Some(cwd) = &req.cwd {
-        hasher.update(cwd.to_string_lossy().as_bytes());
+        field(cwd.as_os_str().as_encoded_bytes());
     }
-    hasher.update([0]);
-    let mut env_entries: Vec<(&str, &str)> = req
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let mut env_entries: Vec<_> = req.env.iter().collect();
     env_entries.sort_unstable();
-    for (k, v) in env_entries {
-        hasher.update(k.as_bytes());
-        hasher.update([b'=']);
-        hasher.update(v.as_bytes());
-        hasher.update([0]);
+    field(&(env_entries.len() as u64).to_le_bytes());
+    for (key, value) in env_entries {
+        field(key.as_bytes());
+        field(value.as_bytes());
+    }
+    field(&[u8::from(req.stdin.is_some())]);
+    if let Some(input) = &req.stdin {
+        field(input.as_bytes());
+    }
+    field(&[u8::from(req.timeout_ms.is_some())]);
+    if let Some(timeout) = req.timeout_ms {
+        field(&timeout.to_le_bytes());
+    }
+    field(&(req.max_output_bytes as u64).to_le_bytes());
+    if let Some(profile) = &req.sandbox {
+        field(&serde_json::to_vec(profile).expect("sandbox profile serializes"));
     }
     hex::encode(hasher.finalize())
 }
@@ -2168,213 +2232,6 @@ fn decode_output(data: &[u8]) -> DecodedOutput {
     }
 }
 
-/// Kill a process tree. Unix uses process-group signal; Windows uses taskkill /T.
-fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        // `kill(2)` with a negative PID targets the process group created by
-        // `process_group(0)`.  Do not shell out to a `kill` utility: its
-        // option parsing can treat a negative group id as another signal and
-        // silently leave descendants alive.
-        if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        }
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-/// Best-effort process-tree containment after timeout/cancel/limit.
-/// Returns the exit code when `wait` completes within the grace period.
-async fn kill_child(child: &mut Child) -> Option<i32> {
-    if let Some(pid) = child.id() {
-        kill_process_tree(pid);
-    }
-    let _ = child.start_kill();
-    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
-        Ok(Ok(status)) => status.code(),
-        _ => None,
-    }
-}
-
-/// Stream stdout/stderr into independently capped rings. Never `read_to_end`
-/// an attacker-controlled pipe. Apply backpressure by stopping reads and killing
-/// the process when the aggregate byte budget is exhausted.
-#[allow(unused_assignments)] // terminal branches assign flags then break.
-#[allow(clippy::too_many_lines)]
-async fn collect_bounded_output(
-    child: &mut Child,
-    max_output_bytes: usize,
-    timeout: Option<Duration>,
-    mut cancel: Option<watch::Receiver<bool>>,
-) -> ExecResult<(Option<i32>, Vec<u8>, Vec<u8>, bool, bool, bool)> {
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let mut stdout_buf: Vec<u8> = Vec::new();
-    let mut stderr_buf: Vec<u8> = Vec::new();
-    let mut stdout_done = stdout.is_none();
-    let mut stderr_done = stderr.is_none();
-    let mut truncated = false;
-    let mut cancelled = false;
-    let mut timed_out = false;
-    let mut exit_code: Option<i32> = None;
-    let mut status_done = false;
-    let mut stdout_chunk = [0_u8; 8192];
-    let mut stderr_chunk = [0_u8; 8192];
-    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
-
-    loop {
-        if cancelled || timed_out {
-            break;
-        }
-        if status_done && stdout_done && stderr_done {
-            break;
-        }
-
-        let budget_left = max_output_bytes
-            .saturating_sub(stdout_buf.len())
-            .saturating_sub(stderr_buf.len());
-        if budget_left == 0 && !(stdout_done && stderr_done) {
-            truncated = true;
-            // Drop pipes before kill so producers unblock, then contain the tree.
-            stdout = None;
-            stderr = None;
-            stdout_done = true;
-            stderr_done = true;
-            if !status_done {
-                exit_code = kill_child(child).await;
-                status_done = true;
-            }
-            break;
-        }
-
-        tokio::select! {
-            biased;
-
-            changed = async {
-                if let Some(rx) = cancel.as_mut() {
-                    if *rx.borrow() {
-                        return true;
-                    }
-                    let _ = rx.changed().await;
-                    *rx.borrow()
-                } else {
-                    std::future::pending::<bool>().await
-                }
-            } => {
-                if changed {
-                    cancelled = true;
-                    stdout = None;
-                    stderr = None;
-                    stdout_done = true;
-                    stderr_done = true;
-                    if !status_done {
-                        exit_code = kill_child(child).await;
-                        status_done = true;
-                    }
-                }
-            }
-
-            () = async {
-                if let Some(deadline) = deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if deadline.is_some() && !timed_out => {
-                timed_out = true;
-                stdout = None;
-                stderr = None;
-                stdout_done = true;
-                stderr_done = true;
-                if !status_done {
-                    exit_code = kill_child(child).await;
-                    status_done = true;
-                }
-            }
-
-            read = async {
-                match stdout.as_mut() {
-                    Some(pipe) => pipe.read(&mut stdout_chunk).await,
-                    None => std::future::pending().await,
-                }
-            }, if !stdout_done => {
-                match read {
-                    Ok(0) | Err(_) => stdout_done = true,
-                    Ok(n) => {
-                        let take = n.min(budget_left);
-                        stdout_buf.extend_from_slice(&stdout_chunk[..take]);
-                        if take < n || stdout_buf.len() + stderr_buf.len() >= max_output_bytes {
-                            truncated = true;
-                            stdout = None;
-                            stderr = None;
-                            stdout_done = true;
-                            stderr_done = true;
-                            if !status_done {
-                                exit_code = kill_child(child).await;
-                                status_done = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            read = async {
-                match stderr.as_mut() {
-                    Some(pipe) => pipe.read(&mut stderr_chunk).await,
-                    None => std::future::pending().await,
-                }
-            }, if !stderr_done => {
-                match read {
-                    Ok(0) | Err(_) => stderr_done = true,
-                    Ok(n) => {
-                        let take = n.min(budget_left);
-                        stderr_buf.extend_from_slice(&stderr_chunk[..take]);
-                        if take < n || stdout_buf.len() + stderr_buf.len() >= max_output_bytes {
-                            truncated = true;
-                            stdout = None;
-                            stderr = None;
-                            stdout_done = true;
-                            stderr_done = true;
-                            if !status_done {
-                                exit_code = kill_child(child).await;
-                                status_done = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            status = child.wait(), if !status_done => {
-                match status {
-                    Ok(st) => {
-                        exit_code = st.code();
-                        status_done = true;
-                    }
-                    Err(err) => return Err(ExecError::Io(err)),
-                }
-            }
-        }
-    }
-
-    Ok((
-        exit_code, stdout_buf, stderr_buf, truncated, timed_out, cancelled,
-    ))
-}
-
 /// Run a command, optionally consulting/updating an idempotency journal.
 pub async fn run_command(
     req: &RunRequest,
@@ -2435,6 +2292,10 @@ async fn run_command_cancellable_inner(
     } else {
         None
     };
+    let _sandbox_tmp = match ordinary_command.as_mut() {
+        Some(command) => sandbox::attach_ordinary(command, capped.sandbox.as_ref())?,
+        None => None,
+    };
     if let (Some(key), Some(j)) = (capped.idempotency_key.as_deref(), journal.as_deref_mut()) {
         if let Some(prev) = j.get(key) {
             let mut replayed = prev.clone();
@@ -2467,20 +2328,17 @@ async fn run_command_cancellable_inner(
     // invariant that every prepared handle outlives the launched process.
     let pid = child.id();
 
-    if let Some(input) = &capped.stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(input.as_bytes()).await;
-            drop(stdin);
-        }
-    }
-
     let timeout = capped.timeout_ms.map(Duration::from_millis);
     // Box the select-heavy collector so callers stay under clippy large_futures.
-    let (exit_code, stdout_raw, stderr_raw, truncated, timed_out, cancelled) = Box::pin(
-        collect_bounded_output(&mut child, max_output_bytes, timeout, cancel),
-    )
-    .await?;
+    let (exit_code, stdout_raw, stderr_raw, truncated, timed_out, cancelled) =
+        Box::pin(collect::collect_bounded_output(
+            &mut child,
+            capped.stdin.as_deref(),
+            max_output_bytes,
+            timeout,
+            cancel,
+        ))
+        .await?;
     drop(prepared_command);
 
     if cancelled {
@@ -2611,6 +2469,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2623,6 +2482,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let res = run_command(&req, None).await.unwrap();
         assert_eq!(res.exit_code, Some(0));
@@ -2686,6 +2546,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 4096,
             idempotency_key: Some("op-1".into()),
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2698,6 +2559,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 4096,
             idempotency_key: Some("op-1".into()),
+            sandbox: None,
         };
         let first = run_command(&req, Some(&mut j)).await.unwrap();
         assert!(!first.replayed);
@@ -2724,6 +2586,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 8 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2739,6 +2602,7 @@ mod tests {
             timeout_ms: Some(10_000),
             max_output_bytes: 8 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let res = tokio::time::timeout(Duration::from_secs(12), run_command(&req, None))
             .await
@@ -2765,6 +2629,7 @@ mod tests {
             timeout_ms: Some(60_000),
             max_output_bytes: 4096,
             idempotency_key: None,
+            sandbox: None,
         };
         #[cfg(not(windows))]
         let req = RunRequest {
@@ -2777,6 +2642,7 @@ mod tests {
             timeout_ms: Some(60_000),
             max_output_bytes: 4096,
             idempotency_key: None,
+            sandbox: None,
         };
         let join = tokio::spawn(async move { run_command_cancellable(&req, None, Some(rx)).await });
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2821,6 +2687,7 @@ mod tests {
                 timeout_ms: Some(60_000),
                 max_output_bytes: 4096,
                 idempotency_key: None,
+                sandbox: None,
             }
         };
         #[cfg(not(windows))]
@@ -2837,6 +2704,7 @@ mod tests {
                 timeout_ms: Some(60_000),
                 max_output_bytes: 4096,
                 idempotency_key: None,
+                sandbox: None,
             }
         };
 
@@ -2881,6 +2749,7 @@ mod tests {
             timeout_ms: None,
             max_output_bytes: 10,
             idempotency_key: None,
+            sandbox: None,
         };
         assert_eq!(request_fingerprint(&req), request_fingerprint(&req));
     }
@@ -2997,6 +2866,48 @@ mod tests {
                     "args_have_shell_exec_flag should detect {args:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn versioned_interpreters_and_execution_wrappers_are_raw() {
+        for program in [
+            "/opt/python3.12",
+            r"C:\Tools\PYTHON3.13.EXE",
+            "ruby3.2",
+            "perl5.38",
+            "php8.3",
+            "lua5.4",
+            "pypy3.10",
+            "tclsh8.6",
+            "awk",
+            "find",
+            "xargs",
+            "busybox",
+            "timeout",
+            "nohup",
+            "stdbuf",
+            "setsid",
+            "strace",
+            "gdb.exe",
+        ] {
+            assert_eq!(
+                classify_command_kind(CommandKind::Structured, program, &[]),
+                CommandKind::RawShell,
+                "{program}"
+            );
+        }
+        for program in [
+            "python-tool",
+            "python3.12-helper",
+            "échox",
+            "gdbserver-helper",
+        ] {
+            assert_eq!(
+                classify_command_kind(CommandKind::Structured, program, &[]),
+                CommandKind::Structured,
+                "{program}"
+            );
         }
     }
 
@@ -3457,6 +3368,7 @@ mod tests {
             timeout_ms: Some(5_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let cmd = build_command(&req).expect("build_command");
         let program = cmd.as_std().get_program().to_string_lossy().into_owned();
@@ -3665,6 +3577,7 @@ mod tests {
             timeout_ms: Some(5_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let err = run_command(&req, None).await.unwrap_err();
         let msg = err.to_string();
@@ -3795,11 +3708,21 @@ mod tests {
         assert!(cmd_token_safe("a&b c"));
         assert!(cmd_token_safe("Program Files (x86)"));
         // Always unsafe.
-        for token in ["a\"b", "100%", "bang!", "x\ny", "a\rb"] {
+        for token in ["a\"b", "100%", "bang!", "x\ny", "a\rb", "a b\\", "a^ b"] {
             assert!(!cmd_token_safe(token), "{token:?} must be rejected");
         }
-        // Bare metachars are unsafe.
-        for token in ["a&b", "a|b", "a<b", "a>b", "(a)", "a^b"] {
+        // Bare metacharacters are unsafe even with Unicode-only whitespace.
+        for token in [
+            "a&b",
+            "a|b",
+            "a<b",
+            "a>b",
+            "(a)",
+            "a^b",
+            "a\u{a0}&b",
+            "a\u{2003}|b",
+            "a\u{3000}>b",
+        ] {
             assert!(!cmd_token_safe(token), "{token:?} must be rejected");
         }
     }
@@ -4077,6 +4000,9 @@ mod tests {
             matches!(err, ExecError::Spawn(ref msg) if msg.contains("LD_PRELOAD")),
             "unexpected error for denied env key: {err:?}"
         );
+        for (key, value) in [("", "1"), ("A=B", "1"), ("A\0B", "1"), ("A", "1\0")] {
+            assert!(sanitize_caller_env(&HashMap::from([(key.into(), value.into())])).is_err());
+        }
     }
 
     #[test]
@@ -4091,6 +4017,7 @@ mod tests {
             timeout_ms: None,
             max_output_bytes: 1024,
             idempotency_key: None,
+            sandbox: None,
         };
 
         let mut with_env_a = base.clone();
@@ -4105,6 +4032,12 @@ mod tests {
         with_different_val.env.insert("ALPHA".into(), "9".into());
         with_different_val.env.insert("BETA".into(), "2".into());
 
+        let mut with_stdin = base.clone();
+        with_stdin.stdin = Some(String::new());
+        assert_ne!(request_fingerprint(&base), request_fingerprint(&with_stdin));
+        let empty_stdin = request_fingerprint(&with_stdin);
+        with_stdin.stdin = Some("input".into());
+        assert_ne!(empty_stdin, request_fingerprint(&with_stdin));
         assert_ne!(request_fingerprint(&base), request_fingerprint(&with_env_a));
         assert_eq!(
             request_fingerprint(&with_env_a),
@@ -4129,6 +4062,7 @@ mod tests {
             timeout_ms: Some(5_000),
             max_output_bytes: 64 * 1024,
             idempotency_key: None,
+            sandbox: None,
         };
         let cmd = build_command(&req).expect("RawShell build_command");
         assert_eq!(cmd.as_std().get_program(), std::ffi::OsStr::new("/bin/sh"));

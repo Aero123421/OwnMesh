@@ -5,6 +5,12 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+pub use crate::cli_policy::{GrantsCmd, PolicyCmd, PolicyPresetArg, PolicyRuleCmd};
+pub use crate::cli_v2::{
+    AuditCmd, CpArgs, NotifyCmd, NotifyKindArg, OnConflict, PasskeyCmd, SandboxCmd,
+    SandboxDoctorArgs, TransfersArgs, TransfersCmd, UpArgs, UpdateChannelArg,
+};
+
 /// `OwnMesh` command-line interface.
 #[derive(Debug, Parser)]
 #[command(
@@ -99,6 +105,26 @@ pub enum Commands {
     Mcp(McpCmd),
     /// Shell completion scripts.
     Completion(CompletionArgs),
+    /// OS sandbox diagnostics.
+    #[command(subcommand)]
+    Sandbox(SandboxCmd),
+    /// Approval notification settings (privacy default: off).
+    #[command(subcommand)]
+    Notify(NotifyCmd),
+    /// Owner passkeys on the control plane.
+    #[command(subcommand)]
+    Passkey(PasskeyCmd),
+    /// Copy a file between devices (`device:path` or `device:ws_id/path`).
+    Cp(CpArgs),
+    /// List or cancel transfers (shorthand for `transfer list|cancel`).
+    Transfers(TransfersArgs),
+    /// One-command onboarding: preflight, sandbox probe, config, enroll.
+    Up(UpArgs),
+    /// Audit log tools.
+    #[command(subcommand)]
+    Audit(AuditCmd),
+    /// Launch the bundled terminal UI (same as running with no subcommand).
+    Tui,
 }
 
 /// `ownmesh setup` arguments.
@@ -114,9 +140,9 @@ pub struct SetupArgs {
     #[arg(long, value_name = "ID")]
     pub instance_id: Option<String>,
 
-    /// Policy preset: workspace_only | recommended | full_user_access | full_access.
-    #[arg(long, value_name = "NAME")]
-    pub policy_preset: Option<String>,
+    /// Policy preset.
+    #[arg(long, value_enum, value_name = "NAME")]
+    pub policy_preset: Option<PolicyPresetArg>,
 
     /// UI / CLI language tag (e.g. en-US, ja-JP).
     #[arg(long)]
@@ -230,7 +256,11 @@ pub enum InstanceCmd {
 #[derive(Debug, Subcommand)]
 pub enum DeviceCmd {
     /// Enroll this machine as a device.
-    Enroll,
+    Enroll {
+        /// Device display name (skips the name prompt).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// List known devices.
     List,
     /// Show a device.
@@ -348,14 +378,25 @@ pub struct ExecArgs {
     #[arg(long)]
     pub raw_shell: bool,
     /// Timeout in milliseconds.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "timeout")]
     pub timeout_ms: Option<u64>,
+    /// Timeout as a duration (`30s`, `15m`).
+    #[arg(long, value_name = "DUR", value_parser = crate::cli_v2::exec_timeout_ms)]
+    pub timeout: Option<u64>,
     /// Request the installed privileged broker (Linux only; fail closed elsewhere).
     #[arg(long)]
     pub elevated: bool,
     /// Command and arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+impl ExecArgs {
+    /// `--timeout` (duration) or `--timeout-ms`, whichever was given.
+    #[must_use]
+    pub fn effective_timeout_ms(&self) -> Option<u64> {
+        self.timeout.or(self.timeout_ms)
+    }
 }
 
 /// `ownmesh process` subcommands.
@@ -468,8 +509,8 @@ pub enum ApprovalCmd {
         /// It is never issued for `command.run` — commands always re-ask.
         #[arg(long)]
         grant: bool,
-        /// Temporary grant lifetime in seconds (with `--grant`).
-        #[arg(long, requires = "grant", value_parser = clap::value_parser!(i64).range(1..=86_400))]
+        /// Temporary grant lifetime (`15m`, `1h`, or seconds; with `--grant`).
+        #[arg(long = "grant-ttl", visible_alias = "grant-seconds", value_name = "DUR", requires = "grant", value_parser = crate::cli_v2::approval_grant_ttl)]
         grant_seconds: Option<i64>,
         /// Optional exact-once key for scripted retries (generated when omitted).
         #[arg(long)]
@@ -485,75 +526,6 @@ pub enum ApprovalCmd {
     },
     /// Watch the approval queue.
     Watch,
-}
-
-/// `ownmesh policy` subcommands.
-#[derive(Debug, Subcommand)]
-pub enum PolicyCmd {
-    /// Show effective policy.
-    Show,
-    /// Select a built-in preset.
-    Preset {
-        /// Preset name.
-        name: String,
-        /// Whether an exact-bound remote MCP invocation may satisfy ordinary policy Ask.
-        #[arg(long)]
-        delegate_remote_mcp: Option<bool>,
-        /// Optional exact-once key for scripted retries (generated when omitted).
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Add or remove one bounded structured rule.
-    #[command(subcommand)]
-    Rule(PolicyRuleCmd),
-    /// Validate policy files.
-    Validate,
-    /// Explain a decision.
-    Explain {
-        /// Operation description.
-        query: String,
-        /// Workspace-relative path targeted by the operation.
-        #[arg(long)]
-        path: Option<String>,
-        /// Workspace in which the path is resolved (default workspace when omitted).
-        #[arg(long)]
-        workspace_id: Option<String>,
-    },
-}
-
-/// `ownmesh grants` subcommands.
-#[derive(Debug, Subcommand)]
-pub enum GrantsCmd {
-    /// List device-local grants.
-    List,
-    /// Show one grant.
-    Show {
-        /// Grant id.
-        id: String,
-    },
-    /// Revoke one grant immediately.
-    Revoke {
-        /// Grant id.
-        id: String,
-    },
-    /// Mint a passkey-approved bounded tool grant (Ask-only lift, TTL ≤ 4h).
-    Mint {
-        /// Canonical tool name (repeatable). No wildcards.
-        #[arg(long = "tool", required = true)]
-        tools: Vec<String>,
-        /// Lifetime in seconds (1..=14400).
-        #[arg(long, value_parser = clap::value_parser!(i64).range(1..=14_400))]
-        ttl_seconds: i64,
-        /// Optional max uses.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
-        max_uses: Option<u32>,
-        /// Optional workspace id.
-        #[arg(long)]
-        workspace_id: Option<String>,
-        /// Optional exact-once key for scripted retries (generated when omitted).
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
 }
 
 /// `ownmesh transfer` subcommands.
@@ -580,8 +552,8 @@ pub enum TransferCmd {
         /// Caller-chosen key making this plan safe to retry (1–256 bytes).
         #[arg(long)]
         idempotency_key: String,
-        /// Immutable plan lifetime in seconds (60–86400; default 3600).
-        #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u32).range(60..=86_400))]
+        /// Immutable plan lifetime (`1h`, or seconds; 1m..=24h; default 1h).
+        #[arg(long = "ttl", visible_alias = "ttl-seconds", value_name = "DUR", default_value = "3600", value_parser = crate::cli_v2::transfer_plan_ttl)]
         ttl_seconds: u32,
         /// SHA-256 of the existing destination file (64 lowercase hex). When set, replacement is allowed only if the destination matches this hash at preflight and publish. Blind force/overwrite is not available.
         #[arg(long)]
@@ -617,51 +589,6 @@ pub enum TransferCmd {
         /// Caller-chosen key making cancellation safe to retry (1–256 bytes).
         #[arg(long)]
         idempotency_key: String,
-    },
-}
-
-/// Structured `ownmesh policy rule` mutations.
-#[derive(Debug, Subcommand)]
-pub enum PolicyRuleCmd {
-    /// Add one user-authored policy rule.
-    Add {
-        /// Stable rule id (`rule_...`).
-        id: String,
-        /// allow | ask | deny.
-        #[arg(long, value_parser = ["allow", "ask", "deny"])]
-        decision: String,
-        /// Exact capability, `*`, or a trailing wildcard such as `filesystem.*`.
-        #[arg(long)]
-        capability: String,
-        /// Priority within the same decision class.
-        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i32).range(-1_000..=1_000))]
-        priority: i32,
-        /// Match elevated/non-elevated operations only.
-        #[arg(long)]
-        when_elevated: Option<bool>,
-        /// Match an exact operation kind.
-        #[arg(long)]
-        when_kind: Option<String>,
-        /// Match an exact path prefix.
-        #[arg(long)]
-        path_prefix: Option<String>,
-        /// Match an exact program value.
-        #[arg(long)]
-        program_equals: Option<String>,
-        /// Short human-readable rule description.
-        #[arg(long)]
-        description: Option<String>,
-        /// Optional exact-once key for scripted retries (generated when omitted).
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Remove one user-authored policy rule.
-    Remove {
-        /// Stable rule id (`rule_...`).
-        id: String,
-        /// Optional exact-once key for scripted retries (generated when omitted).
-        #[arg(long)]
-        idempotency_key: Option<String>,
     },
 }
 
@@ -743,7 +670,8 @@ pub enum UpdateCmd {
     /// Show or set the update channel.
     Channel {
         /// Optional new channel.
-        name: Option<String>,
+        #[arg(value_enum)]
+        name: Option<UpdateChannelArg>,
     },
 }
 

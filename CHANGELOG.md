@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Desktop approval notifications (#390): new `ownmesh-notify` crate (fail-open bounded actor; Linux D-Bus, verified macOS helper, Windows reported unavailable) wired into `ownmeshd`; content is a closed lock-screen-safe template. Off by default via `[notify]`.
+- Shared client primitives (#352): new `ownmesh-client` crate (terminal-safe sanitization, redirect-free bounded HTTP, human durations). The CLI auth session now persists through `ownmesh_persist::write_atomically`.
+- CLI v2 (#349, #353, #356, #390): `sandbox doctor`, `notify`, `passkey`, `cp`, `transfers`, `up`, `audit verify`, and `tui`. Policy preset, rule decision, and update channel are strict values (invalid input is a usage error, also under `--json`). `--ttl`/`--timeout`/`--grant-ttl` accept `30s`/`15m`/`1h`/`2d`. `setup --quickstart --json` prints one JSON object, recoverable daemon calls no longer print a failure twice, and the admin hint names `ownmesh device enroll`.
 - Stolen-device containment (#374): `POST /v1/devices/:id/contain`
   (`{ mode: "revoke" | "wipe" }`, owner fresh passkey or `ownmesh.admin`)
   revokes the device, its credentials, device-bound grants, and the OAuth

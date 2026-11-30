@@ -3,6 +3,8 @@
 use crate::docker::DockerLogProvider;
 use crate::file::FileLogProvider;
 use crate::journald::JournaldLogProvider;
+#[cfg(target_os = "macos")]
+use crate::macos_log::MacosLogProvider;
 use crate::process::ProcessLogProvider;
 #[cfg(windows)]
 use crate::windows_event::WindowsEventLogProvider;
@@ -75,6 +77,7 @@ impl Default for BuiltinProviderConfig {
 /// Register file + OS + docker/process providers into `reg`.
 ///
 /// - `windows_event` is registered on Windows only.
+/// - `macos_log` is registered on macOS only (fixed `log show` window, no config).
 /// - `journald` is always registered (native on Linux, Unavailable stub elsewhere).
 /// - `docker` / `process` always registered; query may return Unavailable.
 pub fn register_builtin_providers(reg: &mut LogRegistry, cfg: &BuiltinProviderConfig) {
@@ -90,6 +93,9 @@ pub fn register_builtin_providers(reg: &mut LogRegistry, cfg: &BuiltinProviderCo
             cfg.windows_channel.clone(),
         )));
     }
+
+    #[cfg(target_os = "macos")]
+    reg.register(Box::new(MacosLogProvider::default()));
 
     reg.register(Box::new(JournaldLogProvider::new(
         "journald",

@@ -180,6 +180,10 @@ fn main() -> StdExitCode {
             }
         },
     };
+    if agent_transport::wipe_exit_requested() {
+        // Matches the unit's RestartPreventExitStatus=78: no restart storm.
+        return StdExitCode::from(agent_transport::EXIT_WIPED);
+    }
     let status = u8::try_from(code.code()).unwrap_or(u8::MAX);
     StdExitCode::from(status)
 }

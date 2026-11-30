@@ -13,11 +13,18 @@
     clippy::must_use_candidate
 )]
 
+mod challenge;
 mod device_key;
 mod error;
+mod file_keystore;
+mod rotation;
 mod secret;
 mod store;
 
+pub use challenge::{
+    verify_challenge_signature, ChallengeClaims, ChallengeKind, CHALLENGE_CLOCK_SKEW_SECS,
+    MAX_CHALLENGE_NONCE_BYTES, MAX_CHALLENGE_TTL_SECS, MIN_CHALLENGE_NONCE_BYTES,
+};
 pub use device_key::{
     delete_device_credential, load_device_credential, load_device_credential_for,
     load_human_refresh_token, load_or_create_device_key, rotate_device_key,
@@ -25,10 +32,15 @@ pub use device_key::{
     DeviceCredentialEnvelope, DeviceKeyPair, DevicePublicIdentity,
 };
 pub use error::{IdentityError, IdentityResult};
+pub use file_keystore::EncryptedFileKeystore;
+pub use rotation::{
+    abort_device_key_rotation, begin_device_key_rotation, commit_device_key_rotation,
+    PendingDeviceKeyRotation,
+};
 pub use secret::{SecretBytes, SecretPurpose, SecretString};
 pub use store::{
-    CredentialStoreDiagnosticSnapshot, EncryptedFileKeystore, LegacyMirrorCleanupReport,
-    MemorySecretStore, OsKeychainStore, PreferredSecretStore, PreferredSecretStoreReport,
+    CredentialStoreDiagnosticSnapshot, LegacyMirrorCleanupReport, MemorySecretStore,
+    OsKeychainStore, PreferredSecretStore, PreferredSecretStoreReport,
     PreferredStoreFallbackPolicy, ResidualFallbackKind, ResidualFallbackSecret, SecretStore,
     CREDENTIAL_STORE_DIAGNOSTIC_FILE,
 };

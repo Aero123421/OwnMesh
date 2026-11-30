@@ -13,10 +13,14 @@
 )]
 
 mod envelope;
+mod json_limits;
 mod operation;
 mod version;
 
-pub use envelope::{fuzz_parse_envelope, Envelope, PROTOCOL_DEVICE_V1};
+pub use envelope::{
+    fuzz_parse_envelope, Envelope, MAX_ENVELOPE_TTL, MAX_SAFE_JSON_INTEGER, PROTOCOL_DEVICE_V1,
+};
+pub use json_limits::{MAX_JSON_DEPTH, MAX_JSON_NODES};
 pub use operation::{
     OperationAuthorizationBinding, OperationContract, OperationEnvelope, OperationError,
     OperationEventPayload, OperationPayload, OperationProgressPayload, OperationProgressStatus,
@@ -163,6 +167,22 @@ mod tests {
             let encoded: serde_json::Value =
                 serde_json::from_slice(&typed.to_vec().unwrap()).unwrap();
             assert_eq!(encoded, original, "{name} typed roundtrip");
+        }
+    }
+
+    #[test]
+    fn shared_fixtures_pass_the_temporal_rules_at_their_own_time() {
+        let now = Timestamp::from_offset(datetime!(2026-08-06 00:00:30 UTC));
+        for name in [
+            "protocol_envelope.json",
+            "operation_request_envelope.json",
+            "operation_progress_envelope.json",
+            "operation_event_envelope.json",
+            "operation_result_envelope.json",
+        ] {
+            let raw = fs::read(Path::new(SHARED_FIXTURES_DIR).join(name)).unwrap();
+            Envelope::parse_and_validate_at(&raw, now, Duration::from_secs(60))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
     }
 
