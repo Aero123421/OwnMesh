@@ -149,7 +149,7 @@ pub fn native_root_store_with_extra(
 mod tests {
     use super::*;
 
-    const TEST_CA: &[u8] = include_bytes!("../testdata/enterprise-root-ca.pem");
+    const TEST_CA: &[u8] = include_bytes!("../testdata/enterprise-root-ca.crt");
 
     #[test]
     fn resolution_prefers_config_then_ownmesh_then_ssl_cert_file() {
