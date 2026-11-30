@@ -16,8 +16,10 @@
     clippy::needless_borrows_for_generic_args
 )]
 
+mod env_sanitize;
 mod prepared;
 
+pub use env_sanitize::{is_denied_env_key, sanitize_caller_env};
 pub use prepared::{
     prepare_executable, prepare_executable_with_interpreter, prepare_executable_with_shebang,
     PreparedExecutable,
@@ -1876,6 +1878,19 @@ pub fn request_fingerprint(req: &RunRequest) -> String {
     if let Some(cwd) = &req.cwd {
         hasher.update(cwd.to_string_lossy().as_bytes());
     }
+    hasher.update([0]);
+    let mut env_entries: Vec<(&str, &str)> = req
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env_entries.sort_unstable();
+    for (k, v) in env_entries {
+        hasher.update(k.as_bytes());
+        hasher.update([b'=']);
+        hasher.update(v.as_bytes());
+        hasher.update([0]);
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -1941,7 +1956,7 @@ fn build_command(req: &RunRequest) -> ExecResult<Command> {
             }
             #[cfg(not(windows))]
             {
-                let mut c = Command::new("sh");
+                let mut c = Command::new("/bin/sh");
                 let mut full = req.program.clone();
                 if !req.args.is_empty() {
                     full.push(' ');
@@ -1955,9 +1970,7 @@ fn build_command(req: &RunRequest) -> ExecResult<Command> {
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
-    for (k, v) in &req.env {
-        cmd.env(k, v);
-    }
+    env_sanitize::apply_sanitized_env(&mut cmd, &req.env)?;
     // Put the child in its own process group (Unix) so cancel/timeout can kill
     // the whole tree, including backgrounded descendants of shells.
     #[cfg(unix)]
@@ -3990,5 +4003,141 @@ mod tests {
         let argv =
             resolve_spawn_argv_in_dirs("sample-tool", &[], &dirs, None, false, None).unwrap();
         assert_eq!(argv[0], bin.join("sample-tool").to_string_lossy());
+    }
+
+    #[test]
+    fn env_denylist_blocks_dangerous_keys_case_insensitively() {
+        for denied in [
+            "LD_PRELOAD",
+            "ld_preload",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "dyld_framework_path",
+            "PATH",
+            "path",
+            "PATHEXT",
+            "IFS",
+            "ENV",
+            "BASH_ENV",
+            "PROMPT_COMMAND",
+            "ZDOTDIR",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_EXEC_PATH",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "NODE_OPTIONS",
+            "node_options",
+            "RUBYOPT",
+            "PERL5OPT",
+            "RUSTC_WRAPPER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "cargo_target_aarch64_apple_darwin_runner",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "OWNMESH_API_TOKEN",
+            "SSL_CERT_FILE",
+            "XDG_RUNTIME_DIR",
+            "SSH_AUTH_SOCK",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "FTP_PROXY",
+        ] {
+            assert!(
+                is_denied_env_key(denied),
+                "expected {denied} to be denied by env denylist"
+            );
+        }
+
+        for allowed in ["MY_APP_FLAG", "FOO", "CARGO_TARGET_DIR", "RUST_LOG", "CI"] {
+            assert!(
+                !is_denied_env_key(allowed),
+                "expected {allowed} to be allowed by env denylist"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_caller_env_allows_safe_keys_and_rejects_denied_keys() {
+        let mut safe = HashMap::new();
+        safe.insert("MY_APP_FLAG".into(), "1".into());
+        safe.insert("FOO".into(), "bar".into());
+        let sanitized = sanitize_caller_env(&safe).expect("safe env vars must pass");
+        assert_eq!(sanitized.get("MY_APP_FLAG").map(String::as_str), Some("1"));
+        assert_eq!(sanitized.get("FOO").map(String::as_str), Some("bar"));
+
+        let mut bad = safe;
+        bad.insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
+        let err = sanitize_caller_env(&bad).expect_err("LD_PRELOAD must be rejected");
+        assert!(
+            matches!(err, ExecError::Spawn(ref msg) if msg.contains("LD_PRELOAD")),
+            "unexpected error for denied env key: {err:?}"
+        );
+    }
+
+    #[test]
+    fn request_fingerprint_changes_with_env_and_is_order_independent() {
+        let base = RunRequest {
+            kind: CommandKind::Structured,
+            program: "echo".into(),
+            args: vec!["hello".into()],
+            cwd: None,
+            env: HashMap::new(),
+            stdin: None,
+            timeout_ms: None,
+            max_output_bytes: 1024,
+            idempotency_key: None,
+        };
+
+        let mut with_env_a = base.clone();
+        with_env_a.env.insert("ALPHA".into(), "1".into());
+        with_env_a.env.insert("BETA".into(), "2".into());
+
+        let mut with_env_b = base.clone();
+        with_env_b.env.insert("BETA".into(), "2".into());
+        with_env_b.env.insert("ALPHA".into(), "1".into());
+
+        let mut with_different_val = base.clone();
+        with_different_val.env.insert("ALPHA".into(), "9".into());
+        with_different_val.env.insert("BETA".into(), "2".into());
+
+        assert_ne!(request_fingerprint(&base), request_fingerprint(&with_env_a));
+        assert_eq!(
+            request_fingerprint(&with_env_a),
+            request_fingerprint(&with_env_b)
+        );
+        assert_ne!(
+            request_fingerprint(&with_env_a),
+            request_fingerprint(&with_different_val)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn build_command_pins_bin_sh_and_rejects_denied_env() {
+        let mut req = RunRequest {
+            kind: CommandKind::RawShell,
+            program: "echo hi".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: HashMap::new(),
+            stdin: None,
+            timeout_ms: Some(5_000),
+            max_output_bytes: 64 * 1024,
+            idempotency_key: None,
+        };
+        let cmd = build_command(&req).expect("RawShell build_command");
+        assert_eq!(cmd.as_std().get_program(), std::ffi::OsStr::new("/bin/sh"));
+
+        req.env.insert("NODE_OPTIONS".into(), "--require=/tmp/x".into());
+        let err = build_command(&req).expect_err("denied env must fail build_command");
+        assert!(
+            matches!(err, ExecError::Spawn(ref msg) if msg.contains("NODE_OPTIONS")),
+            "unexpected error: {err:?}"
+        );
     }
 }

@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use thiserror::Error;
 
 /// Stable crate name used by diagnostics and tests.
@@ -160,6 +160,70 @@ pub const TAG_READS_SENSITIVE_LOCATION: &str = "reads_sensitive_location";
 /// (specification §7.4 `writes_sensitive_location`).
 pub const TAG_WRITES_SENSITIVE_LOCATION: &str = "writes_sensitive_location";
 
+/// Machine classification tag for writing an execution-trap path (git hooks,
+/// IDE/agent config, Makefiles, direnv, Cargo config) that can trigger code
+/// execution on subsequent tool or user actions.
+pub const TAG_WRITES_EXECUTION_TRAP: &str = "writes_execution_trap";
+
+/// Capability name for executing a command without OS-level sandbox confinement.
+pub const CAPABILITY_COMMAND_RUN_UNSANDBOXED: &str = "command.run_unsandboxed";
+
+/// Returns `true` when `path` targets a known execution-trap file or directory
+/// whose modification can trigger arbitrary code execution.
+///
+/// Normalizes `\` to `/`, strips leading `./` and `/` (while collapsing
+/// interior `.` and `..` segments), and matches `Makefile` / `GNUmakefile`
+/// case-insensitively.
+#[must_use]
+pub fn is_execution_trap_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let mut segments: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| *last != "..") {
+                    segments.pop();
+                } else {
+                    segments.push("..");
+                }
+            }
+            other => {
+                let cleaned = other.trim_end_matches(['.', ' ']);
+                if !cleaned.is_empty() {
+                    segments.push(cleaned);
+                }
+            }
+        }
+    }
+    if segments.is_empty() {
+        return false;
+    }
+
+    if segments.iter().any(|segment| {
+        matches!(
+            *segment,
+            ".vscode" | ".claude" | ".cursor" | ".ownmesh" | ".direnv"
+        )
+    }) {
+        return true;
+    }
+
+    if segments
+        .windows(2)
+        .any(|pair| pair[0] == ".git" && pair[1] == "hooks")
+    {
+        return true;
+    }
+
+    matches!(
+        segments.as_slice(),
+        [.., ".git", "config"]
+            | [.., ".cargo", "config.toml" | "config"]
+            | [.., ".gitmodules" | ".envrc" | "makefile" | "gnumakefile"]
+    )
+}
+
 /// Facts about an operation used for matching (machine facts, not AI opinion).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OperationFacts {
@@ -290,52 +354,47 @@ fn path_components(value: &str) -> Option<Vec<Component<'_>>> {
     Some(out)
 }
 
-/// Match the documented textual prefix against the path the filesystem walk
-/// will actually reach. Rules retain prefix compatibility (`.env` covers
-/// `.env.production`), while an interior `..` is collapsed before matching so
-/// it cannot escape an Allow prefix or dodge a Deny prefix.
-fn rule_path_prefix_matches(prefix: &str, candidate: &str) -> bool {
-    let has_parent = |value: &str| {
-        Path::new(value)
-            .components()
-            .any(|part| part == Component::ParentDir)
-    };
-    if !has_parent(prefix) && !has_parent(candidate) {
-        return candidate.starts_with(prefix);
+/// Normalize a path into comparable native components, collapsing interior `.`
+/// and `..` segments while failing closed (`None`) on empty paths or traversal
+/// that escapes the root/prefix.
+fn normalize_path_components(value: &str) -> Option<Vec<Component<'_>>> {
+    if value.is_empty() {
+        return None;
     }
-
-    let normalize = |value: &str| -> Option<String> {
-        let path = Path::new(value);
-        let mut normalized = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !normalized.pop() {
-                        return None;
-                    }
-                }
-                Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
-                    normalized.push(part.as_os_str());
+    let mut out = Vec::new();
+    for part in Path::new(value).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    return None;
                 }
             }
+            other => out.push(other),
         }
-        let mut rendered = normalized.to_string_lossy().into_owned();
-        let trailing_separator =
-            value.ends_with(std::path::MAIN_SEPARATOR) || cfg!(windows) && value.ends_with('/');
-        if trailing_separator && !rendered.ends_with(std::path::MAIN_SEPARATOR) {
-            rendered.push(std::path::MAIN_SEPARATOR);
-        }
-        Some(rendered)
-    };
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
 
-    let Some(prefix) = normalize(prefix) else {
+/// Match `prefix` against `candidate` on whole path component boundaries after
+/// collapsing interior `..` segments.
+///
+/// Mirrors [`path_scope_contains`] semantics so a prefix of `src` matches `src`
+/// and `src/main.rs` but never `src_backup/main.rs`, while collapsing interior
+/// `..` so traversal cannot escape an Allow prefix or dodge a Deny prefix.
+fn rule_path_prefix_matches(prefix: &str, candidate: &str) -> bool {
+    let (Some(prefix), Some(candidate)) = (
+        normalize_path_components(prefix),
+        normalize_path_components(candidate),
+    ) else {
         return false;
     };
-    let Some(candidate) = normalize(candidate) else {
-        return false;
-    };
-    candidate.starts_with(&prefix)
+    prefix.len() <= candidate.len() && prefix.iter().zip(&candidate).all(|(a, b)| a == b)
 }
 
 /// True when `candidate` is `scope` itself or a descendant of it.
@@ -381,17 +440,28 @@ pub struct PolicyVerdict {
     pub reason: String,
 }
 
-/// Evaluate `facts` against a document. Default is Allow when no rule matches
-/// (so Full Access empty-deny stays open). Callers that want default-deny
-/// should add an explicit catch-all deny rule.
+/// Evaluate `facts` against a document.
+///
+/// `FullAccess` and `FullUserAccess` default to `Allow` when no rule matches
+/// (so Full Access empty-deny stays open). `WorkspaceOnly`, `Recommended`, and
+/// `Custom` fail closed with `Deny` when no rule matches.
 #[must_use]
 pub fn evaluate(doc: &PolicyDocument, facts: &OperationFacts) -> PolicyVerdict {
     let mut matched: Vec<&PolicyRule> = doc.rules.iter().filter(|r| r.matches(facts)).collect();
     if matched.is_empty() {
-        return PolicyVerdict {
-            decision: Decision::Allow,
-            matched_rule_id: None,
-            reason: "no matching rule; default allow".into(),
+        return match doc.preset {
+            AccessPreset::FullAccess | AccessPreset::FullUserAccess => PolicyVerdict {
+                decision: Decision::Allow,
+                matched_rule_id: None,
+                reason: "no matching rule; default allow".into(),
+            },
+            AccessPreset::WorkspaceOnly | AccessPreset::Recommended | AccessPreset::Custom => {
+                PolicyVerdict {
+                    decision: Decision::Deny,
+                    matched_rule_id: None,
+                    reason: "no matching rule; default deny".into(),
+                }
+            }
         };
     }
     // Sort: decision severity desc, then priority desc.
@@ -473,6 +543,38 @@ fn sensitive_read_ask_rule(id: &str) -> PolicyRule {
     }
 }
 
+/// Ask before a restricted preset writes to a credential-like path.
+fn sensitive_write_ask_rule(id: &str) -> PolicyRule {
+    PolicyRule {
+        id: id.to_owned(),
+        decision: Decision::Ask,
+        priority: 65,
+        capability: "filesystem.write".into(),
+        when_elevated: None,
+        when_kind: None,
+        path_prefix: None,
+        program_equals: None,
+        when_tag: Some(TAG_WRITES_SENSITIVE_LOCATION.into()),
+        description: Some("confirm writes to credential-like paths".into()),
+    }
+}
+
+/// Ask before a restricted preset writes to an execution-trap path.
+fn execution_trap_write_ask_rule(id: &str) -> PolicyRule {
+    PolicyRule {
+        id: id.to_owned(),
+        decision: Decision::Ask,
+        priority: 70,
+        capability: "filesystem.write".into(),
+        when_elevated: None,
+        when_kind: None,
+        path_prefix: None,
+        program_equals: None,
+        when_tag: Some(TAG_WRITES_EXECUTION_TRAP.into()),
+        description: Some("confirm writes to execution-trap paths".into()),
+    }
+}
+
 /// Built-in presets.
 #[must_use]
 // Keeping each complete preset together makes its security rules auditable.
@@ -533,6 +635,22 @@ pub fn preset_document(preset: AccessPreset) -> PolicyDocument {
                     ),
                 },
                 PolicyRule {
+                    id: "ws-deny-command-unsandboxed".into(),
+                    decision: Decision::Deny,
+                    priority: 95,
+                    capability: CAPABILITY_COMMAND_RUN_UNSANDBOXED.into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: Some(
+                        "unsandboxed command execution denied in Workspace Only".into(),
+                    ),
+                },
+                execution_trap_write_ask_rule("ws-ask-execution-trap-write"),
+                sensitive_write_ask_rule("ws-ask-sensitive-write"),
+                PolicyRule {
                     id: "ws-ask-write".into(),
                     decision: Decision::Ask,
                     priority: 50,
@@ -543,6 +661,42 @@ pub fn preset_document(preset: AccessPreset) -> PolicyDocument {
                     program_equals: None,
                     when_tag: None,
                     description: Some("confirm writes".into()),
+                },
+                PolicyRule {
+                    id: "ws-allow-read".into(),
+                    decision: Decision::Allow,
+                    priority: 10,
+                    capability: "filesystem.read".into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: Some("allow workspace reads".into()),
+                },
+                PolicyRule {
+                    id: "ws-allow-system-diagnose".into(),
+                    decision: Decision::Allow,
+                    priority: 10,
+                    capability: "system.diagnose".into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: Some("allow read-only system diagnostics".into()),
+                },
+                PolicyRule {
+                    id: "ws-allow-logs-read".into(),
+                    decision: Decision::Allow,
+                    priority: 10,
+                    capability: "logs.read".into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: Some("allow read-only log queries".into()),
                 },
                 sensitive_read_ask_rule("ws-ask-sensitive-read"),
             ],
@@ -597,6 +751,20 @@ pub fn preset_document(preset: AccessPreset) -> PolicyDocument {
                     ),
                 },
                 PolicyRule {
+                    id: "rec-ask-command-unsandboxed".into(),
+                    decision: Decision::Ask,
+                    priority: 95,
+                    capability: CAPABILITY_COMMAND_RUN_UNSANDBOXED.into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: Some("confirm unsandboxed command execution".into()),
+                },
+                execution_trap_write_ask_rule("rec-ask-execution-trap-write"),
+                sensitive_write_ask_rule("rec-ask-sensitive-write"),
+                PolicyRule {
                     id: "rec-ask-write".into(),
                     decision: Decision::Ask,
                     priority: 50,
@@ -619,6 +787,30 @@ pub fn preset_document(preset: AccessPreset) -> PolicyDocument {
                     program_equals: None,
                     when_tag: None,
                     description: Some("allow reads".into()),
+                },
+                PolicyRule {
+                    id: "rec-allow-system-diagnose".into(),
+                    decision: Decision::Allow,
+                    priority: 10,
+                    capability: "system.diagnose".into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: Some("allow read-only system diagnostics".into()),
+                },
+                PolicyRule {
+                    id: "rec-allow-logs-read".into(),
+                    decision: Decision::Allow,
+                    priority: 10,
+                    capability: "logs.read".into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: Some("allow read-only log queries".into()),
                 },
                 sensitive_read_ask_rule("rec-ask-sensitive-read"),
             ],
@@ -647,7 +839,7 @@ pub fn preset_document(preset: AccessPreset) -> PolicyDocument {
         },
         AccessPreset::Custom => PolicyDocument {
             preset,
-            note: Some("Empty custom policy; default allow until rules added".into()),
+            note: Some("Empty custom policy; fails closed (default deny) until rules added".into()),
             rules: vec![],
         },
     }
@@ -946,6 +1138,23 @@ pub fn temporary_grant_forbids_kind(kind: &str) -> bool {
     k.eq_ignore_ascii_case("raw_shell") || k.eq_ignore_ascii_case("raw")
 }
 
+/// Returns `true` when an operation carries a non-liftable security invariant
+/// that neither [`TemporaryGrant`] nor [`BoundedToolGrant`] may ever lift from
+/// `Ask` to `Allow`.
+#[must_use]
+pub fn operation_forbids_grant_lift(facts: &OperationFacts) -> bool {
+    if facts.capability.trim() == CAPABILITY_COMMAND_RUN_UNSANDBOXED {
+        return true;
+    }
+    if facts.tags.iter().any(|tag| {
+        tag == TAG_WRITES_EXECUTION_TRAP || tag == TAG_WRITES_SENSITIVE_LOCATION
+    }) {
+        return true;
+    }
+    facts.capability.trim() == "filesystem.write"
+        && facts.path.as_deref().is_some_and(is_execution_trap_path)
+}
+
 /// Build a temporary grant from **server-side** approval facts only.
 ///
 /// This is the *only* supported way to mint a grant: callers must not assemble
@@ -977,6 +1186,12 @@ pub fn temporary_grant_from_facts(
     if temporary_grant_requires_operation_binding(capability) {
         return Err(
             "temporary grant for command.run is not permitted; approve once without temporary grant"
+                .into(),
+        );
+    }
+    if operation_forbids_grant_lift(facts) {
+        return Err(
+            "temporary grant is not permitted for execution-trap writes, sensitive-location writes, or unsandboxed commands"
                 .into(),
         );
     }
@@ -1050,6 +1265,9 @@ fn temporary_grant_matches(
     principal_id: &str,
     now_unix: i64,
 ) -> bool {
+    if operation_forbids_grant_lift(facts) {
+        return false;
+    }
     if grant.principal_id != principal_id || grant.expires_unix <= now_unix {
         return false;
     }
@@ -1119,7 +1337,7 @@ pub fn evaluate_with_grants(
     device_id: Option<&str>,
 ) -> PolicyVerdict {
     let verdict = evaluate(doc, facts);
-    if verdict.decision == Decision::Deny {
+    if verdict.decision == Decision::Deny || operation_forbids_grant_lift(facts) {
         return verdict;
     }
     for grant in grants {
@@ -1161,6 +1379,9 @@ fn bounded_tool_grant_matches(
     now_unix: i64,
     device_id: Option<&str>,
 ) -> bool {
+    if operation_forbids_grant_lift(facts) {
+        return false;
+    }
     if grant.validate().is_err() {
         return false;
     }
@@ -1203,6 +1424,9 @@ fn bounded_tool_grant_matches(
 /// lift a `filesystem.write` Ask that carries a stale or caller-supplied tool.
 #[must_use]
 pub fn facts_bounded_tool(facts: &OperationFacts) -> Option<&'static str> {
+    if operation_forbids_grant_lift(facts) {
+        return None;
+    }
     let tool = facts.tool.as_deref().and_then(canonical_bounded_tool)?;
     let capability = facts.capability.as_str();
     let matches_capability = match tool {
@@ -1487,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_prefix_uses_normalized_target_without_losing_prefix_compatibility() {
+    fn rule_prefix_enforces_component_boundaries_on_normalized_targets() {
         let rule = |decision, prefix: &str| PolicyRule {
             id: "path-rule".into(),
             decision,
@@ -1508,11 +1732,15 @@ mod tests {
         };
 
         for (prefix, path) in [
-            (".env", ".env.production"),
-            ("secret", "secrets.txt"),
+            ("src", "src"),
+            ("src", "src/main.rs"),
+            ("src/", "src/main.rs"),
+            ("src", "./src/lib.rs"),
             ("secrets", "secrets/../secrets/key.pem"),
             ("secrets", "other/../secrets/key.pem"),
             ("secrets/", "secrets/other/../key.pem"),
+            ("/etc", "/etc"),
+            ("/etc", "/etc/hosts"),
         ] {
             assert!(
                 rule(Decision::Deny, prefix).matches(&facts(path)),
@@ -1520,10 +1748,22 @@ mod tests {
             );
         }
 
-        assert!(
-            !rule(Decision::Allow, "proj").matches(&facts("proj/../secrets/key.pem")),
-            "traversal must not escape an allow prefix"
-        );
+        for (prefix, path) in [
+            ("src", "src_backup/main.rs"),
+            ("src", "src2"),
+            (".env", ".env.production"),
+            ("secret", "secrets.txt"),
+            ("proj", "proj/../secrets/key.pem"),
+            ("/etc", "/etc_backup/hosts"),
+            ("/etc", "etc/hosts"),
+            ("src", "../src/main.rs"),
+            ("", "src/main.rs"),
+        ] {
+            assert!(
+                !rule(Decision::Allow, prefix).matches(&facts(path)),
+                "{prefix:?} must not match {path:?} across a component boundary or traversal"
+            );
+        }
     }
 
     /// Issuance refuses to mint a filesystem grant with no path, and matching
@@ -1889,7 +2129,21 @@ mod tests {
         let doc = PolicyDocument {
             preset: AccessPreset::Custom,
             note: None,
-            rules: vec![sensitive_read_ask_rule("t")],
+            rules: vec![
+                PolicyRule {
+                    id: "allow-read".into(),
+                    decision: Decision::Allow,
+                    priority: 10,
+                    capability: "filesystem.read".into(),
+                    when_elevated: None,
+                    when_kind: None,
+                    path_prefix: None,
+                    program_equals: None,
+                    when_tag: None,
+                    description: None,
+                },
+                sensitive_read_ask_rule("t"),
+            ],
         };
         let mut facts = OperationFacts {
             capability: "filesystem.read".into(),
@@ -2144,5 +2398,345 @@ mod tests {
             Some("dev_1"),
         );
         assert_eq!(lifted.decision, Decision::Allow, "{lifted:?}");
+    }
+
+    #[test]
+    fn is_execution_trap_path_detects_all_trap_targets_and_normalizes() {
+        for trap in [
+            ".git/hooks",
+            ".git/hooks/pre-commit",
+            ".GIT/hooks/pre-commit",
+            ".VSCODE/tasks.json",
+            ".Cargo/Config.toml",
+            ".EnvRc",
+            "Makefile.",
+            ".git/config.",
+            "./.git/hooks/post-checkout",
+            "/.git/hooks/pre-push",
+            r".git\hooks\pre-commit",
+            "sub/.git/hooks/pre-commit",
+            "src/../.git/hooks/pre-commit",
+            ".git/config",
+            "./.git/config",
+            r".git\config",
+            ".gitmodules",
+            "./.gitmodules",
+            "/.gitmodules",
+            ".vscode",
+            ".vscode/",
+            ".vscode/tasks.json",
+            r".vscode\settings.json",
+            "./.vscode/launch.json",
+            ".claude",
+            ".claude/",
+            ".claude/settings.json",
+            ".cursor",
+            ".cursor/",
+            ".cursor/mcp.json",
+            r".cursor\rules\agent.mdc",
+            ".ownmesh",
+            ".ownmesh/",
+            ".ownmesh/policy.toml",
+            "Makefile",
+            "makefile",
+            "MAKEFILE",
+            "./Makefile",
+            "/Makefile",
+            "sub/Makefile",
+            "GNUmakefile",
+            "gnumakefile",
+            r"sub\GNUmakefile",
+            ".envrc",
+            "./.envrc",
+            "sub/.envrc",
+            ".direnv",
+            ".direnv/",
+            ".direnv/allow",
+            ".cargo/config.toml",
+            ".cargo/config",
+            "./.cargo/config.toml",
+            r".cargo\config.toml",
+            "sub/.cargo/config",
+        ] {
+            assert!(
+                is_execution_trap_path(trap),
+                "{trap:?} must be detected as an execution-trap path"
+            );
+        }
+
+        for safe in [
+            "",
+            ".",
+            "/",
+            "src/main.rs",
+            "Cargo.toml",
+            "README.md",
+            "Makefile.bak",
+            "my_Makefile",
+            ".git/HEAD",
+            ".git/hooks_backup/pre-commit",
+            ".vscode_backup/tasks.json",
+            ".claude_notes/plan.md",
+            ".cursor_old/mcp.json",
+            ".ownmesh_bak/policy.toml",
+            ".envrc.example",
+            ".direnv_bak/allow",
+            ".cargo/config.toml.bak",
+            ".cargo/registry/cache",
+        ] {
+            assert!(
+                !is_execution_trap_path(safe),
+                "{safe:?} must not be classified as an execution-trap path"
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_presets_ask_on_execution_trap_and_sensitive_writes() {
+        let trap_write = OperationFacts {
+            capability: "filesystem.write".into(),
+            kind: "file".into(),
+            path: Some(".git/hooks/pre-commit".into()),
+            workspace_relative: true,
+            workspace_id: Some("ws_default".into()),
+            tags: vec![TAG_WRITES_EXECUTION_TRAP.into()],
+            ..Default::default()
+        };
+        let sensitive_write = OperationFacts {
+            capability: "filesystem.write".into(),
+            kind: "file".into(),
+            path: Some(".env".into()),
+            workspace_relative: true,
+            workspace_id: Some("ws_default".into()),
+            tags: vec![TAG_WRITES_SENSITIVE_LOCATION.into()],
+            ..Default::default()
+        };
+
+        for preset in [AccessPreset::WorkspaceOnly, AccessPreset::Recommended] {
+            let doc = preset_document(preset);
+            let trap_v = evaluate(&doc, &trap_write);
+            assert_eq!(trap_v.decision, Decision::Ask, "{preset:?}: {trap_v:?}");
+            assert!(
+                trap_v
+                    .matched_rule_id
+                    .as_deref()
+                    .is_some_and(|id| id.ends_with("ask-execution-trap-write")),
+                "{preset:?}: {trap_v:?}"
+            );
+
+            let sens_v = evaluate(&doc, &sensitive_write);
+            assert_eq!(sens_v.decision, Decision::Ask, "{preset:?}: {sens_v:?}");
+            assert!(
+                sens_v
+                    .matched_rule_id
+                    .as_deref()
+                    .is_some_and(|id| id.ends_with("ask-sensitive-write")),
+                "{preset:?}: {sens_v:?}"
+            );
+        }
+
+        for preset in [AccessPreset::FullUserAccess, AccessPreset::FullAccess] {
+            let doc = preset_document(preset);
+            assert_eq!(evaluate(&doc, &trap_write).decision, Decision::Allow);
+            assert_eq!(evaluate(&doc, &sensitive_write).decision, Decision::Allow);
+        }
+    }
+
+    #[test]
+    fn command_run_unsandboxed_preset_matrix() {
+        let unsandboxed = OperationFacts {
+            capability: CAPABILITY_COMMAND_RUN_UNSANDBOXED.into(),
+            kind: "structured".into(),
+            program: Some("cargo".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(&preset_document(AccessPreset::WorkspaceOnly), &unsandboxed).decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(&preset_document(AccessPreset::Recommended), &unsandboxed).decision,
+            Decision::Ask
+        );
+        assert_eq!(
+            evaluate(&preset_document(AccessPreset::FullUserAccess), &unsandboxed).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(&preset_document(AccessPreset::FullAccess), &unsandboxed).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(&preset_document(AccessPreset::Custom), &unsandboxed).decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn grants_never_lift_execution_trap_sensitive_write_or_unsandboxed_command() {
+        let broad_temp_write = TemporaryGrant {
+            id: "g-temp-write".into(),
+            capability: "filesystem.write".into(),
+            principal_id: "user-1".into(),
+            expires_unix: 9_999_999_999,
+            path_prefix: Some("proj".into()),
+            kind: None,
+            program_equals: None,
+            elevated: None,
+            executable_identity: None,
+            workspace_id: Some("ws_default".into()),
+        };
+        let forged_temp_unsandboxed = TemporaryGrant {
+            id: "g-temp-unsandboxed".into(),
+            capability: CAPABILITY_COMMAND_RUN_UNSANDBOXED.into(),
+            principal_id: "user-1".into(),
+            expires_unix: 9_999_999_999,
+            path_prefix: None,
+            kind: None,
+            program_equals: None,
+            elevated: None,
+            executable_identity: None,
+            workspace_id: Some("ws_default".into()),
+        };
+        let bounded = sample_bounded_grant(&["fs_write", "command_run"], None);
+        let grants = vec![
+            StoredGrant::from(broad_temp_write),
+            StoredGrant::from(forged_temp_unsandboxed),
+            StoredGrant::from(bounded),
+        ];
+
+        let trap_tagged = OperationFacts {
+            capability: "filesystem.write".into(),
+            kind: "file".into(),
+            path: Some("proj/Makefile".into()),
+            workspace_relative: true,
+            workspace_id: Some("ws_default".into()),
+            tags: vec![TAG_WRITES_EXECUTION_TRAP.into()],
+            tool: Some("fs_write".into()),
+            ..Default::default()
+        };
+        let trap_untagged_path = OperationFacts {
+            tags: Vec::new(),
+            path: Some("proj/.git/hooks/pre-commit".into()),
+            ..trap_tagged.clone()
+        };
+        let sensitive_write = OperationFacts {
+            path: Some("proj/.env".into()),
+            tags: vec![TAG_WRITES_SENSITIVE_LOCATION.into()],
+            ..trap_tagged.clone()
+        };
+        let unsandboxed = OperationFacts {
+            capability: CAPABILITY_COMMAND_RUN_UNSANDBOXED.into(),
+            kind: "structured".into(),
+            program: Some("cargo".into()),
+            workspace_id: Some("ws_default".into()),
+            tool: Some("command_run".into()),
+            ..Default::default()
+        };
+
+        for preset in [AccessPreset::WorkspaceOnly, AccessPreset::Recommended] {
+            let doc = preset_document(preset);
+            for (label, facts) in [
+                ("trap_tagged", &trap_tagged),
+                ("trap_untagged_path", &trap_untagged_path),
+                ("sensitive_write", &sensitive_write),
+            ] {
+                let v = evaluate_with_grants(
+                    &doc,
+                    facts,
+                    &grants,
+                    1_700_000_000,
+                    "user-1",
+                    Some("dev_1"),
+                );
+                assert_eq!(
+                    v.decision,
+                    Decision::Ask,
+                    "{preset:?}/{label} must not be lifted by any grant: {v:?}"
+                );
+                assert!(
+                    !v.reason.contains("grant"),
+                    "{preset:?}/{label} reason must not cite a grant: {}",
+                    v.reason
+                );
+                assert!(
+                    facts_bounded_tool(facts).is_none(),
+                    "{label} must not resolve to a bounded tool"
+                );
+                assert!(
+                    temporary_grant_from_facts(
+                        format!("g-{label}"),
+                        "user-1".into(),
+                        9_999_999_999,
+                        facts,
+                    )
+                    .is_err(),
+                    "{label} must not issue a temporary grant"
+                );
+            }
+        }
+
+        let rec = preset_document(AccessPreset::Recommended);
+        let unsandboxed_v = evaluate_with_grants(
+            &rec,
+            &unsandboxed,
+            &grants,
+            1_700_000_000,
+            "user-1",
+            Some("dev_1"),
+        );
+        assert_eq!(
+            unsandboxed_v.decision,
+            Decision::Ask,
+            "command.run_unsandboxed Ask must never be lifted by any grant: {unsandboxed_v:?}"
+        );
+        assert!(
+            !unsandboxed_v.reason.contains("grant"),
+            "{}",
+            unsandboxed_v.reason
+        );
+        assert!(facts_bounded_tool(&unsandboxed).is_none());
+        assert!(
+            temporary_grant_from_facts(
+                "g-unsandboxed".into(),
+                "user-1".into(),
+                9_999_999_999,
+                &unsandboxed,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn evaluate_fails_closed_for_restricted_and_empty_custom_presets() {
+        let unknown = OperationFacts {
+            capability: "custom.unlisted_capability".into(),
+            kind: "other".into(),
+            ..Default::default()
+        };
+
+        for preset in [
+            AccessPreset::WorkspaceOnly,
+            AccessPreset::Recommended,
+            AccessPreset::Custom,
+        ] {
+            let v = evaluate(&preset_document(preset), &unknown);
+            assert_eq!(
+                v.decision,
+                Decision::Deny,
+                "{preset:?} must fail closed when no rule matches: {v:?}"
+            );
+            assert!(v.matched_rule_id.is_none());
+            assert!(v.reason.contains("default deny"), "{}", v.reason);
+        }
+
+        for preset in [AccessPreset::FullUserAccess, AccessPreset::FullAccess] {
+            let v = evaluate(&preset_document(preset), &unknown);
+            assert_eq!(
+                v.decision,
+                Decision::Allow,
+                "{preset:?} preserves default allow when no rule matches: {v:?}"
+            );
+        }
     }
 }

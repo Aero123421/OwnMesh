@@ -315,7 +315,7 @@ def main() -> int:
     require_text(tiers_doc, "heavy_deferred", "tiers doc heavy-deferred proof")
     require_text(tiers_doc, "coderabbit-call", "tiers doc CodeRabbit automation")
     require_text(tiers_doc, "coderabbit-gate", "tiers doc CodeRabbit gate")
-    require_text(read("CONTRIBUTING.md"), "CodeRabbitレビューはCIが自動", "CONTRIBUTING automated CodeRabbit")
+    require_text(read("CONTRIBUTING.md"), "CodeRabbit reviews are requested automatically by CI", "CONTRIBUTING automated CodeRabbit")
     require_text(read(".github/pull_request_template.md"), "CodeRabbit", "PR template CodeRabbit automation")
     # Installer gates: Windows installer only on installer/release changes; Unix once via release-policy suite.
     require_text(rust_job if (rust_job := job_block(ci, "rust")) == "" else rust_job, "", "placeholder") if False else None

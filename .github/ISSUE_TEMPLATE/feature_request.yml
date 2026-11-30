@@ -16,11 +16,11 @@ body:
     validations:
       required: true
   - type: input
-    id: spec
+    id: reference
     attributes:
-      label: Related specification section
-      description: Section in OWNMESH_SPECIFICATION.ja.md, or an ADR, if one applies.
-      placeholder: "§14.3 MCP tool catalog"
+      label: Related architecture doc or ADR (optional)
+      description: Link to a relevant section in ARCHITECTURE.md, docs/ROADMAP.md, or an ADR under docs/adr/ if applicable.
+      placeholder: "e.g., ARCHITECTURE.md or docs/adr/0012-..."
   - type: checkboxes
     id: boundary
     attributes:

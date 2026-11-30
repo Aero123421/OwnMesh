@@ -11,7 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-const PREPARED_HELPER_MARKER_ENV: &str = "OWNMESH_PREPARED_HELPER_MARKER";
+const PREPARED_HELPER_MARKER_ENV: &str = "PREPARED_HELPER_MARKER";
 
 fn proxy_pins(path: &Path, kind: CommandKind) -> (ExecutablePin, ExecutablePin) {
     let invocation = pin_executable(path, kind).expect("pin invocation");

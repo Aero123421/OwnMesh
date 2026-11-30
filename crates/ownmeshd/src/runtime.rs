@@ -7905,6 +7905,12 @@ fn sanitize_exec_env(raw: &HashMap<String, String>) -> IpcResult<HashMap<String,
                 message: "env key is empty, too long, or contains NUL/=".into(),
             });
         }
+        if ownmesh_exec::is_denied_env_key(key) {
+            return Err(IpcError::Remote {
+                code: app_error::INVALID_PARAMS,
+                message: format!("environment variable '{key}' is denied by execution policy"),
+            });
+        }
         if value.len() > MAX_ENV_VALUE_BYTES || value.contains('\0') {
             return Err(IpcError::Remote {
                 code: app_error::INVALID_PARAMS,
@@ -8333,15 +8339,19 @@ fn preset_name(p: AccessPreset) -> &'static str {
 /// resolved, so a client or model cannot suppress it by omitting a field — and
 /// cannot manufacture one either, because callers never supply `tags`.
 fn sensitive_path_tags(path: &str, write: bool) -> Vec<String> {
-    if !looks_sensitive(Path::new(path)) {
-        return Vec::new();
+    let mut tags = Vec::new();
+    if looks_sensitive(Path::new(path)) {
+        let tag = if write {
+            TAG_WRITES_SENSITIVE_LOCATION
+        } else {
+            TAG_READS_SENSITIVE_LOCATION
+        };
+        tags.push(tag.to_owned());
     }
-    let tag = if write {
-        TAG_WRITES_SENSITIVE_LOCATION
-    } else {
-        TAG_READS_SENSITIVE_LOCATION
-    };
-    vec![tag.to_owned()]
+    if write && ownmesh_policy::is_execution_trap_path(path) {
+        tags.push(ownmesh_policy::TAG_WRITES_EXECUTION_TRAP.to_owned());
+    }
+    tags
 }
 
 fn parse_preset(name: &str) -> Option<AccessPreset> {

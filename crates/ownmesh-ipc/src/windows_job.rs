@@ -1,32 +1,39 @@
 //! Audited Windows process-tree containment façade.
 //!
 //! This is the only layer that calls the Job Object / `CreateProcessW` APIs.
-//! It always creates the process suspended, assigns it to a
-//! `KILL_ON_JOB_CLOSE` job, then leaves resume to the caller. Dropping the
-//! returned value before resume, or after a timeout/cancel, closes that job and
-//! kills every assigned descendant. No shell, inherited environment, inherited
-//! stdin, or caller-selected working directory is accepted here.
+//! It always creates the process suspended with an explicit
+//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (restricting handle inheritance strictly
+//! to the child's stdout/stderr pipes), assigns it to a `KILL_ON_JOB_CLOSE` +
+//! `DIE_ON_UNHANDLED_EXCEPTION` job, then leaves resume to the caller. Dropping
+//! the returned value before resume, or after a timeout/cancel, closes that job
+//! and kills every assigned descendant. No shell, inherited environment,
+//! inherited stdin, or caller-selected working directory is accepted here.
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::Path;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_INSUFFICIENT_BUFFER, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 /// A suspended process that is already assigned to a private kill-on-close Job
@@ -63,6 +70,119 @@ impl Drop for Handle {
         // SAFETY: this wrapper owns exactly one successful Win32 handle.
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// RAII guard for a Win32 `PROC_THREAD_ATTRIBUTE_LIST` initialized with a
+/// single `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` entry.
+///
+/// The lifetime `'a` statically enforces Win32's requirement that the handle
+/// slice passed to `UpdateProcThreadAttribute` outlives
+/// `DeleteProcThreadAttributeList`.
+struct ProcThreadAttributeList<'a> {
+    storage: Vec<usize>,
+    _handles: PhantomData<&'a [HANDLE]>,
+}
+
+impl<'a> ProcThreadAttributeList<'a> {
+    fn new_handle_list(handles: &'a [HANDLE]) -> io::Result<Self> {
+        if handles.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows process handle allowlist must not be empty",
+            ));
+        }
+
+        let mut size = 0_usize;
+        // SAFETY: Passing a null attribute list queries the required byte size
+        // for a 1-attribute list. Win32 intentionally fails with
+        // `ERROR_INSUFFICIENT_BUFFER` and writes the required length into `size`.
+        let queried =
+            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+        if queried == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+            let last_error = unsafe { GetLastError() };
+            if last_error != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+                return Err(io::Error::from_raw_os_error(last_error.cast_signed()));
+            }
+        } else if size == 0 {
+            return Err(io::Error::other(
+                "InitializeProcThreadAttributeList returned zero byte size",
+            ));
+        }
+
+        // Use `usize`-aligned storage so internal pointers in the opaque Win32
+        // attribute list are properly aligned on all Windows architectures.
+        let word_count = size.div_ceil(std::mem::size_of::<usize>());
+        let mut storage = vec![0_usize; word_count];
+
+        // SAFETY: `storage` is `usize`-aligned and at least `size` bytes long;
+        // `dwAttributeCount = 1` matches the single handle-list attribute below.
+        if unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut size)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Construct the RAII guard immediately so `DeleteProcThreadAttributeList`
+        // always runs on drop even if `UpdateProcThreadAttribute` or
+        // `CreateProcessW` returns an error.
+        let mut list = Self {
+            storage,
+            _handles: PhantomData,
+        };
+
+        // SAFETY: `list.as_mut_ptr()` was initialized for 1 attribute. `handles`
+        // is non-empty, contains valid inheritable handles, and `'a` guarantees
+        // the backing slice stays alive until after `Drop` deletes the list.
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                list.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast(),
+                std::mem::size_of_val(handles),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if updated == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(list)
+    }
+
+    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for ProcThreadAttributeList<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.storage` holds an attribute list successfully
+        // initialized by `InitializeProcThreadAttributeList` and not yet deleted.
+        unsafe {
+            DeleteProcThreadAttributeList(self.as_mut_ptr());
+        }
+    }
+}
+
+/// Deduplicate non-null, valid stdio handles into a fixed stack array for
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+fn collect_unique_non_null_handles(candidates: [HANDLE; 3]) -> ([HANDLE; 3], usize) {
+    let mut handles = [std::ptr::null_mut(); 3];
+    let mut count = 0_usize;
+    for handle in candidates {
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && !handles[..count].contains(&handle)
+        {
+            handles[count] = handle;
+            count += 1;
+        }
+    }
+    (handles, count)
 }
 
 impl WindowsJobProcess {
@@ -157,12 +277,16 @@ pub fn spawn_suspended_windows_job(
 
     // SAFETY: all FFI calls below use initialized structs, valid pointers for
     // their lifetimes, and handles are wrapped exactly once immediately after
-    // successful creation. Every failure path closes any acquired handle.
+    // successful creation. `startup_ex` is passed via a pointer with full
+    // `STARTUPINFOEXW` provenance alongside `EXTENDED_STARTUPINFO_PRESENT`, and
+    // `attr_list` is dropped before `inherited_handles` and the pipe handles on
+    // every exit path.
     unsafe {
         let raw_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         let job = Handle::new(raw_job)?;
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
         if SetInformationJobObject(
             job.0,
             JobObjectExtendedLimitInformation,
@@ -180,13 +304,24 @@ pub fn spawn_suspended_windows_job(
         };
         let (stdout_read, stdout_write) = create_parent_read_pipe(&mut attributes)?;
         let (stderr_read, stderr_write) = create_parent_read_pipe(&mut attributes)?;
-        let mut startup: STARTUPINFOW = std::mem::zeroed();
-        startup.cb = u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap();
-        startup.dwFlags = STARTF_USESTDHANDLES;
+
+        let mut startup_ex: STARTUPINFOEXW = std::mem::zeroed();
+        startup_ex.StartupInfo.cb = u32::try_from(std::mem::size_of::<STARTUPINFOEXW>()).unwrap();
+        startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         // A zero input handle is deliberate: the child receives no stdin.
-        startup.hStdInput = std::ptr::null_mut();
-        startup.hStdOutput = stdout_write.0;
-        startup.hStdError = stderr_write.0;
+        startup_ex.StartupInfo.hStdInput = std::ptr::null_mut();
+        startup_ex.StartupInfo.hStdOutput = stdout_write.0;
+        startup_ex.StartupInfo.hStdError = stderr_write.0;
+
+        let (inherited_handles, inherited_count) = collect_unique_non_null_handles([
+            startup_ex.StartupInfo.hStdInput,
+            startup_ex.StartupInfo.hStdOutput,
+            startup_ex.StartupInfo.hStdError,
+        ]);
+        let mut attr_list =
+            ProcThreadAttributeList::new_handle_list(&inherited_handles[..inherited_count])?;
+        startup_ex.lpAttributeList = attr_list.as_mut_ptr();
+
         let mut info: PROCESS_INFORMATION = std::mem::zeroed();
         // A single NUL (rather than NULL) gives CreateProcessW a deliberately
         // empty environment block. NULL would inherit broker secrets.
@@ -197,24 +332,27 @@ pub fn spawn_suspended_windows_job(
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
             empty_environment.as_ptr().cast(),
             cwd_wide.as_ptr(),
-            &startup,
+            std::ptr::from_ref(&startup_ex).cast::<STARTUPINFOW>(),
             &mut info,
         );
+        let create_error = (created == 0).then(io::Error::last_os_error);
+        drop(attr_list);
         drop(stdout_write);
         drop(stderr_write);
-        if created == 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(error) = create_error {
+            return Err(error);
         }
         let process = Handle::new(info.hProcess)?;
         let thread = Handle::new(info.hThread)?;
         if AssignProcessToJobObject(job.0, process.0) == 0 {
             // Assignment failed: never resume an uncontained child. Explicitly
             // terminate it before handles can be dropped.
-            windows_sys::Win32::System::Threading::TerminateProcess(process.0, 1);
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            TerminateProcess(process.0, 1);
+            return Err(error);
         }
         let stdout = File::from_raw_handle(stdout_read.into_raw() as RawHandle);
         let stderr = File::from_raw_handle(stderr_read.into_raw() as RawHandle);
@@ -228,6 +366,8 @@ pub fn spawn_suspended_windows_job(
     }
 }
 
+/// # Safety
+/// `attributes` must point to a valid, initialized `SECURITY_ATTRIBUTES` struct.
 unsafe fn create_parent_read_pipe(
     attributes: *mut SECURITY_ATTRIBUTES,
 ) -> io::Result<(Handle, Handle)> {
@@ -236,10 +376,11 @@ unsafe fn create_parent_read_pipe(
     if CreatePipe(&mut read, &mut write, attributes, 0) == 0 {
         return Err(io::Error::last_os_error());
     }
-    if windows_sys::Win32::Foundation::SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0) == 0 {
+    if SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0) == 0 {
+        let error = io::Error::last_os_error();
         CloseHandle(read);
         CloseHandle(write);
-        return Err(io::Error::last_os_error());
+        return Err(error);
     }
     Ok((Handle(read), Handle(write)))
 }
@@ -279,8 +420,9 @@ fn quote_windows_arg(value: &OsStr) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{quote_windows_arg, spawn_suspended_windows_job};
+    use super::{collect_unique_non_null_handles, quote_windows_arg, spawn_suspended_windows_job};
     use std::ffi::OsStr;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 
     #[test]
     fn command_line_quote_handles_spaces_quotes_and_trailing_slashes() {
@@ -291,6 +433,21 @@ mod tests {
             quote_windows_arg(OsStr::new("two words\\")),
             "\"two words\\\\\""
         );
+    }
+
+    #[test]
+    fn handle_list_filters_null_invalid_and_duplicates() {
+        let h1 = std::ptr::without_provenance_mut(0x10);
+        let h2 = std::ptr::without_provenance_mut(0x20);
+
+        let (handles, count) = collect_unique_non_null_handles([std::ptr::null_mut(), h1, h2]);
+        assert_eq!(count, 2);
+        assert_eq!(&handles[..count], &[h1, h2]);
+
+        let (deduped, deduped_count) =
+            collect_unique_non_null_handles([INVALID_HANDLE_VALUE, h1, h1]);
+        assert_eq!(deduped_count, 1);
+        assert_eq!(&deduped[..deduped_count], &[h1]);
     }
 
     #[test]

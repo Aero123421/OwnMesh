@@ -1,0 +1,23 @@
+# cargo-nextest configuration (Issues #382 / #383).
+# Serializes stateful daemon/PTY integration crates while keeping all other
+# workspace tests maximally parallel.
+
+[test-groups.stateful-serial]
+max-threads = 1
+
+[profile.default]
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = "package(ownmeshd) | package(ownmesh-session-host)"
+test-group = "stateful-serial"
+
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+[[profile.ci.overrides]]
+filter = "package(ownmeshd) | package(ownmesh-session-host)"
+test-group = "stateful-serial"

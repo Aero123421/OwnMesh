@@ -16,9 +16,7 @@ use super::{
     ShebangInterpreterPin,
 };
 #[cfg(target_os = "linux")]
-use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::ffi::{CString, OsString};
+use std::ffi::CString;
 use std::fs::File;
 #[cfg(not(any(target_os = "linux", windows)))]
 use std::fs::OpenOptions;
@@ -895,10 +893,6 @@ pub(super) struct PreparedCommand {
     _custody: PreparedImage,
 }
 
-#[cfg_attr(
-    not(any(target_os = "linux", windows)),
-    allow(clippy::unnecessary_wraps)
-)]
 pub(super) fn build_prepared_command(
     req: &RunRequest,
     prepared: PreparedExecutable,
@@ -907,8 +901,13 @@ pub(super) fn build_prepared_command(
     #[cfg(target_os = "linux")]
     let (mut command, descriptors) = match prepared.image {
         PreparedImage::Descriptor(image) => {
-            let command =
-                linux_descriptor_command(&image, &prepared.approved_argv0, &args, &req.env)?;
+            let command = linux_descriptor_command(
+                &image,
+                None,
+                &prepared.approved_argv0,
+                &args,
+                &req.env,
+            )?;
             (command, vec![image])
         }
         PreparedImage::Script {
@@ -928,6 +927,7 @@ pub(super) fn build_prepared_command(
             )?;
             let command = linux_descriptor_command(
                 &interpreter,
+                Some(&script),
                 &interpreter_argv0,
                 &interpreter_args,
                 &req.env,
@@ -982,9 +982,7 @@ pub(super) fn build_prepared_command(
         command.current_dir(cwd);
     }
     #[cfg(not(target_os = "linux"))]
-    for (key, value) in &req.env {
-        command.env(key, value);
-    }
+    super::env_sanitize::apply_sanitized_env(&mut command, &req.env)?;
     #[cfg(unix)]
     command.process_group(0);
     command
@@ -1102,8 +1100,79 @@ fn effective_args(req: &RunRequest) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn close_inherited_fds_cloexec(exec_fd: std::os::fd::RawFd, script_fd: Option<std::os::fd::RawFd>) {
+    use std::ffi::{c_int, c_long, c_uint};
+
+    // Linux universal syscall number for `close_range(2)` across all
+    // architectures (added in Linux 5.9; `CLOSE_RANGE_CLOEXEC` in Linux 5.11).
+    const SYS_CLOSE_RANGE: c_long = 436;
+    const CLOSE_RANGE_CLOEXEC: c_uint = 1 << 2;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    const FALLBACK_MAX_FD: c_int = 65_536;
+
+    extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    let mark_range = |first: c_uint, last: c_uint| -> bool {
+        if first > last {
+            return true;
+        }
+        // SAFETY: `close_range(2)` is async-signal-safe and takes three integer
+        // arguments (`first`, `last`, `flags`) with no pointers.
+        // `CLOSE_RANGE_CLOEXEC` marks inherited descriptors close-on-exec
+        // without closing Rust std's internal error pipe before `fexecve` runs.
+        let rc = unsafe { syscall(SYS_CLOSE_RANGE, first, last, CLOSE_RANGE_CLOEXEC) };
+        rc == 0
+    };
+
+    let mut keep = [exec_fd, script_fd.unwrap_or(exec_fd)];
+    if keep[0] > keep[1] {
+        keep.swap(0, 1);
+    }
+
+    let mut all_ok = true;
+    let mut cursor: c_uint = 3;
+    let mut exhausted = false;
+    for keep_fd in keep {
+        if keep_fd < 3 {
+            continue;
+        }
+        let Ok(keep_u32) = c_uint::try_from(keep_fd) else {
+            continue;
+        };
+        if keep_u32 > cursor {
+            all_ok &= mark_range(cursor, keep_u32 - 1);
+        }
+        if keep_u32 == c_uint::MAX {
+            exhausted = true;
+        } else {
+            cursor = cursor.max(keep_u32 + 1);
+        }
+    }
+    if !exhausted {
+        all_ok &= mark_range(cursor, c_uint::MAX);
+    }
+
+    if !all_ok {
+        let upper = FALLBACK_MAX_FD.max(keep[1].saturating_add(1));
+        for fd in 3..upper {
+            if fd == exec_fd || Some(fd) == script_fd {
+                continue;
+            }
+            // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` is POSIX async-signal-safe
+            // and safely returns `EBADF` on closed descriptors.
+            let _ = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn linux_descriptor_command(
     image: &File,
+    script: Option<&File>,
     argv0: &str,
     args: &[String],
     overlay: &std::collections::HashMap<String, String>,
@@ -1121,10 +1190,7 @@ fn linux_descriptor_command(
                 ExecError::Spawn("structured argv contains an interior NUL".into())
             })?);
     }
-    let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for (key, value) in overlay {
-        environment.insert(OsString::from(key), OsString::from(value));
-    }
+    let environment = super::env_sanitize::build_sanitized_env(overlay)?;
     let mut env = Vec::with_capacity(environment.len());
     for (key, value) in environment {
         let mut item = key;
@@ -1134,17 +1200,23 @@ fn linux_descriptor_command(
             ExecError::Spawn("execution environment contains an interior NUL".into())
         })?);
     }
-    let fd = image.as_raw_fd();
+    let exec_fd = image.as_raw_fd();
+    let script_fd = script.map(AsRawFd::as_raw_fd);
     // `/bin/false` is never executed: a failing pre-exec callback aborts spawn,
     // and successful `fexecve` replaces the child image from the retained fd.
     let mut command = Command::new("/bin/false");
-    // SAFETY: after fork the callback performs only the async-signal-safe
-    // `fexecve` syscall through nix. All CString allocation and environment
-    // construction happened in the parent before this callback was installed.
+    // SAFETY: after fork the callback performs only async-signal-safe syscalls
+    // (`close_range`/`fcntl` to mark inherited non-stdio fds close-on-exec,
+    // followed by `fexecve` through nix). All CString allocation and
+    // environment construction happened in the parent before this callback was
+    // installed.
     unsafe {
-        command.pre_exec(move || match nix::unistd::fexecve(fd, &exec_argv, &env) {
-            Ok(never) => match never {},
-            Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
+        command.pre_exec(move || {
+            close_inherited_fds_cloexec(exec_fd, script_fd);
+            match nix::unistd::fexecve(exec_fd, &exec_argv, &env) {
+                Ok(never) => match never {},
+                Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
+            }
         });
     }
     Ok(command)
