@@ -227,21 +227,8 @@ async fn run(cli: Cli) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn resolve_daemon_identity(uid: Option<u32>, gid: Option<u32>) -> Result<(u32, u32), String> {
-    let (uid, gid) = match (uid, gid) {
-        (Some(uid), Some(gid)) => (uid, gid),
-        (None, None) => {
-            let uid = std::env::var("SUDO_UID")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok());
-            let gid = std::env::var("SUDO_GID")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok());
-            match (uid, gid) {
-                (Some(uid), Some(gid)) => (uid, gid),
-                _ => return Err("direct root install requires --daemon-uid <nonzero> --daemon-gid <nonzero>; sudo defaults require both SUDO_UID and SUDO_GID".into()),
-            }
-        }
-        _ => return Err("--daemon-uid and --daemon-gid must be supplied together".into()),
+    let (Some(uid), Some(gid)) = (uid, gid) else {
+        return Err("install requires explicit --daemon-uid and --daemon-gid for the dedicated daemon account".into());
     };
     if uid == 0 || gid == 0 {
         return Err("native Unix broker refuses root ownmeshd identity; choose an explicit non-root daemon UID/GID".into());
@@ -252,6 +239,18 @@ fn resolve_daemon_identity(uid: Option<u32>, gid: Option<u32>) -> Result<(u32, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn install_requires_an_explicit_non_root_identity() {
+        assert!(resolve_daemon_identity(None, None).is_err());
+        assert!(resolve_daemon_identity(Some(1001), None).is_err());
+        assert!(resolve_daemon_identity(Some(0), Some(1001)).is_err());
+        assert_eq!(
+            resolve_daemon_identity(Some(1001), Some(1002)).unwrap(),
+            (1001, 1002)
+        );
+    }
 
     #[tokio::test]
     async fn run_requires_strict_config_argument() {

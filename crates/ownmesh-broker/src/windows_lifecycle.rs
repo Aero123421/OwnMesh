@@ -2027,7 +2027,7 @@ pub fn broker_status_windows(_base: &Path) -> Result<InstallStatus, String> {
     if !config.exists() {
         return Ok(InstallStatus {
             installed: false,
-            network: "disabled",
+            network: "unenforced",
             endpoint: None,
             endpoint_kind: "named_pipe".into(),
             secret_present: false,
@@ -2105,7 +2105,7 @@ pub fn broker_status_windows(_base: &Path) -> Result<InstallStatus, String> {
     let installed = attested.is_ok();
     Ok(InstallStatus {
         installed,
-        network: "disabled",
+        network: "unenforced",
         endpoint: Some(ownmesh_ipc::LocalListener::SECURE_BROKER_PIPE_NAME.into()),
         endpoint_kind: "named_pipe".into(),
         secret_present: false,

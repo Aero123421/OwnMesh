@@ -13,12 +13,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-/// Client identity presented during `ipc.hello`, and the server-assigned principal
-/// passed to method handlers after authentication.
-///
-/// On the client side `client_name` is an untrusted label. The server replaces it
-/// with its authenticated principal before invoking a handler. Credential metadata
-/// remains private to the server, preserving this public struct's source shape.
+/// Client identity: an untrusted HELLO label on the wire, replaced by the server
+/// with the authenticated principal before invoking a method handler.
 #[derive(Debug, Clone)]
 pub struct ClientIdentity {
     /// Client HELLO label, or server-assigned principal after authentication.
@@ -47,7 +43,7 @@ impl ClientIdentity {
 /// Reconnect / timeout policy.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
-    /// Per-request timeout.
+    /// Timeout for each request or connection-and-HELLO attempt.
     pub request_timeout: Duration,
     /// Maximum reconnect attempts after daemon restart.
     pub max_reconnect_attempts: u32,
@@ -177,7 +173,10 @@ impl IpcClient {
         }
         let mut last_err = IpcError::Disconnected("not connected".into());
         for attempt in 0..=self.options.max_reconnect_attempts {
-            match self.dial_and_hello().await {
+            match timeout(self.options.request_timeout, self.dial_and_hello())
+                .await
+                .unwrap_or(Err(IpcError::Timeout))
+            {
                 Ok(conn) => {
                     *guard = Some(conn);
                     return Ok(());
