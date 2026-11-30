@@ -66,6 +66,7 @@ import {
   nowIso,
 } from "./store.ts";
 import { mintTransferTicketPair } from "./transfer-orchestrator.ts";
+import { isSensitiveTransferPath, transferProgressFields } from "./transfer-v2.ts";
 import {
   WORKSPACE_ROOT_ENFORCEMENT_NOTE,
   type WorkspaceOperableGate,
@@ -4963,7 +4964,7 @@ function inferTransferNextAction(meta: TransferPlanMeta): TransferNextAction {
   return "poll";
 }
 
-function publicTransferMeta(meta: TransferPlanMeta, opts?: {
+export function publicTransferMeta(meta: TransferPlanMeta, opts?: {
   nextAction?: TransferNextAction;
   operationId?: string;
 }): Record<string, unknown> {
@@ -4980,6 +4981,7 @@ function publicTransferMeta(meta: TransferPlanMeta, opts?: {
     source_workspace_id: meta.source_workspace_id, destination_workspace_id: meta.destination_workspace_id,
     plan_sha256: meta.plan_sha256, epoch: meta.epoch, fence: meta.fence, expires_at: meta.expires_at,
     ...(meta.overwrite_expected_sha256 ? { overwrite_expected_sha256: meta.overwrite_expected_sha256 } : {}),
+    ...transferProgressFields(meta),
     ...(opts?.operationId ? { operation_id: opts.operationId } : {}),
     ...((nextAction === "poll" || nextAction === "wait_for_source" || nextAction === "wait_for_destination")
       ? { poll_after_ms: TRANSFER_POLL_AFTER_MS } : {}),
@@ -6231,6 +6233,8 @@ async function handleMcpCore(
           : null);
       if (!sourceDeviceId || !destinationDeviceId || !sourceWorkspaceId || !destinationWorkspaceId || !sourcePath || !destinationPath || !idem || !Number.isSafeInteger(ttlSeconds) || ttlSeconds < TRANSFER_MIN_TTL_MS / 1000 || ttlSeconds > TRANSFER_MAX_TTL_MS / 1000) return mcpError(id, -32602, "invalid transfer plan arguments");
       if (overwriteExpected === null) return mcpError(id, -32602, "overwrite_expected_sha256 must be 64 lowercase hex characters");
+      // #351 hard deny (both /mcp and /mcp/v2): credential and key material never leaves a device by copy.
+      if (isSensitiveTransferPath(sourcePath) || isSensitiveTransferPath(destinationPath)) return mcpError(id, -32602, "sensitive_path_denied", { reason: "credential and key material paths are never copied" });
       if (sourceDeviceId === destinationDeviceId || idem.length > 256) return mcpError(id, -32602, "invalid transfer plan binding");
       const [source, destination, sourceWs, destinationWs] = await Promise.all([
         store.assertDeviceOperableForMcp(sourceDeviceId, rec.principal, rec.tenant_id),

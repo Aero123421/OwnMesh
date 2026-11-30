@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+- Stolen-device containment (#374): `POST /v1/devices/:id/contain`
+  (`{ mode: "revoke" | "wipe" }`, owner fresh passkey or `ownmesh.admin`)
+  revokes the device, its credentials, device-bound grants, and the OAuth
+  refresh family that enrolled it in one D1 batch, then the DeviceRoom sends
+  a signed `control.wipe`/`control.revoke` frame and closes with `4403`.
+  Reconnects that present one of that device's own agent credentials get
+  `410 Gone` with the HMAC-signed tombstone (anyone else gets the plain
+  `403 device_not_active`); devices confirm
+  with an Ed25519-signed `POST /v1/devices/:id/wipe-ack`. When credential
+  revalidation hits a transient D1 error or quota exhaustion, sockets that D1
+  verified in the last 5 minutes stay connected (Worker calls get `503`
+  without severing them); frames whose own effect must be written to D1 still
+  fail closed, and containment and lockdown terminate immediately.
+- Global kill-switch (#375): `LockdownCoordinatorDO` keeps the lockdown epoch
+  in Durable Object storage, so `POST /v2/admin/lockdown` works while D1 is
+  down. It accepts the owner's fresh passkey or an offline Ed25519
+  break-glass signature (`OWNMESH_BREAK_GLASS_PUBKEY`, nonce + 5-minute
+  window; the signed message binds the action, audience, reason, and the
+  exact `ttl_ms`), closes registered rooms with `4008` (6 at a time), and
+  answers other traffic with `503 lockdown_active`. Only sign-in, passkey
+  step-up, revoke-all-sessions, and `/v2/admin/*` stay reachable; passkey
+  management and recovery are closed. While it is active, admin routes,
+  step-up, and revoke-all accept only break-glass or an owner session opened
+  after the trigger. If the coordinator cannot be read, gated traffic gets
+  `503 lockdown_state_unavailable`. Lockdown, lift, containment, and wipe-ack
+  share the auth rate limiter. A TTL
+  never ends a lockdown early, and lift is refused, until D1 has revoked every
+  token family and owner session issued before the trigger.
+- `AuditLedgerDO` hash-chains security events (SHA-256 over
+  `prev_hash || entry`). `GET /v2/admin/audit/export` returns NDJSON with an
+  HMAC-sealed manifest that also detects tail truncation; `verifyAuditChain`
+  checks chains offline. An `AUDIT_ARCHIVE` R2 bucket is optional.
+- `/health/ready` no longer runs the D1 write probe. Quota tiers (`<70%`
+  normal, `70-84%` warn, `85-94%` read_only, `>=95%` auth_only) come from an
+  isolate-local write meter (a lower bound; set `OWNMESH_D1_DAILY_WRITE_ROWS`)
+  and only escalate the budget mode. `GET /v2/admin/metrics` reports them.
+- Migration 0027 adds `device_containment`, `lockdown_state`,
+  `audit_chain_checkpoints`, and `device_token_bindings`.
+- Transfer v2 primitives (#349, #350, #351): a 5-state machine with one
+  attempt counter, 5-field signed JoinTokens, 256 KiB-1 MiB binary frames with
+  an 8 MiB in-memory credit window, private/CGNAT/Tailscale-only direct
+  candidates, and an opt-in R2 multipart descriptor. `ownmesh_copy` denies
+  `.env*`, `*.pem`, `*.key`, `.ssh/`, and `.aws/` paths, including their
+  Windows trailing-dot/space and `:stream` aliases (also on legacy
+  `ownmesh_transfer_plan`), accepts `on_conflict` `fail` or `overwrite` with
+  `if_match_sha256` (`rename` is refused until agents support it), and
+  transfer views report `total_bytes`, `bytes_transferred`, and
+  `progress_pct` when known.
+- `pnpm run deploy:guided --domain <host>` deploys to a Workers Custom Domain
+  from day 0 and pins `OAUTH_ISSUER` as a secret so the passkey RP ID never
+  drifts. `--secrets-file` uploads secrets with the version. Postflight checks
+  `/health/ready` and flags Bot Fight Mode (`403`, Error 1010) on anonymous
+  `/mcp` with WAF Skip guidance (#369).
+
 - `role=client` WebSocket operations are read-only and classified by an
   exact action table. `fs.patch` is a write, unknown actions are refused,
   client-supplied `authorization`/`payload_hash` never reach the Agent,

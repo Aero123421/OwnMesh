@@ -337,7 +337,7 @@ export function generateUserCode(
 // ---------------------------------------------------------------------------
 
 /** Internal ops that the edge Worker may invoke on a DeviceRoom. */
-export type InternalContextOp = "ws" | "operation" | "live_operation" | "op_store" | "wait";
+export type InternalContextOp = "ws" | "operation" | "live_operation" | "op_store" | "wait" | "contain" | "lockdown";
 
 /**
  * Claims bound into `x-ownmesh-internal-context`.

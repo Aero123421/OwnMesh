@@ -57,6 +57,8 @@ import { type PushEnv } from "./web-push.ts";
 import { notifyApprovalRequired } from "./notification-dispatcher.ts";
 import { buildClientOperation, legacyAction, legacyCapability, type ClientWorkspaceGate } from "./device-room-scope.ts";
 import { CompletionWaiters } from "./device-room-waiters.ts";
+import { DeviceAuthLease } from "./device-room-lease.ts";
+import { routeRoomSre } from "./device-room-sre.ts";
 
 export const PROTOCOL = "ownmesh.device/1.0";
 /** Independent operation payload contract (must match Rust/TS schema packages). */
@@ -143,7 +145,7 @@ if (MAX_PENDING_PAYLOAD_BYTES <= 0) {
 }
 
 /** DeviceRoom route names; never mistaken for a device id. */
-const ROOM_ROUTE_SEGMENTS = new Set(["status", "operation", "live-operation", "ws", "wait"]);
+const ROOM_ROUTE_SEGMENTS = new Set(["status", "operation", "live-operation", "ws", "wait", "contain", "lockdown"]);
 
 /** Durable Object storage key for hibernation-safe room state. */
 export const ROOM_STATE_STORAGE_KEY = "ownmesh:device-room:v1";
@@ -1972,12 +1974,15 @@ export class DeviceRoom {
   private storageBroken = false;
   /** #359: Worker waits parked until a correlation's result is CAS-committed. */
   readonly completionWaiters = new CompletionWaiters();
+  /** #374: 5-minute D1-degraded lease for already-authenticated sockets. */
+  readonly authLease: DeviceAuthLease;
 
   constructor(state: DurableObjectState, env: DeviceRoomEnv) {
     this.state = state;
     this.env = env;
     this.deviceId = "unknown";
     this.router = this.buildRouter("unknown");
+    this.authLease = new DeviceAuthLease(state.storage);
 
     // Cloudflare: block concurrency until storage-backed state is loaded.
     // https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile
@@ -2282,7 +2287,7 @@ export class DeviceRoom {
   }
 
   /** Close every live socket and clear session maps (fail closed). */
-  private failClosedAll(reason: string, code = 1013): void {
+  failClosedAll(reason: string, code = 1013): void {
     for (const [socket, sid] of [...this.wsSessions]) {
       try {
         socket.close(code, reason);
@@ -2383,7 +2388,15 @@ export class DeviceRoom {
   private async revalidateCredentials(opts?: {
     /** When set, require this session to remain valid after recheck. */
     requireSessionId?: string;
+    /** #374: ride out transient D1 errors on already-authenticated sockets. */
+    allowLease?: boolean;
   }): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
+    // A lease only carries sessions that are still registered; a removed one is never { ok: true }.
+    const leased = (): { ok: true } | { ok: false; error: string; status: number } => {
+      if (!opts?.allowLease) return { ok: false, error: "storage_unavailable", status: 503 };
+      if (opts.requireSessionId && !this.router.sessions.has(opts.requireSessionId)) return { ok: false, error: "authorization_revoked", status: 401 };
+      return { ok: true };
+    };
     if (!this.env.DB) {
       this.storageBroken = true;
       this.failClosedAll("storage unavailable", 1013);
@@ -2405,7 +2418,8 @@ export class DeviceRoom {
           valid =
             Boolean(session?.auth_hash) &&
             (await store.validateDeviceSession(session!.auth_hash!, session!.role, this.deviceId));
-        } catch {
+        } catch (error) {
+          if (await this.authLease.covers(error)) return leased();
           // D1/session lookup failure: fail closed for every live socket.
           this.storageBroken = true;
           this.failClosedAll("storage unavailable", 1013);
@@ -2425,8 +2439,11 @@ export class DeviceRoom {
       if (opts?.requireSessionId && !this.router.sessions.has(opts.requireSessionId)) {
         return { ok: false, error: "authorization_revoked", status: 401 };
       }
+      await this.authLease.grant();
+      await this.authLease.flushAudit(store, device);
       return { ok: true };
-    } catch {
+    } catch (error) {
+      if (await this.authLease.covers(error)) return leased();
       // store.getDevice / createStore throw must not leak from DO handlers.
       this.storageBroken = true;
       this.failClosedAll("storage unavailable", 1013);
@@ -2652,6 +2669,9 @@ export class DeviceRoom {
     if (this.deviceId !== "unknown" && deviceId !== this.deviceId) {
       return json({ error: "binding_mismatch" }, { status: 403 });
     }
+    // #374/#375: contain/lockdown bypass storage and D1 gates; contained rooms answer /ws with 410.
+    const sre = await routeRoomSre(this, request, url, deviceId);
+    if (sre) return sre;
 
     if (url.pathname.endsWith("/status") || url.pathname === "/status") {
       if (this.storageBroken) {
@@ -3307,7 +3327,7 @@ export class DeviceRoom {
     }
 
     // Important ops + every frame: DB missing or revoked credential → fail closed.
-    const security = await this.revalidateCredentials({ requireSessionId: sessionId });
+    const security = await this.revalidateCredentials({ requireSessionId: sessionId, allowLease: true });
     if (!security.ok) {
       // revalidateCredentials already closed sockets when appropriate.
       if (this.wsSessions.has(ws) || this.router.sessions.has(sessionId)) {

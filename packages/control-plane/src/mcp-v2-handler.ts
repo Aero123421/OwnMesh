@@ -24,6 +24,7 @@ import {
 } from "./mcp-v2-catalog.ts";
 import { recoverableToolError, secureToolResult, taintSessionKey, TaintTracker } from "./mcp-v2-security.ts";
 import type { ControlPlaneStore, TokenRecord } from "./store.ts";
+import { copyLegacyArguments } from "./transfer-v2.ts";
 import {
   bearer,
   BodyTooLargeError,
@@ -149,13 +150,16 @@ async function callTool(
       next_action: "fix_arguments",
     }));
   }
+  // #350/#351: ownmesh_copy conflict policy + sensitive-path hard deny (legacy re-enforces the deny).
+  const copy = tool.name === "ownmesh_copy" ? copyLegacyArguments(resolved.selector, args) : { ok: true as const, args };
+  if (!copy.ok) return rpc(id, recoverableToolError(copy.code, { field: copy.field, reason: copy.reason, retryable: false, next_action: "fix_arguments" }));
   const gate = await securityGate(tool, resolved.route, req, store, access);
   if (gate) return rpc(id, gate);
   const legacyBody: Rpc = {
     jsonrpc: "2.0",
     id,
     method: "tools/call",
-    params: { name: resolved.route.legacy, arguments: legacyArguments(tool, resolved.route, args) },
+    params: { name: resolved.route.legacy, arguments: legacyArguments(tool, resolved.route, copy.args) },
   };
   const response = await delegate(req, url, legacyBody, store, router, opts);
   if (response.status !== 200) return response;
