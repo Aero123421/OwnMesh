@@ -22,14 +22,24 @@ fn developer_runtime(dir: &Path) -> (DaemonRuntime, PathBuf) {
 }
 
 async fn exec(runtime: &mut DaemonRuntime, program: &str, args: &[&str]) -> Value {
+    exec_with_env(runtime, program, args, &json!({})).await
+}
+
+async fn exec_with_env(
+    runtime: &mut DaemonRuntime,
+    program: &str,
+    args: &[&str],
+    env: &Value,
+) -> Value {
     runtime
         .dispatch(
             methods::OPS_EXEC,
             Some(json!({
                 "program": program,
                 "args": args,
+                "env": env,
                 "workspace_id": "ws_default",
-                "idempotency_key": format!("dev-{program}-{}", args.join("-")),
+                "idempotency_key": format!("dev-{program}-{}-{env}", args.join("-")),
             })),
             &ClientIdentity::new("client:local:test", "test"),
         )
@@ -58,7 +68,18 @@ async fn developer_auto_runs_vetted_commands_confined_to_the_workspace() {
         "{listed}"
     );
     assert_eq!(result["sandbox"]["workspace_root"], json!(workspace));
+    assert_eq!(result["sandbox"]["workspace_writable"], false);
     assert_eq!(result["sandbox"]["network"]["mode"], "none");
+
+    // Any caller env overlay drops the sandbox lift back to Ask.
+    let overlaid = exec_with_env(&mut runtime, "ls", &["-1"], &json!({"LC_ALL": "C"})).await;
+    assert_eq!(overlaid["approval_required"], true, "{overlaid}");
+
+    // Recursive/bulk content dumpers never auto-run.
+    for (program, args) in [("grep", &["-r", "TOKEN", "."][..]), ("diff", &["a", "b"])] {
+        let dumped = exec(&mut runtime, program, args).await;
+        assert_eq!(dumped["approval_required"], true, "{program}: {dumped}");
+    }
 
     std::fs::write(workspace.join(".env"), b"TOKEN=x").unwrap();
     let credential = exec(&mut runtime, "cat", &[".env"]).await;

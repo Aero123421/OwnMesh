@@ -9,8 +9,8 @@ use ownmesh_policy::scoped_grant::{
     MAX_SCOPED_GRANT_TTL_SECS, SCOPED_GRANT_SCHEMA_VERSION,
 };
 use ownmesh_policy::{
-    evaluate, evaluate_with_grants, preset_document, AccessPreset, BoundedToolGrant,
-    BoundedToolGrantType, Decision, OperationFacts, PolicyRule, TemporaryGrant,
+    evaluate, evaluate_with_grants, is_safe_dev_command, preset_document, AccessPreset,
+    BoundedToolGrant, BoundedToolGrantType, Decision, OperationFacts, PolicyRule, TemporaryGrant,
     CAPABILITY_COMMAND_RUN_UNSANDBOXED, DEV_ASK_COMMAND_RULE_ID, DEV_SANDBOXED_ALLOW_RULE_ID,
     TAG_READS_SENSITIVE_LOCATION, TAG_SAFE_DEV_COMMAND, TAG_SANDBOX_ENFORCED,
     TAG_WRITES_EXECUTION_TRAP,
@@ -294,6 +294,8 @@ fn path_scope_targets_refuse_commands_absolute_paths_and_traversal() {
         ("filesystem.write", "/etc"),
         ("filesystem.write", "../escape"),
         ("filesystem.write", ""),
+        ("filesystem.*", "src"),
+        ("*", "src"),
     ] {
         let result = ScopedGrant::issue(
             "g".into(),
@@ -408,8 +410,13 @@ fn bounded_tool_migration_keeps_device_uses_and_lifts_like_the_legacy_row() {
 struct EchoAttestor;
 
 impl UvAttestor for EchoAttestor {
-    fn verify(&self, challenge: &ApprovalChallenge, proof: &UvProof) -> Result<(), String> {
-        (proof.assertion == format!("signed:{}", challenge.binding_message()))
+    fn verify(
+        &self,
+        challenge: &ApprovalChallenge,
+        decision: &ApprovalDecision,
+        proof: &UvProof,
+    ) -> Result<(), String> {
+        (proof.assertion == format!("signed:{}", challenge.binding_message(decision)))
             .then_some(())
             .ok_or_else(|| "assertion does not cover the challenge".into())
     }
@@ -446,12 +453,12 @@ fn challenge(
     }
 }
 
-fn proof(challenge: &ApprovalChallenge, method: UvMethod) -> UvProof {
+fn proof(challenge: &ApprovalChallenge, decision: &ApprovalDecision, method: UvMethod) -> UvProof {
     UvProof {
         method,
         challenge_id: challenge.challenge_id.clone(),
         nonce: challenge.nonce.clone(),
-        assertion: format!("signed:{}", challenge.binding_message()),
+        assertion: format!("signed:{}", challenge.binding_message(decision)),
     }
 }
 
@@ -497,11 +504,11 @@ fn uv_is_required_bound_and_verified_before_approval() {
     );
     let approve = ApprovalDecision::ApproveOnce;
     assert!(ch.resolve(&approve, None, &EchoAttestor, NOW + 1).is_err());
-    let good = proof(&ch, UvMethod::Passkey);
+    let good = proof(&ch, &approve, UvMethod::Passkey);
     assert!(ch
         .resolve(&approve, Some(&good), &EchoAttestor, NOW + 1)
         .is_ok());
-    let wrong_method = proof(&ch, UvMethod::LocalOsPrompt);
+    let wrong_method = proof(&ch, &approve, UvMethod::LocalOsPrompt);
     assert!(ch
         .resolve(&approve, Some(&wrong_method), &EchoAttestor, NOW + 1)
         .is_err());
@@ -540,7 +547,7 @@ fn grant_minting_requires_uv_and_clamps_ttl() {
         vec![item('d')],
         Some(UvMethod::PlatformAuthenticator),
     );
-    let good = proof(&ch, UvMethod::PlatformAuthenticator);
+    let good = proof(&ch, &with_grant, UvMethod::PlatformAuthenticator);
     match ch
         .resolve(&with_grant, Some(&good), &EchoAttestor, NOW + 1)
         .unwrap()
@@ -555,9 +562,116 @@ fn grant_minting_requires_uv_and_clamps_ttl() {
     assert!(no_offer
         .resolve(
             &with_grant,
-            Some(&proof(&no_offer, UvMethod::PlatformAuthenticator)),
+            Some(&proof(
+                &no_offer,
+                &with_grant,
+                UvMethod::PlatformAuthenticator
+            )),
             &EchoAttestor,
             NOW + 1
         )
         .is_err());
+}
+
+#[test]
+fn uv_proof_binds_the_exact_decision_ttl_and_grant_offer() {
+    let ch = challenge(
+        ApprovalMode::Single,
+        vec![item('e')],
+        Some(UvMethod::Passkey),
+    );
+    let once = ApprovalDecision::ApproveOnce;
+    let one_hour = ApprovalDecision::ApproveWithGrant { ttl_secs: 3600 };
+    let signed_once = proof(&ch, &once, UvMethod::Passkey);
+    assert!(ch
+        .resolve(&once, Some(&signed_once), &EchoAttestor, NOW + 1)
+        .is_ok());
+    // A proof the user produced for "approve once" cannot mint a grant.
+    assert!(ch
+        .resolve(&one_hour, Some(&signed_once), &EchoAttestor, NOW + 1)
+        .is_err());
+    // ...nor can a grant proof be replayed with a longer lifetime.
+    let signed_one_hour = proof(&ch, &one_hour, UvMethod::Passkey);
+    assert!(ch
+        .resolve(&one_hour, Some(&signed_one_hour), &EchoAttestor, NOW + 1)
+        .is_ok());
+    let four_hours = ApprovalDecision::ApproveWithGrant { ttl_secs: 4 * 3600 };
+    assert!(ch
+        .resolve(&four_hours, Some(&signed_one_hour), &EchoAttestor, NOW + 1)
+        .is_err());
+    // Requests above the ceiling bind to the clamped lifetime actually minted.
+    let one_day = ApprovalDecision::ApproveWithGrant { ttl_secs: 86_400 };
+    let signed_four_hours = proof(&ch, &four_hours, UvMethod::Passkey);
+    assert!(ch
+        .resolve(&one_day, Some(&signed_four_hours), &EchoAttestor, NOW + 1)
+        .is_ok());
+    // ...and to the exact grant that was offered.
+    let mut swapped_offer = ch.clone();
+    swapped_offer.grant_offer = Some(GrantTarget::ToolAllowlist {
+        tools: vec!["fs_write".into()],
+        workspace_id: None,
+    });
+    assert!(swapped_offer
+        .resolve(&one_hour, Some(&signed_one_hour), &EchoAttestor, NOW + 1)
+        .is_err());
+    assert_ne!(
+        ch.binding_message(&ApprovalDecision::Deny),
+        ch.binding_message(&once)
+    );
+}
+
+#[test]
+fn challenge_identifiers_reject_control_characters() {
+    let base = challenge(ApprovalMode::Single, vec![item('f')], None);
+    assert!(base.validate().is_ok());
+    for bad in ["ch\n1", "ch\r1", "ch\x001", "ch\x7f1", "ch\t1"] {
+        let mut ch = base.clone();
+        ch.challenge_id = bad.into();
+        assert!(ch.validate().is_err(), "challenge_id {bad:?}");
+        let mut ch = base.clone();
+        ch.principal_id = format!("user:{bad}");
+        assert!(ch.validate().is_err(), "principal_id {bad:?}");
+        let mut ch = base.clone();
+        ch.device_id = format!("dev{bad}");
+        assert!(ch.validate().is_err(), "device_id {bad:?}");
+    }
+    // A newline in an id could otherwise forge the next binding line.
+    let mut forged = base;
+    forged.principal_id = format!("{PRINCIPAL}\n{DEVICE}");
+    assert!(forged
+        .resolve(&ApprovalDecision::ApproveOnce, None, &EchoAttestor, NOW + 1)
+        .is_err());
+}
+
+#[test]
+fn developer_auto_run_excludes_content_dumpers_and_workspace_code_runners() {
+    let safe = |program: &str, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        is_safe_dev_command(program, &args)
+    };
+    for (program, args) in [
+        ("rg", &["TODO"][..]),
+        ("grep", &["-r", "TODO", "."]),
+        ("diff", &["a", "b"]),
+        ("git", &["diff"]),
+        ("git", &["show"]),
+        ("git", &["blame", "src/lib.rs"]),
+        ("git", &["log", "-p"]),
+        ("git", &["log", "--patch"]),
+        ("git", &["log", "-Ssecret"]),
+        ("cargo", &["check"]),
+        ("cargo", &["test"]),
+        ("cargo", &["clippy"]),
+    ] {
+        assert!(!safe(program, args), "{program} {args:?} must not auto-run");
+    }
+    for (program, args) in [
+        ("git", &["status"][..]),
+        ("git", &["log", "--oneline", "-n", "5"]),
+        ("ls", &["-la"]),
+        ("stat", &["Cargo.toml"]),
+        ("cat", &["README.md"]),
+    ] {
+        assert!(safe(program, args), "{program} {args:?} stays vetted");
+    }
 }

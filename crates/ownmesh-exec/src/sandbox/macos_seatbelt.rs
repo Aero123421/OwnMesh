@@ -136,8 +136,17 @@ pub fn seatbelt_profile(profile: &SandboxProfile, context: &SeatbeltContext) -> 
         writeln!(out, "(allow file-read* {})", literal(Path::new(device))?)
             .expect("writing to String cannot fail");
     }
-    for writable in [workspace, &context.private_tmp] {
-        let rule = subpath(writable)?;
+    // A read-only workspace gets neither writes nor exec (matching Landlock);
+    // writes then land only in the private tmp.
+    let mut writable = vec![&context.private_tmp];
+    if profile.workspace_writable {
+        writable.insert(0, workspace);
+    } else {
+        writeln!(out, "(allow file-read* {})", subpath(workspace)?)
+            .expect("writing to String cannot fail");
+    }
+    for path in writable {
+        let rule = subpath(path)?;
         writeln!(
             out,
             "(allow file-read* file-write* {rule})\n(allow process-exec {rule})"
@@ -307,6 +316,20 @@ mod tests {
         }
         assert!(policy.contains("F_MAKECOMPRESSED F_TRANSFEREXTENTS"));
         assert!(policy.contains("(ioctl-command TIOCSTI)"));
+    }
+
+    #[test]
+    fn read_only_workspace_is_omitted_from_write_and_exec_allowlists() {
+        let workspace = "(subpath \"/Users/dev/src/app\")";
+        let read_only = generate(NetworkPolicy::None);
+        assert!(read_only.contains(&format!("(allow file-read* {workspace})")));
+        assert!(!read_only.contains(&format!("file-write* {workspace}")));
+        assert!(!read_only.contains(&format!("(allow process-exec {workspace})")));
+        let mut profile = SandboxProfile::workspace("/Users/dev/src/app");
+        profile.workspace_writable = true;
+        let writable = seatbelt_profile(&profile, &context()).unwrap();
+        assert!(writable.contains(&format!("(allow file-read* file-write* {workspace})")));
+        assert!(writable.contains(&format!("(allow process-exec {workspace})")));
     }
 
     #[test]

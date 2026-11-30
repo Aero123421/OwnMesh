@@ -75,8 +75,13 @@ pub enum NetworkConfinement {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxProfile {
-    /// The only persistent tree the command may write (absolute).
+    /// The only persistent tree the command may read (absolute); also
+    /// writable when [`Self::workspace_writable`] is set.
     pub workspace_root: PathBuf,
+    /// Grant write/create/execute on `workspace_root`. When `false` (default)
+    /// the workspace is read-only and writes land only in the private `TMPDIR`.
+    #[serde(default)]
+    pub workspace_writable: bool,
     /// Extra absolute paths granted read + execute (toolchains, helpers).
     #[serde(default)]
     pub read_exec_paths: Vec<PathBuf>,
@@ -88,11 +93,12 @@ pub struct SandboxProfile {
 }
 
 impl SandboxProfile {
-    /// Offline workspace profile with no extra paths.
+    /// Offline, read-only workspace profile with no extra paths.
     #[must_use]
     pub fn workspace(root: impl Into<PathBuf>) -> Self {
         Self {
             workspace_root: root.into(),
+            workspace_writable: false,
             read_exec_paths: Vec::new(),
             network: NetworkPolicy::None,
             allow_tty: false,
@@ -144,6 +150,7 @@ pub struct SandboxReport {
     pub tier: EnforcementTier,
     pub mechanism: String,
     pub workspace_root: PathBuf,
+    pub workspace_writable: bool,
     pub network: NetworkPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landlock_abi: Option<u32>,
@@ -163,6 +170,7 @@ impl SandboxReport {
             tier: capabilities.tier,
             mechanism: capabilities.mechanism.clone(),
             workspace_root: profile.workspace_root.clone(),
+            workspace_writable: profile.workspace_writable,
             network: profile.network,
             landlock_abi: capabilities.landlock_abi,
             seccomp_filter: capabilities.seccomp_filter,
@@ -400,6 +408,10 @@ mod tests {
         let parsed: SandboxProfile =
             serde_json::from_value(serde_json::json!({"workspace_root": "/w"})).unwrap();
         assert_eq!(parsed.network, NetworkPolicy::None);
+        assert!(
+            !parsed.workspace_writable,
+            "workspace must default read-only"
+        );
         assert!(serde_json::from_value::<SandboxProfile>(
             serde_json::json!({"workspace_root": "/w", "extra": 1})
         )

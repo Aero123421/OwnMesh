@@ -4,8 +4,10 @@
 //! Each item binds an exact action digest computed by the daemon from the
 //! normalized operation, so a decision can never approve a different action.
 //! Approving may require a user-verification proof ([`UvProof`]) checked by a
-//! platform [`UvAttestor`] against [`ApprovalChallenge::binding_message`];
-//! minting a [`crate::scoped_grant::ScopedGrant`] from a decision always does.
+//! platform [`UvAttestor`] against [`ApprovalChallenge::binding_message`],
+//! which binds the exact decision (including any grant and its lifetime), so a
+//! proof for "approve once" can never mint a grant; minting a
+//! [`crate::scoped_grant::ScopedGrant`] from a decision always requires one.
 
 use crate::scoped_grant::{GrantTarget, MAX_SCOPED_GRANT_TTL_SECS};
 use serde::{Deserialize, Serialize};
@@ -86,15 +88,21 @@ pub struct UvProof {
     pub method: UvMethod,
     pub challenge_id: String,
     pub nonce: String,
-    /// Opaque platform assertion over [`ApprovalChallenge::binding_message`].
+    /// Opaque platform assertion over [`ApprovalChallenge::binding_message`]
+    /// for the decision being submitted.
     pub assertion: String,
 }
 
 /// Platform verifier for [`UvProof`] assertions.
 pub trait UvAttestor {
     /// Verify that `proof.assertion` is a valid user-verified signature over
-    /// `challenge.binding_message()` for `proof.method`.
-    fn verify(&self, challenge: &ApprovalChallenge, proof: &UvProof) -> Result<(), String>;
+    /// `challenge.binding_message(decision)` for `proof.method`.
+    fn verify(
+        &self,
+        challenge: &ApprovalChallenge,
+        decision: &ApprovalDecision,
+        proof: &UvProof,
+    ) -> Result<(), String>;
 }
 
 /// Result of resolving a challenge.
@@ -113,6 +121,30 @@ pub enum ApprovalOutcome {
     },
 }
 
+/// Identifiers are newline-joined into the binding message, so control
+/// characters (`\n`, `\r`, `\0`, DEL, ...) could forge extra binding lines.
+fn has_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Grant lifetime a decision will actually mint (the binding signs this).
+fn clamped_grant_ttl(ttl_secs: i64) -> i64 {
+    ttl_secs.min(MAX_SCOPED_GRANT_TTL_SECS)
+}
+
+impl ApprovalDecision {
+    /// Canonical decision intent covered by a UV assertion.
+    fn binding_intent(&self) -> String {
+        match self {
+            Self::Deny => "deny".into(),
+            Self::ApproveOnce => "approve_once".into(),
+            Self::ApproveWithGrant { ttl_secs } => {
+                format!("approve_with_grant:{}", clamped_grant_ttl(*ttl_secs))
+            }
+        }
+    }
+}
+
 fn is_lower_hex(value: &str, len: usize) -> bool {
     value.len() >= len
         && value
@@ -126,7 +158,10 @@ impl ApprovalChallenge {
         if self.schema_version != APPROVAL_CHALLENGE_SCHEMA_VERSION {
             return Err("approval challenge schema_version must be 2".into());
         }
-        if self.challenge_id.trim().is_empty() || self.challenge_id.len() > 128 {
+        if self.challenge_id.trim().is_empty()
+            || self.challenge_id.len() > 128
+            || has_control_chars(&self.challenge_id)
+        {
             return Err("approval challenge id is invalid".into());
         }
         if !is_lower_hex(&self.nonce, 32) || self.nonce.len() > 128 {
@@ -134,6 +169,12 @@ impl ApprovalChallenge {
         }
         if self.principal_id.trim().is_empty() || self.device_id.trim().is_empty() {
             return Err("approval challenge principal and device are required".into());
+        }
+        if has_control_chars(&self.principal_id) || has_control_chars(&self.device_id) {
+            return Err(
+                "approval challenge principal and device must not contain control characters"
+                    .into(),
+            );
         }
         let ttl = self.expires_unix.saturating_sub(self.issued_at_unix);
         if ttl <= 0 || ttl > MAX_APPROVAL_CHALLENGE_TTL_SECS {
@@ -162,9 +203,12 @@ impl ApprovalChallenge {
     }
 
     /// Canonical bytes a UV assertion must cover: every binding field, in a
-    /// fixed order, newline-separated.
+    /// fixed order, newline-separated, ending with the decision intent
+    /// (`deny`, `approve_once`, or `approve_with_grant:<clamped ttl>`) and the
+    /// offered grant as JSON (`null` when none). JSON escapes every control
+    /// character, so offer fields cannot forge extra lines.
     #[must_use]
-    pub fn binding_message(&self) -> String {
+    pub fn binding_message(&self, decision: &ApprovalDecision) -> String {
         let mode = match self.mode {
             ApprovalMode::Single => "single",
             ApprovalMode::Batch => "batch",
@@ -174,14 +218,18 @@ impl ApprovalChallenge {
             .iter()
             .map(|item| item.action_digest.as_str())
             .collect();
+        // Serializing a derived enum of strings cannot fail; an empty
+        // fallback still differs from every real encoding (`null`/`{...}`).
+        let grant_offer = serde_json::to_string(&self.grant_offer).unwrap_or_default();
         format!(
-            "ownmesh.approval/2\n{}\n{}\n{mode}\n{}\n{}\n{}\n{}",
+            "ownmesh.approval/2\n{}\n{}\n{mode}\n{}\n{}\n{}\n{}\n{}\n{grant_offer}",
             self.challenge_id,
             self.nonce,
             self.principal_id,
             self.device_id,
             self.expires_unix,
-            digests.join(",")
+            digests.join(","),
+            decision.binding_intent(),
         )
     }
 
@@ -200,6 +248,14 @@ impl ApprovalChallenge {
         if *decision == ApprovalDecision::Deny {
             return Ok(ApprovalOutcome::Denied);
         }
+        if let ApprovalDecision::ApproveWithGrant { ttl_secs } = decision {
+            if *ttl_secs <= 0 {
+                return Err("grant ttl must be positive".into());
+            }
+            if self.grant_offer.is_none() {
+                return Err("challenge did not offer a grant".into());
+            }
+        }
         let wants_grant = matches!(decision, ApprovalDecision::ApproveWithGrant { .. });
         let required = match (self.required_uv, wants_grant) {
             (Some(method), _) => Some(method),
@@ -214,7 +270,7 @@ impl ApprovalChallenge {
             {
                 return Err("user-verification proof is bound to a different challenge".into());
             }
-            attestor.verify(self, proof)?;
+            attestor.verify(self, decision, proof)?;
         }
         let action_digests = self
             .items
@@ -227,13 +283,10 @@ impl ApprovalChallenge {
                     .grant_offer
                     .clone()
                     .ok_or("challenge did not offer a grant")?;
-                if *ttl_secs <= 0 {
-                    return Err("grant ttl must be positive".into());
-                }
                 Ok(ApprovalOutcome::ApprovedWithGrant {
                     action_digests,
                     grant,
-                    ttl_secs: (*ttl_secs).min(MAX_SCOPED_GRANT_TTL_SECS),
+                    ttl_secs: clamped_grant_ttl(*ttl_secs),
                 })
             }
             _ => Ok(ApprovalOutcome::ApprovedOnce { action_digests }),
