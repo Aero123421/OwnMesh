@@ -37,19 +37,15 @@ import {
 } from "./oauth.ts";
 import {
   handleApprove,
-  handleMcp,
-  MCP_SYNC_WAIT_MS,
   MCP_TOOLS,
   mcpCatalogRevision,
   MCP_CATALOG_VERSION,
-  parseMcpMaxTimeoutMs,
   PUBLISHED_MCP_TOOLS,
 } from "./mcp.ts";
 import { serveAsset } from "./auth-assets.ts";
 import { unavailablePage } from "./auth-ui.ts";
 import { DeviceRoom } from "./device-room.ts";
 import { isRetryableStorageError } from "./d1-errors.ts";
-import { createOperationStoreResolver } from "./operation-store.ts";
 import { checkBudget } from "./quota-guard.ts";
 import { approvalCommitmentForIds, handleChatGptConnector, ownerLoginRedirect, ownerPresenceRedirect, parseApprovalSelection } from "./owner-auth.ts";
 import { routeOwner } from "./owner-routes.ts";
@@ -62,10 +58,10 @@ import {
   type PresenceBinding,
 } from "./owner-session.ts";
 import { servePwa } from "./pwa.ts";
-import { approvalTopic, sendApprovalPush, vapidPublicKey } from "./web-push.ts";
+import { MCP_PATHS, serveMcp } from "./mcp-route.ts";
+import { approvalTopic } from "./web-push.ts";
 import {
   TransferRoom,
-  issueTransferTerminalControl,
   verifyTransferEphemeralProof,
   verifyTransferTicket,
 } from "./transfer-room.ts";
@@ -127,7 +123,7 @@ type RateLimitBinding = {
 type RateLimitClass = "auth" | "mcp";
 
 function rateLimitClass(pathname: string, method: string): RateLimitClass | null {
-  if (pathname === "/mcp") return "mcp";
+  if (pathname === "/mcp" || pathname === "/mcp/v2") return "mcp";
   if (method !== "POST") return null;
   if (
     pathname === "/login" ||
@@ -885,54 +881,8 @@ async function handleFetch(
       return approved;
     }
 
-    if (url.pathname === "/mcp") {
-      // Browser MCP clients send Origin — reject anything outside the allowlist.
-      // Non-browser clients omit Origin and authenticate via bearer token instead.
-      const mcpOrigin = request.headers.get("origin");
-      if (mcpOrigin && !originAllowed(request, env, issuer)) {
-        return json({ error: "origin_not_allowed" }, { status: 403 });
-      }
-      // Bind principal/tenant from the bearer at route time (store re-checks device).
-      const mcpToken = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
-      const mcpAccess = mcpToken ? await store.getAccess(mcpToken) : null;
-      return handleMcp(
-        request,
-        store,
-        url,
-        {
-          routeToDevice: (deviceId, operation) =>
-            routeToDeviceRoom(env, deviceId, operation, mcpAccess
-              ? { principal_id: mcpAccess.principal, tenant_id: mcpAccess.tenant_id }
-              : undefined),
-          routeLiveToDevice: (deviceId, operation) =>
-            routeToDeviceRoom(env, deviceId, operation, mcpAccess
-              ? { principal_id: mcpAccess.principal, tenant_id: mcpAccess.tenant_id }
-              : undefined, true),
-        },
-        {
-          issuer,
-          presenceForDevice: (device) => deviceConnectionStatus(env, device),
-          onApprovalRequired: vapidPublicKey(env)
-            ? (op) => ctx.waitUntil(sendApprovalPush(store, env, op).catch(() => undefined))
-            : undefined,
-          // Short fixed fast path only; command timeout remains device-side.
-          waitForDeviceMs: MCP_SYNC_WAIT_MS,
-          maxTimeoutMs: parseMcpMaxTimeoutMs(env.MCP_MAX_TIMEOUT_MS),
-          operationStores: createOperationStoreResolver(env, store),
-          budgetState: await checkBudget(store, env),
-          transferTicketSecret: env.SESSION_SECRET,
-          terminalizeTransferRoom: env.TRANSFER_ROOM && env.SESSION_SECRET ? async (control) => {
-            const signed = await issueTransferTerminalControl(env.SESSION_SECRET!, { v: 1, ...control });
-            const stub = env.TRANSFER_ROOM!.get(env.TRANSFER_ROOM!.idFromName(control.transfer_id));
-            const response = await stub.fetch(new Request("https://transfer-room/terminal", {
-              method: "POST",
-              headers: { "content-type": "application/json", "content-length": String(new TextEncoder().encode(signed.body).byteLength), "x-ownmesh-transfer-control": signed.signature },
-              body: signed.body,
-            }));
-            return response.ok;
-          } : undefined,
-        },
-      );
+    if (MCP_PATHS.has(url.pathname)) {
+      return serveMcp(request, env, ctx, store, url, issuer, { routeToDeviceRoom, deviceConnectionStatus, originAllowed });
     }
 
     // Transfer data plane: a short-lived ticket is the sole transfer authority.

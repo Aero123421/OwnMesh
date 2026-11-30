@@ -72,6 +72,7 @@ export const en = {
     "ownmesh.exec": "Run commands allowed by the local device policy.",
     "ownmesh.session": "Open and control permitted interactive sessions.",
     "ownmesh.device": "Discover and address devices enrolled in this instance.",
+    "ownmesh.admin": "Opt-in device administration through MCP v2 (policy, grants, daemon unlock). Requires a separate grant.",
     offline_access: "Keep this client connected using rotating refresh tokens.",
     unknown: "Access requested by this OAuth client.",
   },

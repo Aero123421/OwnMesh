@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- `role=client` WebSocket operations are read-only and classified by an
+  exact action table. `fs.patch` is a write, unknown actions are refused,
+  client-supplied `authorization`/`payload_hash` never reach the Agent,
+  arguments pass the MCP schema allowlist, client workspaces pass the `/mcp`
+  custody gate, and RFC 8707-bound tokens for another audience are refused
+  (#318).
+- DeviceRoom pins its device identity after the first signed request, closes
+  superseded Agent sockets with `4001`, answers literal `ping` without D1 or
+  storage work, revalidates credentials once per frame, and wakes synchronous
+  MCP calls as soon as the device result commits (#328, #359, #372).
+  Cancellation now authorizes the device before fencing the target.
+- Migration 0026 adds indexes on `oauth_tokens(refresh_family)`, active
+  devices by owner, and grants by principal, plus the `notification_targets`
+  and `mcp_session_taint` tables (expired taint rows are swept in batches). Schema readiness takes two D1 round trips. Batch
+  approval reads its operations in one query, and the isolate operation cache
+  is a bounded LRU (#338).
+- JSON bodies that are `null`, arrays, or scalars return 400 instead of 500
+  (#339).
+- `/mcp/v2` serves a compact 11-tool catalog (75.8% smaller `tools/list`) over
+  the existing MCP core, with opt-in `ownmesh_admin` behind the new
+  `ownmesh.admin` scope. That scope can be requested but is not advertised.
+  v2 shares the `/mcp` OAuth audience, so clients must request
+  `resource=<issuer>/mcp`. Device output is sanitized and spotlighted. After a
+  session reads device output, its side effects fail closed. Cross-device copy
+  `send` and artifact `export` fail closed until an approval hold flow exists
+  (#365, #367, #368).
+- Owners can register outbound approval webhooks (generic Standard Webhooks,
+  ntfy, Slack, Discord, Pushover) at `/settings/webhooks`. Targets are
+  encrypted at rest and checked by an SSRF guard. Requests use
+  `redirect: "manual"` (workerd rejects `"error"`) and a 3xx is final. Notices
+  carry metadata only.
+  Retries run inside `waitUntil`, so retries past its ~25s budget are dropped
+  (#389).
+
 ## v1.2.33 — D1 write-amplification resolution (Issue #224 plan F)
 
 - Narrow status-transition CAS, seeded OAuth bootstrap, single receipt

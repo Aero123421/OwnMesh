@@ -506,7 +506,9 @@ test("missing 0005 MCP objects → schema_ready:false while 0003/0004 retained",
       !f.startsWith("0007") &&
       !f.startsWith("0008") &&
       !f.startsWith("0009") &&
-      !f.startsWith("0019"),
+      !f.startsWith("0019") &&
+      // 0026 indexes mcp_operations, so it depends on 0005 like 0006-0009.
+      !f.startsWith("0026"),
   );
   const { store } = openStoreWith(files);
   const readiness = await store.schemaReadiness();

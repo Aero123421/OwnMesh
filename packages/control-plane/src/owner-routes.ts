@@ -9,6 +9,7 @@ import {
 import { handlePasskeySettings, routePasskeyManagement } from "./owner-passkey-manage.ts";
 import { recoverPage, routeRecovery } from "./owner-recovery.ts";
 import type { OwnerAuthEnv } from "./owner-session.ts";
+import { handleNotificationTargets, isNotificationTargetPath } from "./notification-routes.ts";
 import { handlePushSubscription } from "./pwa.ts";
 import type { ControlPlaneStore } from "./store.ts";
 import type { PushEnv } from "./web-push.ts";
@@ -30,7 +31,7 @@ const GET_ROUTES: Record<string, Handler> = {
   "/settings/passkeys": handlePasskeySettings,
 };
 
-/** Built-in owner sign-in, settings, recovery, and push routes; null for any other path. */
+/** Built-in owner sign-in, settings, recovery, push, and webhook routes; null for any other path. */
 export function routeOwner(
   request: Request,
   store: ControlPlaneStore,
@@ -40,6 +41,7 @@ export function routeOwner(
   const path = new URL(request.url).pathname;
   if (path === "/login") return handleOwnerLogin(request, store, issuer, env);
   if (path === "/logout") return handleOwnerLogout(request, store, env, issuer);
+  if (isNotificationTargetPath(path)) return handleNotificationTargets(request, store, env, issuer);
   const table = request.method === "POST" ? POST_ROUTES : request.method === "GET" ? GET_ROUTES : {};
   const handler = Object.hasOwn(table, path) ? table[path] : undefined;
   if (handler) return handler(request, store, env, issuer);

@@ -135,12 +135,12 @@ export async function readRequestTextLimited(
   return new TextDecoder().decode(bytes);
 }
 
-export async function readRequestJsonLimited<
-  T = unknown,
->(req: Request, maxBytes: number = MAX_REQUEST_BODY_BYTES): Promise<T> {
-  const text = await readRequestTextLimited(req, maxBytes);
-  if (!text) return {} as T;
-  return JSON.parse(text) as T;
+/** #339: valid JSON that is not an object (null, array, scalar) is a 400, never a 500. */
+export class JsonShapeError extends SyntaxError { readonly status = 400; }
+export async function readRequestJsonLimited<T = unknown>(req: Request, maxBytes: number = MAX_REQUEST_BODY_BYTES): Promise<T> {
+  const value: unknown = JSON.parse((await readRequestTextLimited(req, maxBytes)) || "{}");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new JsonShapeError("JSON body must be an object");
+  return value as T;
 }
 
 export class UnsupportedMediaTypeError extends Error {
@@ -337,7 +337,7 @@ export function generateUserCode(
 // ---------------------------------------------------------------------------
 
 /** Internal ops that the edge Worker may invoke on a DeviceRoom. */
-export type InternalContextOp = "ws" | "operation" | "live_operation" | "op_store";
+export type InternalContextOp = "ws" | "operation" | "live_operation" | "op_store" | "wait";
 
 /**
  * Claims bound into `x-ownmesh-internal-context`.

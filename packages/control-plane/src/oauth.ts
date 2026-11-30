@@ -87,8 +87,8 @@ export function captureAuthorizeRequestReceipt(request: Request): void {
   authorizeRequestReceipts.set(request, Date.now());
 }
 
-const SUPPORTED_SCOPES = new Set([
-  "ownmesh.read", "ownmesh.write", "ownmesh.exec", "ownmesh.session", "ownmesh.device", "offline_access",
+const SUPPORTED_SCOPES = new Set([ // ownmesh.admin: requestable, never advertised (opt-in, #365)
+  "ownmesh.read", "ownmesh.write", "ownmesh.exec", "ownmesh.session", "ownmesh.device", "ownmesh.admin", "offline_access",
 ]);
 const DEFAULT_SCOPE = "ownmesh.read ownmesh.device";
 /** One consent row per requested scope, described from the locale's catalog. */

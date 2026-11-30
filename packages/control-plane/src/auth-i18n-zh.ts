@@ -60,6 +60,7 @@ export const zh: AuthMessages = {
     "ownmesh.exec": "运行本地设备策略允许的命令。",
     "ownmesh.session": "打开并控制允许的交互式会话。",
     "ownmesh.device": "发现并寻址此实例中已注册的设备。",
+    "ownmesh.admin": "通过 MCP v2 进行设备管理（策略、授权、守护进程解锁）。需要单独授权。",
     offline_access: "使用轮换刷新令牌保持连接。",
     unknown: "此 OAuth 客户端请求的访问权限。",
   },

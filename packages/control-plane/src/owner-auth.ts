@@ -165,8 +165,10 @@ export async function approvalCommitmentForIds(
 ): Promise<string | null> {
   if (operationIds.length < 1 || operationIds.length > MAX_BATCH_APPROVAL_IDS) return null;
   const entries: Array<{ operation_id: string; payload_hash: string }> = [];
+  // #338: one IN (...) read; the commitment keeps the caller's id order.
+  const byId = new Map((await store.getMcpOperationsByIds(operationIds)).map((op) => [op.operation_id, op]));
   for (const operationId of operationIds) {
-    const op = await store.getMcpOperation(operationId);
+    const op = byId.get(operationId);
     const hash = payloadHashForCommitment(op?.payload_hash);
     if (
       !op ||

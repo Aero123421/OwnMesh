@@ -23,7 +23,6 @@ import {
   randomId,
   randomToken,
   rememberNonceInMap,
-  requireScope,
   sha256Hex,
   verifyEd25519Hex,
   verifyInternalContext,
@@ -54,7 +53,10 @@ import {
   parseWorkspaceId,
 } from "./workspace-activation.ts";
 import { parseTransferPreflightResult, type TransferServerBinding } from "./transfer-orchestrator.ts";
-import { sendApprovalPush, vapidPublicKey, type PushEnv } from "./web-push.ts";
+import { type PushEnv } from "./web-push.ts";
+import { notifyApprovalRequired } from "./notification-dispatcher.ts";
+import { buildClientOperation, legacyAction, legacyCapability } from "./device-room-scope.ts";
+import { CompletionWaiters } from "./device-room-waiters.ts";
 
 export const PROTOCOL = "ownmesh.device/1.0";
 /** Independent operation payload contract (must match Rust/TS schema packages). */
@@ -140,126 +142,8 @@ if (MAX_PENDING_PAYLOAD_BYTES <= 0) {
   throw new Error("pending_payload_budget_non_positive");
 }
 
-function legacyAction(op: string): string {
-  switch (op) {
-    case "ownmesh_fs_list":
-    case "ownmesh_list_files":
-      return "fs.list";
-    case "ownmesh_fs_stat":
-      return "fs.stat";
-    case "ownmesh_fs_read":
-    case "ownmesh_read_file":
-      return "fs.read";
-    case "ownmesh_fs_write":
-    case "ownmesh_write_file":
-      return "fs.write";
-    case "ownmesh_fs_delete":
-    case "ownmesh_delete_file":
-      return "fs.delete";
-    case "ownmesh_command_run":
-    case "ownmesh_run_command":
-      return "command.run";
-    case "ownmesh_command_shell":
-    case "ownmesh_run_shell":
-      return "command.shell";
-    case "ownmesh_cancel_operation":
-    case "cancel":
-      return "cancel";
-    case "ownmesh_workspace_list":
-      return "workspace.list";
-    case "ownmesh_workspace_show":
-      return "workspace.show";
-    case "ownmesh_workspace_add":
-      return "workspace.add";
-    case "ownmesh_workspace_update":
-      return "workspace.update";
-    case "ownmesh_workspace_remove":
-      return "workspace.remove";
-    case "approval.decision":
-      return "approval.decision";
-    default:
-      return op || "unknown";
-  }
-}
-
-function legacyCapability(op: string, payload: Record<string, unknown>): string {
-  if (typeof payload.capability === "string" && payload.capability.trim() !== "") {
-    return String(payload.capability);
-  }
-  const action = legacyAction(op);
-  if (action.startsWith("fs.read") || action === "fs.list" || action === "fs.stat") {
-    return "filesystem.read";
-  }
-  if (action === "fs.write" || action === "fs.delete" || action === "fs.patch") {
-    return "filesystem.write";
-  }
-  if (action.startsWith("command.")) return "command.run";
-  if (action.startsWith("workspace.")) {
-    return action === "workspace.list" || action === "workspace.show"
-      ? "workspace.list"
-      : action;
-  }
-  if (action === "cancel") return "operation.cancel";
-  if (action.startsWith("session")) return "session.open";
-  if (op.startsWith("ownmesh_fs_write") || op.startsWith("ownmesh_fs_delete")) {
-    return "filesystem.write";
-  }
-  if (op.startsWith("ownmesh_fs_")) {
-    return "filesystem.read";
-  }
-  if (op.startsWith("ownmesh_command") || op === "ownmesh_cancel_operation") {
-    return op === "ownmesh_cancel_operation" ? "operation.cancel" : "command.run";
-  }
-  if (op.startsWith("ownmesh_session")) return "session.open";
-  return op || "unknown";
-}
-
-function requiredScopeForCapability(capability: string, actionOrOp: string): string {
-  if (capability === "filesystem.write" || actionOrOp.startsWith("ownmesh_fs_write") || actionOrOp === "fs.write" || actionOrOp === "fs.delete") {
-    return "ownmesh.write";
-  }
-  if (
-    capability === "command.run" ||
-    capability === "operation.cancel" ||
-    actionOrOp.startsWith("ownmesh_command") ||
-    actionOrOp === "ownmesh_cancel_operation" ||
-    actionOrOp.startsWith("command.") ||
-    actionOrOp === "cancel"
-  ) {
-    return "ownmesh.exec";
-  }
-  if (capability.startsWith("session") || actionOrOp.startsWith("ownmesh_session") || actionOrOp.startsWith("session")) {
-    return "ownmesh.session";
-  }
-  if (
-    capability.startsWith("workspace.") ||
-    actionOrOp.startsWith("ownmesh_workspace_") ||
-    actionOrOp.startsWith("workspace.")
-  ) {
-    if (
-      capability === "workspace.list" ||
-      capability === "workspace.show" ||
-      actionOrOp === "ownmesh_workspace_list" ||
-      actionOrOp === "ownmesh_workspace_show" ||
-      actionOrOp === "workspace.list" ||
-      actionOrOp === "workspace.show"
-    ) {
-      return "ownmesh.read";
-    }
-    return "ownmesh.write";
-  }
-  if (
-    capability === "filesystem.read" ||
-    capability === "system.diagnose" ||
-    actionOrOp === "ownmesh_system_diagnose" ||
-    actionOrOp === "system.diagnose" ||
-    actionOrOp.startsWith("ownmesh_fs_") ||
-    actionOrOp.startsWith("fs.")
-  ) {
-    return "ownmesh.read";
-  }
-  return "";
-}
+/** DeviceRoom route names; never mistaken for a device id. */
+const ROOM_ROUTE_SEGMENTS = new Set(["status", "operation", "live-operation", "ws", "wait"]);
 
 /** Durable Object storage key for hibernation-safe room state. */
 export const ROOM_STATE_STORAGE_KEY = "ownmesh:device-room:v1";
@@ -275,6 +159,9 @@ export type SessionAttachment = {
   challenge_message?: string;
   auth_hash?: string;
   scope?: string;
+  /** Client sessions: authenticated principal/tenant for the E4 workspace gate. */
+  principal_id?: string;
+  tenant_id?: string;
   /** Mirrored lastSeq for attachment-level recovery (storage is authoritative). */
   lastSeq?: number;
   /**
@@ -443,6 +330,10 @@ export type HandleMessageResult = {
    * Harness finalizes immediately (no durable store).
    */
   deferred_dispatch?: DeferredDispatch;
+  /** #318 E4: client workspace the DO must custody-check before dispatch. */
+  client_workspace_id?: string;
+  /** #372: older ready agent sessions the DO must close with 4001 superseded. */
+  superseded_agent_sessions?: string[];
   /** Pending entries dropped for TTL/expiry — DO must mark matching MCP ops failed. */
   expired_pending?: PendingOperation[];
   /** Ready Agent whose durable pending work must be revalidated by the DO. */
@@ -985,7 +876,7 @@ export class DeviceRoomRouter {
     this.notifyStateChange();
   }
 
-  private sendError(
+  sendError(
     sessionId: string,
     code: string,
     message: string,
@@ -1283,6 +1174,10 @@ export class DeviceRoomRouter {
         att.phase = "ready";
         att.remote_routing_enabled = msg.payload.remote_routing_enabled === true;
         this.sessions.set(sessionId, att);
+        // #372: one active Agent per device; older authenticated sockets are stale.
+        const superseded = [...this.sessions.values()]
+          .filter((s) => s.role === "agent" && s.session_id !== sessionId && (s.phase === "ready" || s.phase === "proven"))
+          .map((s) => s.session_id);
         const ack = this.nextEnvelope(
           "ready.ack",
           { ok: true },
@@ -1324,36 +1219,25 @@ export class DeviceRoomRouter {
               : {}),
           },
           ...(att.remote_routing_enabled === true ? { agent_ready_session_id: sessionId } : {}),
+          ...(superseded.length > 0 ? { superseded_agent_sessions: superseded } : {}),
         };
       }
       case "operation.request": {
         if (att.role !== "client") return { ok: false, error: "invalid_role" };
         const pendingKey = msg.correlation_id || msg.message_id;
         if (!pendingKey) return { ok: false, error: "missing_correlation" };
-        const normalized = this.buildOperationRequestPayload(
-          String(msg.payload.op || msg.payload.capability || ""),
-          msg.payload || {},
-          pendingKey,
-        );
-        if (String(normalized.operation_id) !== pendingKey) {
-          this.sendError(
-            sessionId,
-            "OWNMESH_E_BAD_ENVELOPE",
-            "correlation_id must equal payload operation_id",
-            pendingKey,
-          );
+        const rawPayload = msg.payload && typeof msg.payload === "object" ? msg.payload : {};
+        if (rawPayload.operation_id !== undefined && String(rawPayload.operation_id) !== pendingKey) {
+          this.sendError(sessionId, "OWNMESH_E_BAD_ENVELOPE", "correlation_id must equal payload operation_id", pendingKey);
           return { ok: false, error: "operation_id_mismatch" };
         }
-        const capability = String(normalized.capability || "");
-        const action = String(
-          (normalized.arguments as Record<string, unknown> | undefined)?.action ||
-            msg.payload.op ||
-            "",
-        );
-        const requiredScope = requiredScopeForCapability(capability, action);
-        if (!requiredScope || !requireScope(att.scope || "", requiredScope)) {
-          return { ok: false, error: "insufficient_scope" };
+        // #318: exact-match classification, read-only only, authority stripped.
+        const client = buildClientOperation(rawPayload, pendingKey, att.scope || "");
+        if (!client.ok) {
+          this.sendError(sessionId, client.code, client.message, pendingKey);
+          return { ok: false, error: client.error };
         }
+        const { payload: normalized, capability, action } = client;
         this.pruneExpiredPending();
         if (this.pending.size >= MAX_PENDING_OPERATIONS) {
           this.sendError(sessionId, "OWNMESH_E_PENDING_LIMIT", "too many pending operations", pendingKey);
@@ -1427,6 +1311,7 @@ export class DeviceRoomRouter {
             pending_key: pendingKey,
             client_session_id: sessionId,
           },
+          ...(client.workspace_id ? { client_workspace_id: client.workspace_id } : {}),
         };
       }
       case "operation.result":
@@ -2085,6 +1970,8 @@ export class DeviceRoom {
    * Fail closed: never silently start clean after a restore error.
    */
   private storageBroken = false;
+  /** #359: Worker waits parked until a correlation's result is CAS-committed. */
+  readonly completionWaiters = new CompletionWaiters();
 
   constructor(state: DurableObjectState, env: DeviceRoomEnv) {
     this.state = state;
@@ -2407,10 +2294,77 @@ export class DeviceRoom {
     }
     // Drop in-flight work so half-success cannot occur without DB/credentials.
     this.router.pending.clear();
+    this.completionWaiters.closeAll();
     // Avoid re-entrant persist when storage is already known-broken.
     if (!this.storageBroken) {
       this.queuePersist();
     }
+  }
+
+  /**
+   * #359 dispatchAndWait: park a signed Worker call until the correlation's
+   * device result is committed (or the bounded deadline). Returns only a wake
+   * hint; the Worker re-reads the authoritative operation row afterwards.
+   */
+  private async handleCompletionWait(request: Request, deviceId: string): Promise<Response> {
+    const broken = this.refuseIfStorageBroken();
+    if (broken) return broken;
+    const rawBody = await readTextLimited(request, 1024);
+    if (rawBody === null) return json({ error: "payload_too_large" }, { status: 413 });
+    const ctx = await verifyInternalContext(this.env.SESSION_SECRET, request.headers.get(internalContextHeaderName()), {
+      op: "wait", device_id: deviceId, method: "POST", path: "/wait", body_sha256: await sha256Hex(rawBody), replayGuard: null,
+    });
+    if (!ctx.ok) return json({ error: ctx.error }, { status: ctx.status });
+    let body: { correlation_id?: unknown; wait_ms?: unknown };
+    try {
+      body = JSON.parse(rawBody) as typeof body;
+    } catch {
+      return json({ error: "bad_json" }, { status: 400 });
+    }
+    const correlationId = typeof body?.correlation_id === "string" ? body.correlation_id : "";
+    if (!correlationId || correlationId !== ctx.claims.correlation_id || typeof body.wait_ms !== "number") {
+      return json({ error: "binding_mismatch" }, { status: 403 });
+    }
+    // The reply is completion timing only (no result data); replay is read-only.
+    const pending = this.router.pending.get(correlationId);
+    const own = (): boolean => pending !== undefined && this.router.pending.get(correlationId) === pending;
+    const outcome = await this.completionWaiters.wait(correlationId, body.wait_ms, own);
+    return json({ outcome });
+  }
+
+  /** #372: close older authenticated Agent sockets once a newer one is ready. */
+  private closeSupersededAgents(sessionIds: string[] | undefined): void {
+    for (const sid of sessionIds ?? []) {
+      for (const [socket, socketSession] of [...this.wsSessions]) {
+        if (socketSession !== sid) continue;
+        try {
+          socket.close(4001, "superseded");
+        } catch {
+          /* already closed */
+        }
+        this.wsSessions.delete(socket);
+      }
+      this.router.unregisterSession(sid);
+    }
+  }
+
+  /** #318 E4 gate for a client-named workspace; returns a denial cause or null. */
+  private async clientWorkspaceDenied(sessionId: string, workspaceId: string): Promise<string | null> {
+    const att = this.router.sessions.get(sessionId);
+    if (!att?.principal_id || !att.tenant_id || !this.env.DB) return "workspace custody unavailable";
+    try {
+      const gate = await createStore(this.env).assertWorkspaceOperableForMcp(workspaceId, this.deviceId, att.principal_id, att.tenant_id);
+      return gate.ok ? null : `workspace_not_available:${gate.cause}`;
+    } catch {
+      return "workspace custody unavailable";
+    }
+  }
+
+  /** #328: adopt the room identity only once, after a signed internal context. */
+  private pinDeviceId(deviceId: string): void {
+    if (this.deviceId !== "unknown" || !deviceId || deviceId === "unknown") return;
+    this.deviceId = deviceId;
+    this.router.deviceId = deviceId;
   }
 
   private refuseIfStorageBroken(): Response | null {
@@ -2688,13 +2642,12 @@ export class DeviceRoom {
   async fetch(request: Request): Promise<Response> {
     await this.ready;
     const url = new URL(request.url);
-    const deviceId =
-      url.searchParams.get("device_id") ||
-      url.pathname.split("/").filter(Boolean).pop() ||
-      this.deviceId;
-    if (deviceId && deviceId !== "unknown") {
-      this.deviceId = deviceId;
-      this.router.deviceId = deviceId;
+    // #328: never let an unauthenticated URL rewrite a pinned room identity.
+    const segment = url.pathname.split("/").filter(Boolean).pop() || "";
+    const deviceId = url.searchParams.get("device_id")
+      || (ROOM_ROUTE_SEGMENTS.has(segment) ? "" : segment) || this.deviceId;
+    if (this.deviceId !== "unknown" && deviceId !== this.deviceId) {
+      return json({ error: "binding_mismatch" }, { status: 403 });
     }
 
     if (url.pathname.endsWith("/status") || url.pathname === "/status") {
@@ -2752,7 +2705,7 @@ export class DeviceRoom {
         request.headers.get(internalContextHeaderName()),
         {
           op: "operation",
-          device_id: this.deviceId,
+          device_id: deviceId,
           method: "POST",
           path: opPath,
           body_sha256: bodySha256,
@@ -2761,6 +2714,7 @@ export class DeviceRoom {
         },
       );
       if (!opCtx.ok) return json({ error: opCtx.error }, { status: opCtx.status });
+      this.pinDeviceId(deviceId);
       // Important op: DB missing fails closed for existing WS too (no half-success).
       const security = await this.revalidateCredentials();
       if (!security.ok) {
@@ -3019,6 +2973,10 @@ export class DeviceRoom {
       });
     }
 
+    if (url.pathname.endsWith("/wait") && request.method === "POST") {
+      return this.handleCompletionWait(request, deviceId);
+    }
+
     if (url.pathname.endsWith("/live-operation") && request.method === "POST") {
       const broken = this.refuseIfStorageBroken();
       if (broken) return broken;
@@ -3026,9 +2984,10 @@ export class DeviceRoom {
       if (rawBody === null) return json({ error: "payload_too_large", max_bytes: MAX_PAYLOAD_BYTES }, { status: 413 });
       const bodySha256 = await sha256Hex(rawBody);
       const opCtx = await verifyInternalContext(this.env.SESSION_SECRET, request.headers.get(internalContextHeaderName()), {
-        op: "live_operation", device_id: this.deviceId, method: "POST", path: "/live-operation", body_sha256: bodySha256, replayGuard: null,
+        op: "live_operation", device_id: deviceId, method: "POST", path: "/live-operation", body_sha256: bodySha256, replayGuard: null,
       });
       if (!opCtx.ok) return json({ error: opCtx.error }, { status: opCtx.status });
+      this.pinDeviceId(deviceId);
       const security = await this.revalidateCredentials();
       if (!security.ok) return json({ error: security.error }, { status: security.status });
       try {
@@ -3141,7 +3100,7 @@ export class DeviceRoom {
         request.headers.get(internalContextHeaderName()),
         {
           op: "ws",
-          device_id: this.deviceId,
+          device_id: deviceId,
           role: roleHint,
           // Room DO storage is the replay authority; process-local guard is not.
           replayGuard: null,
@@ -3149,6 +3108,7 @@ export class DeviceRoom {
         },
       );
       if (!wsCtx.ok) return json({ error: wsCtx.error }, { status: wsCtx.status });
+      this.pinDeviceId(deviceId);
       // WS upgrade requires method+path claims (Worker always mints both).
       if (!wsCtx.claims.method || !wsCtx.claims.path) {
         return json({ error: "binding_mismatch" }, { status: 403 });
@@ -3179,6 +3139,7 @@ export class DeviceRoom {
       // All D1/store reads for upgrade must not leak throws past fetch().
       let devicePublicKey = "";
       let clientScope: string | undefined;
+      let clientIdentity: { principal_id: string; tenant_id: string } | undefined;
       try {
         const store = createStore(this.env);
         const device = await store.getDevice(this.deviceId);
@@ -3211,10 +3172,13 @@ export class DeviceRoom {
             access.principal,
             access.tenant_id,
           );
-          if (!allowed || access.principal !== wsCtx.claims.principal_id) {
+          // #318: a token bound (RFC 8707) to another audience is not an MCP client token.
+          const audience = `${request.headers.get("x-ownmesh-allowed-origin") || ""}/mcp`;
+          if (!allowed || access.principal !== wsCtx.claims.principal_id || (access.resource != null && access.resource !== audience)) {
             return json({ error: "unauthorized" }, { status: 401 });
           }
           clientScope = access.scope;
+          clientIdentity = { principal_id: access.principal, tenant_id: access.tenant_id };
         }
         devicePublicKey = device.public_key;
       } catch {
@@ -3251,6 +3215,7 @@ export class DeviceRoom {
         phase: "connected",
         auth_hash: await sha256Hex(token),
         scope: role === "client" ? clientScope : undefined,
+        ...(role === "client" ? clientIdentity : {}),
         lastSeq: 0,
       };
       server.serializeAttachment(attachment);
@@ -3290,6 +3255,16 @@ export class DeviceRoom {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    // #372: the hibernation auto-response answers literal "ping" without waking
+    // the DO; if a runtime delivers it anyway, answer with no D1/storage work.
+    if (message === "ping") {
+      try {
+        ws.send("pong");
+      } catch {
+        /* closed */
+      }
+      return;
+    }
     await this.ready;
     if (this.storageBroken) {
       try {
@@ -3374,38 +3349,7 @@ export class DeviceRoom {
       text = new TextDecoder().decode(raw);
     }
 
-    // Pre-parse type so we can force an extra credential check on critical ops
-    // (revalidate already ran; this documents the acceptance gate explicitly).
-    let critical = false;
-    try {
-      const preview = JSON.parse(text) as { type?: string };
-      critical =
-        preview?.type === "operation.request" ||
-        preview?.type === "operation.result" ||
-        preview?.type === "operation.event" ||
-        preview?.type === "operation.progress" ||
-        preview?.type === "operation.reconcile.request" ||
-        preview?.type === "proof" ||
-        // #146: a registry refresh mutates durable device state.
-        preview?.type === "workspace.registry" ||
-        preview?.type === "ready";
-    } catch {
-      /* handleMessage will reject malformed JSON */
-    }
-    if (critical) {
-      const again = await this.revalidateCredentials({ requireSessionId: sessionId });
-      if (!again.ok) {
-        try {
-          ws.close(again.status === 503 ? 1013 : 1008, again.error);
-        } catch {
-          /* closed */
-        }
-        this.router.unregisterSession(sessionId);
-        this.wsSessions.delete(ws);
-        return;
-      }
-    }
-
+    // #338/#372: the single revalidation above already covers critical frames.
     if (this.storageBroken) {
       try {
         ws.close(1013, "storage unavailable");
@@ -3454,6 +3398,17 @@ export class DeviceRoom {
         this.storageBroken = true;
         this.failClosedAll("storage unavailable", 1013);
         return;
+      }
+      this.closeSupersededAgents(result.superseded_agent_sessions);
+    }
+
+    // #318 E4: a client workspace must pass the same custody gate as /mcp.
+    if (result.ok && result.deferred_dispatch && result.client_workspace_id) {
+      const denied = await this.clientWorkspaceDenied(sessionId, result.client_workspace_id);
+      if (denied) {
+        this.router.rollbackDeferredDispatch(result.deferred_dispatch);
+        this.router.sendError(sessionId, "OWNMESH_E_WORKSPACE_NOT_AVAILABLE", denied, result.deferred_dispatch.pending_key);
+        result.deferred_dispatch = undefined;
       }
     }
 
@@ -3580,13 +3535,13 @@ export class DeviceRoom {
         }
         // #388: an ask that arrives after the MCP call returned still notifies (best effort).
         const asked = applied.record?.status === "approval_required" ? applied.record : null;
-        if (asked && vapidPublicKey(this.env)) {
-          this.state.waitUntil(sendApprovalPush(store, this.env, { ...asked, principal: asked.principal_id }).catch(() => undefined));
-        }
+        // #389: Web Push and owner webhooks share one fan-out.
+        if (asked) notifyApprovalRequired(store, this.env, this.env.OAUTH_ISSUER, { ...asked, principal: asked.principal_id }, (p) => this.state.waitUntil(p));
         // Durable CAS succeeded (or room-only) — now forward and clear pending.
         if (corr && result.deferred_forward) {
           this.router.finalizeOperationResult(corr, result.deferred_forward);
         }
+        if (corr) this.completionWaiters.notify(corr);
         if (
           applied.record &&
           OPERATION_DISPATCH_FENCE_STATUSES.has(applied.record.status)

@@ -6,6 +6,9 @@
  * Test path: node:sqlite applying the same migrations/ SQL.
  */
 
+import { MemoryNotificationTargetStore, SqlNotificationTargetStore, type NotificationTargetStore } from "./notification-targets.ts";
+import { MemorySessionTaintStore, SqlSessionTaintStore, type SessionTaintStore } from "./mcp-v2-security.ts";
+import { probeSchemaReadiness, uniformReadinessChecks, type SchemaReadiness } from "./schema-readiness.ts";
 import {
   nowIso,
   randomId,
@@ -855,6 +858,10 @@ export interface ControlPlaneStore {
 
   /** Built-in owner passkeys, challenges, sessions, recovery codes, push subscriptions. */
   readonly owner: OwnerAuthStore;
+  /** #389 outbound approval webhook targets (encrypted at rest). */
+  readonly notifications: NotificationTargetStore;
+  /** #368 INV-3 durable MCP v2 session taint. */
+  readonly sessionTaint: SessionTaintStore;
 
   ensurePrincipal(
     id: string,
@@ -991,6 +998,8 @@ export interface ControlPlaneStore {
    */
   putMcpOperation(op: McpOperationRecord): Promise<void>;
   getMcpOperation(operationId: string): Promise<McpOperationRecord | null>;
+  /** #338: one read for many ids (missing ids are simply absent from the result). */
+  getMcpOperationsByIds(operationIds: string[]): Promise<McpOperationRecord[]>;
   getMcpOperationByCorrelation(correlationId: string): Promise<McpOperationRecord | null>;
   /** Bounded newest-first lookup with all ownership facts fixed by the caller. */
   listMcpOperations(opts: {
@@ -1257,358 +1266,7 @@ export interface ControlPlaneStore {
   schemaReadiness(): Promise<SchemaReadiness>;
 }
 
-/** Cheap structural readiness of required tables/columns/indexes (0002–0020). */
-export type SchemaReadiness = {
-  schema_ready: boolean;
-  checks: {
-    /** 0002 OAuth/device enrollment + migration ledger */
-    oauth_auth_codes: boolean;
-    device_codes: boolean;
-    used_refresh_tokens: boolean;
-    enrollment_challenges: boolean;
-    schema_migrations: boolean;
-    /** 0003 lifecycle state + 0015 display-only labels */
-    devices_status: boolean;
-    revoked_refresh_families: boolean;
-    device_credentials: boolean;
-    device_verification_transactions: boolean;
-    /** 0004 authorize consent transactions */
-    authorize_transactions: boolean;
-    /** 0005 MCP ops + 0006 claimed_at + 0007 claim ownership + 0008 action binding */
-    mcp_operations: boolean;
-    /** 0019 constant-cost MCP operation admission and retention lease */
-    mcp_operation_tenant_counters: boolean;
-    /** 0020 bounded audit retention and constant-cost admission */
-    audit_event_tenant_counters: boolean;
-    mcp_approval_transactions: boolean;
-    mcp_approval_outbox: boolean;
-    /** 0012 server-owned principal OAuth credential generation */
-    principals_credential_generation: boolean;
-    /** 0018 revocation epoch separated from routine refresh issuance (#162) */
-    principals_revocation_epoch: boolean;
-    /** 0013 owner passkeys + 0024 multi-passkey lifecycle, sessions, recovery codes */
-    owner_passkeys: boolean;
-    owner_auth_challenges: boolean;
-    principals_owner_session: boolean;
-    owner_sessions: boolean;
-    owner_recovery_codes: boolean;
-    /** 0025 Web Push subscriptions for approval notifications */
-    owner_push_subscriptions: boolean;
-    /** 0014 independent rolling refresh-token inactivity deadline */
-    oauth_tokens_refresh_lifetime: boolean;
-    /** 0017 authorization-code redemption receipt binding */
-    oauth_tokens_auth_code_redemption: boolean;
-    /** 0016 device-scoped workspace custody (workspace ids are device-local) */
-    device_workspaces: boolean;
-    device_workspace_members: boolean;
-    /** 0022 write probe + operation-store cutover (Issue #224 plan F) */
-    quota_probe: boolean;
-    operation_store_cutover: boolean;
-  };
-};
-
-/** Objects probed by schemaReadiness (table → required columns + indexes). */
-const SCHEMA_READINESS_OBJECTS: Record<
-  keyof SchemaReadiness["checks"],
-  { table: string; columns: string[]; indexes?: string[] }
-> = {
-  device_workspaces: {
-    table: "device_workspaces",
-    columns: [
-      "workspace_id",
-      "tenant_id",
-      "device_id",
-      "owner_principal_id",
-      "version",
-      "local_generation",
-      "active",
-      "created_at",
-      "updated_at",
-    ],
-    indexes: ["idx_device_workspaces_tenant_device", "idx_device_workspaces_owner"],
-  },
-  device_workspace_members: {
-    table: "device_workspace_members",
-    columns: ["device_id", "workspace_id", "principal_id", "created_at"],
-    indexes: ["idx_device_workspace_members_principal"],
-  },
-  oauth_tokens_refresh_lifetime: {
-    table: "oauth_tokens",
-    columns: ["refresh_expires_at", "resource"],
-  },
-  oauth_tokens_auth_code_redemption: {
-    table: "oauth_tokens",
-    columns: ["auth_code_hash", "resource"],
-    indexes: ["idx_oauth_tokens_auth_code_hash"],
-  },
-  oauth_auth_codes: {
-    table: "oauth_auth_codes",
-    columns: [
-      "code_hash",
-      "client_id",
-      "principal_id",
-      "redirect_uri",
-      "scope",
-      "code_challenge",
-      "code_challenge_method",
-      "expires_at",
-      "used",
-      "created_at",
-      "resource",
-    ],
-    indexes: ["idx_auth_codes_client"],
-  },
-  device_codes: {
-    table: "device_codes",
-    columns: [
-      "device_code_hash",
-      "user_code",
-      "client_id",
-      "scope",
-      "verification_uri",
-      "interval_sec",
-      "expires_at",
-      "status",
-      "principal_id",
-      "last_polled_at",
-      "created_at",
-      "resource",
-    ],
-    indexes: ["idx_device_codes_user"],
-  },
-  used_refresh_tokens: {
-    table: "used_refresh_tokens",
-    columns: ["refresh_token_hash", "refresh_family", "used_at"],
-    indexes: ["idx_used_refresh_family"],
-  },
-  enrollment_challenges: {
-    table: "enrollment_challenges",
-    columns: [
-      "id",
-      "device_id",
-      "nonce",
-      "message",
-      "expires_at",
-      "consumed",
-      "created_at",
-    ],
-    indexes: ["idx_enroll_device"],
-  },
-  schema_migrations: {
-    table: "schema_migrations",
-    columns: ["id", "applied_at"],
-  },
-  devices_status: { table: "devices", columns: ["status", "labels_json"] },
-  revoked_refresh_families: {
-    table: "revoked_refresh_families",
-    columns: ["refresh_family", "detected_at"],
-  },
-  device_credentials: {
-    table: "device_credentials",
-    columns: [
-      "credential_hash",
-      "device_id",
-      "tenant_id",
-      "principal_id",
-      "role",
-      "expires_at",
-      "revoked",
-      "created_at",
-    ],
-    indexes: ["idx_device_credentials_device"],
-  },
-  device_verification_transactions: {
-    table: "device_verification_transactions",
-    columns: [
-      "id",
-      "csrf_hash",
-      "user_code",
-      "principal_id",
-      "client_id",
-      "scope",
-      "expires_at",
-      "consumed",
-      "created_at",
-    ],
-    indexes: ["idx_device_verification_user"],
-  },
-  authorize_transactions: {
-    table: "authorize_transactions",
-    columns: [
-      "id",
-      "csrf_hash",
-      "principal_id",
-      "tenant_id",
-      "client_id",
-      "redirect_uri",
-      "scope",
-      "state",
-      "code_challenge",
-      "code_challenge_method",
-      "expires_at",
-      "consumed",
-      "created_at",
-      "resource",
-    ],
-    indexes: ["idx_authorize_tx_principal", "idx_authorize_tx_expires"],
-  },
-  mcp_operations: {
-    table: "mcp_operations",
-    columns: [
-      "operation_id",
-      "tenant_id",
-      "principal_id",
-      "device_id",
-      "tool",
-      "status",
-      "summary",
-      "data_json",
-      "truncated",
-      "next_cursor",
-      "approval_required",
-      "approval_url",
-      "approval_id",
-      "session_id",
-      "warnings_json",
-      "correlation_id",
-      "payload_hash",
-      "idempotency_key",
-      "workspace_id",
-      "expires_at",
-      "claim_version",
-      "action_json",
-      "created_at",
-      "updated_at",
-    ],
-    indexes: [
-      "idx_mcp_ops_principal_tenant",
-      "idx_mcp_ops_device",
-      "idx_mcp_ops_correlation",
-      // Issue #224 (0022): idx_mcp_ops_updated, idx_mcp_ops_idempotency, and
-      // idx_mcp_ops_payload_hash were dropped as proven-redundant hot writes.
-      "uq_mcp_ops_idempotency",
-      "uq_mcp_ops_idempotency_no_device",
-      "idx_mcp_ops_tombstone_expiry",
-      "idx_mcp_ops_terminal_keyless_expiry",
-      "idx_mcp_ops_terminal_keyed_expiry",
-    ],
-  },
-  mcp_operation_tenant_counters: {
-    table: "mcp_operation_tenant_counters",
-    columns: ["tenant_id", "operation_count", "maintenance_after"],
-  },
-  audit_event_tenant_counters: {
-    table: "audit_event_tenant_counters",
-    columns: ["tenant_id", "event_count", "maintenance_after"],
-  },
-  mcp_approval_transactions: {
-    table: "mcp_approval_transactions",
-    columns: [
-      "id",
-      "csrf_hash",
-      "operation_id",
-      "principal_id",
-      "tenant_id",
-      "device_id",
-      "expires_at",
-      "consumed",
-      "decision",
-      "created_at",
-    ],
-    indexes: ["idx_mcp_apr_op", "idx_mcp_apr_principal", "idx_mcp_apr_expires"],
-  },
-  mcp_approval_outbox: {
-    table: "mcp_approval_outbox",
-    columns: [
-      "id",
-      "operation_id",
-      "principal_id",
-      "tenant_id",
-      "device_id",
-      "decision",
-      "correlation_id",
-      "delivery_status",
-      "attempts",
-      "last_error",
-      "created_at",
-      "delivered_at",
-      "claimed_at",
-      "claim_token",
-      "claim_version",
-    ],
-    // Issue #224 (0022): idx_mcp_outbox_op dropped; operation_id UNIQUE covers it.
-    indexes: ["idx_mcp_outbox_status"],
-  },
-  principals_credential_generation: {
-    table: "principals",
-    columns: ["id", "credential_generation"],
-  },
-  principals_revocation_epoch: {
-    table: "principals",
-    columns: ["id", "revocation_epoch", "revocation_reason"],
-  },
-  owner_passkeys: {
-    table: "owner_passkeys",
-    columns: [
-      "credential_id",
-      "principal_id",
-      "webauthn_user_id",
-      "public_key",
-      "counter",
-      "transports_json",
-      "device_type",
-      "backed_up",
-      "created_at",
-      "last_used_at",
-      "label",
-      "rp_id",
-    ],
-    indexes: ["idx_owner_passkeys_principal", "idx_owner_passkeys_principal_rp"],
-  },
-  owner_auth_challenges: {
-    table: "owner_auth_challenges",
-    columns: [
-      "id", "kind", "challenge", "webauthn_user_id", "return_to", "principal_id",
-      "session_id", "label", "recovery_code_id", "expires_at", "created_at",
-    ],
-    indexes: ["idx_owner_auth_challenges_expiry"],
-  },
-  principals_owner_session: {
-    table: "principals",
-    columns: ["id", "session_epoch", "webauthn_user_id"],
-  },
-  owner_sessions: {
-    table: "owner_sessions",
-    columns: [
-      "id", "principal_id", "credential_id", "session_epoch", "user_agent_hint",
-      "created_at", "last_seen_at", "expires_at", "revoked_at",
-    ],
-    indexes: ["idx_owner_sessions_principal", "idx_owner_sessions_credential"],
-  },
-  owner_recovery_codes: {
-    table: "owner_recovery_codes",
-    columns: ["id", "principal_id", "batch_id", "code_hash", "created_at", "used_at", "revoked_at", "consumed_by"],
-    indexes: ["idx_owner_recovery_codes_principal"],
-  },
-  owner_push_subscriptions: {
-    table: "owner_push_subscriptions",
-    columns: [
-      "id", "principal_id", "endpoint", "p256dh", "auth", "created_at",
-      "last_success_at", "consecutive_failures",
-    ],
-    indexes: ["idx_owner_push_subscriptions_principal"],
-  },
-  /** 0022 write-probe row for quota-aware readiness (Issue #224 P4). */
-  quota_probe: {
-    table: "quota_probe",
-    columns: ["id", "checked_at"],
-  },
-  /** 0022 per-tenant DeviceRoom operation-store cutover cursor (Issue #224 P2). */
-  operation_store_cutover: {
-    table: "operation_store_cutover",
-    columns: ["tenant_id", "cutover_at"],
-  },
-};
+export type { SchemaReadiness };
 
 const DEFAULT_TENANT = "ten_default";
 
@@ -1623,6 +1281,8 @@ export class MemoryStore implements ControlPlaneStore {
   private readonly auditLimit: number;
   clients = new Map<string, OAuthClientRecord>();
   readonly owner = new MemoryOwnerStore();
+  readonly notifications = new MemoryNotificationTargetStore();
+  readonly sessionTaint = new MemorySessionTaintStore();
   principals = new Map<string, PrincipalRecord>();
   tokensByAccess = new Map<string, TokenRecord>();
   accessByRefresh = new Map<string, string>();
@@ -2405,6 +2065,10 @@ export class MemoryStore implements ControlPlaneStore {
     const op = this.mcpOperations.get(operationId);
     return op ? { ...op, data: { ...op.data }, warnings: [...op.warnings] } : null;
   }
+  async getMcpOperationsByIds(operationIds: string[]): Promise<McpOperationRecord[]> {
+    const found = await Promise.all([...new Set(operationIds)].map((id) => this.getMcpOperation(id)));
+    return found.filter((op): op is McpOperationRecord => op !== null);
+  }
   async getMcpOperationByCorrelation(correlationId: string): Promise<McpOperationRecord | null> {
     for (const op of this.mcpOperations.values()) {
       if (op.correlation_id === correlationId) {
@@ -3172,11 +2836,8 @@ export class MemoryStore implements ControlPlaneStore {
   }
 
   async schemaReadiness(): Promise<SchemaReadiness> {
-    // In-memory store always carries the full logical 0002–0020 schema.
-    const checks = Object.fromEntries(
-      Object.keys(SCHEMA_READINESS_OBJECTS).map((k) => [k, true]),
-    ) as SchemaReadiness["checks"];
-    return { schema_ready: true, checks };
+    // In-memory store always carries the full logical schema.
+    return { schema_ready: true, checks: uniformReadinessChecks(true) };
   }
 }
 
@@ -3205,6 +2866,8 @@ export interface SqlStatement {
 export class SqlStore implements ControlPlaneStore {
   readonly kind: "d1" | "sqlite";
   readonly owner: SqlOwnerStore;
+  readonly notifications: SqlNotificationTargetStore;
+  readonly sessionTaint: SqlSessionTaintStore;
   private db: SqlDatabase;
   private readonly mcpOpsLimit: number;
   private readonly auditRetentionMs: number;
@@ -3216,6 +2879,8 @@ export class SqlStore implements ControlPlaneStore {
     this.db = db;
     this.kind = kind;
     this.owner = new SqlOwnerStore(db);
+    this.notifications = new SqlNotificationTargetStore(db);
+    this.sessionTaint = new SqlSessionTaintStore(db);
     this.mcpOpsLimit = parseMcpOpsMaxPerTenant(opts?.mcpOpsMaxPerTenant);
     this.auditRetentionMs = parseAuditRetentionDays(opts?.auditRetentionDays) * 24 * 60 * 60 * 1000;
     this.auditLimit = parseAuditMaxPerTenant(opts?.auditMaxPerTenant);
@@ -5070,6 +4735,16 @@ export class SqlStore implements ControlPlaneStore {
     return row ? rowToMcpOperation(row) : null;
   }
 
+  async getMcpOperationsByIds(operationIds: string[]): Promise<McpOperationRecord[]> {
+    const ids = [...new Set(operationIds)];
+    if (ids.length === 0) return [];
+    const { results } = await this.db
+      .prepare(`SELECT * FROM mcp_operations WHERE operation_id IN (${ids.map(() => "?").join(", ")})`)
+      .bind(...ids)
+      .all<Record<string, unknown>>();
+    return results.map(rowToMcpOperation);
+  }
+
   async getMcpOperationByCorrelation(correlationId: string): Promise<McpOperationRecord | null> {
     const row = await this.prepare("mcp.operation.lookup",
         `SELECT * FROM mcp_operations WHERE correlation_id = ? ORDER BY created_at DESC LIMIT 1`,
@@ -6305,6 +5980,7 @@ export class SqlStore implements ControlPlaneStore {
         .run();
       stats.receiptsCleaned = sqlChanges(receipts);
       await this.owner.sweep(Date.now());
+      await this.sessionTaint.sweep(Date.now());
     } catch {
       // Bounded retry on the next sweep.
     }
@@ -6351,69 +6027,9 @@ export class SqlStore implements ControlPlaneStore {
       .run();
   }
 
-  /**
-   * Probe 0002–0022 tables, required columns (SELECT projections), and indexes
-   * (sqlite_master). Compatible with D1 (no PRAGMA dependency).
-   */
-  async schemaReadiness(): Promise<SchemaReadiness> {
-    const probeTable = async (
-      table: string,
-      columns: string[],
-    ): Promise<boolean> => {
-      try {
-        // Throws when the table is missing or any listed column is absent.
-        await this.db
-          .prepare(`SELECT ${columns.join(", ")} FROM ${table} LIMIT 1`)
-          .first();
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
-    const probeIndex = async (indexName: string): Promise<boolean> => {
-      try {
-        const row = await this.db
-          .prepare(
-            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1`,
-          )
-          .bind(indexName)
-          .first<{ ok: number }>();
-        return row != null;
-      } catch {
-        return false;
-      }
-    };
-
-    const checks = Object.fromEntries(
-      Object.keys(SCHEMA_READINESS_OBJECTS).map((k) => [k, false]),
-    ) as SchemaReadiness["checks"];
-
-    for (const [key, spec] of Object.entries(SCHEMA_READINESS_OBJECTS) as Array<
-      [
-        keyof SchemaReadiness["checks"],
-        { table: string; columns: string[]; indexes?: string[] },
-      ]
-    >) {
-      const tableOk = await probeTable(spec.table, spec.columns);
-      if (!tableOk) {
-        checks[key] = false;
-        continue;
-      }
-      let indexesOk = true;
-      for (const idx of spec.indexes ?? []) {
-        if (!(await probeIndex(idx))) {
-          indexesOk = false;
-          break;
-        }
-      }
-      checks[key] = indexesOk;
-    }
-
-    return {
-      schema_ready: Object.values(checks).every(Boolean),
-      checks,
-    };
+  /** Probe tables/columns/indexes in two round trips (#338); see schema-readiness.ts. */
+  schemaReadiness(): Promise<SchemaReadiness> {
+    return probeSchemaReadiness(this.db);
   }
 }
 
