@@ -3,20 +3,16 @@
 //! The approval-time pins are path-based durable facts. Preparation opens the
 //! invocation and canonical backing, revalidates both against those facts, and
 //! then retains the exact image object used by the launcher. No prepared launch
-//! re-resolves an attacker-writable invocation. macOS platform binaries are the
-//! narrow exception to private-image execution: their verified system backing
-//! path is immutable to the daemon and is launched with the approved argv0.
+//! re-resolves an attacker-writable invocation. System images that require
+//! their original executable name use platform-specific protected custody and
+//! retain the approved argv0.
 
 #[cfg(target_os = "linux")]
 use super::verify_open_file_metadata_pin;
-#[cfg(not(target_os = "linux"))]
-use super::{open_file_identity, verify_open_file_pin};
 use super::{
-    verify_path_entry_pin, CommandKind, ExecError, ExecResult, ExecutablePin, RunRequest,
-    ShebangInterpreterPin,
+    open_file_identity, verify_open_file_pin, verify_path_entry_pin, CommandKind, ExecError,
+    ExecResult, ExecutablePin, RunRequest, ShebangInterpreterPin,
 };
-#[cfg(target_os = "linux")]
-use std::ffi::CString;
 use std::fs::File;
 #[cfg(not(any(target_os = "linux", windows)))]
 use std::fs::OpenOptions;
@@ -30,6 +26,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::process::Command;
 
+#[cfg(target_os = "linux")]
+mod linux_launch;
+#[cfg(target_os = "linux")]
+use linux_launch::linux_descriptor_command;
+
 /// A verified executable image whose lifetime spans the OS image-open step.
 ///
 /// This type is deliberately neither cloneable nor serializable. Durable
@@ -42,7 +43,7 @@ pub struct PreparedExecutable {
 
 enum PreparedImage {
     #[cfg(target_os = "linux")]
-    Descriptor(File),
+    Descriptor { image: File, coreutils: bool },
     #[cfg(target_os = "linux")]
     Script {
         script: File,
@@ -346,11 +347,100 @@ fn finish_linux_custody(
             "approved shebang contract no longer matches a native executable".into(),
         ));
     }
-    Ok(PreparedImage::Descriptor(stage_linux_memfd(
-        &mut invocation,
-        backing_pin,
-        true,
-    )?))
+    let backing_path = Path::new(&backing_pin.path);
+    if is_system_coreutils(invocation_path, backing_path) && !rustix::process::geteuid().is_root() {
+        let mut backing = open_linux_system_image(backing_path)?;
+        verify_open_file_pin(&mut backing, backing_path, backing_pin)?;
+        if open_file_identity(&invocation)? != open_file_identity(&backing)? {
+            return Err(ExecError::Journal(
+                "system coreutils invocation does not resolve to the approved backing".into(),
+            ));
+        }
+        verify_path_entry_pin(invocation_path, invocation_pin)?;
+        verify_path_entry_pin(backing_path, backing_pin)?;
+        return Ok(PreparedImage::Descriptor {
+            image: backing,
+            coreutils: true,
+        });
+    }
+    Ok(PreparedImage::Descriptor {
+        image: stage_linux_memfd(&mut invocation, backing_pin, true)?,
+        coreutils: false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_system_coreutils(invocation: &Path, backing: &Path) -> bool {
+    // Ubuntu's hardlink farm gives each applet the same basename as its
+    // system symlink. Never substitute a different name to select an applet.
+    (backing == Path::new("/usr/bin/coreutils")
+        || backing.parent() == Some(Path::new("/usr/lib/cargo/bin/coreutils")))
+        && invocation.file_name() == backing.file_name()
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_system_image(path: &Path) -> ExecResult<File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+
+    // Walk from the trusted root, refusing symlinks and writable ancestors.
+    // Only the resulting file descriptor, never this path, is used at exec.
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = File::from(open("/", dir_flags, Mode::empty()).map_err(std::io::Error::from)?);
+    require_linux_system_custody(&dir)?;
+    let parent = path.parent().expect("system executable has a parent");
+    for component in parent.iter().skip(1) {
+        dir = File::from(
+            openat(&dir, component, dir_flags, Mode::empty()).map_err(std::io::Error::from)?,
+        );
+        require_linux_system_custody(&dir)?;
+    }
+    let file = File::from(
+        openat(
+            &dir,
+            path.file_name().expect("system executable has a basename"),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    require_linux_system_custody(&file)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o6000 != 0 {
+        return Err(ExecError::Journal(
+            "system coreutils image must be a regular, non-set-id file".into(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn require_linux_system_custody(file: &File) -> ExecResult<()> {
+    use nix::errno::Errno;
+    use nix::libc::{syscall, SYS_faccessat2, AT_EACCESS, AT_EMPTY_PATH, W_OK};
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt as _};
+
+    let meta = file.metadata()?;
+    if meta.uid() == 0 && meta.mode() & 0o022 == 0 {
+        // rustix accessat does not accept AT_EMPTY_PATH. Check the held inode
+        // against the effective credentials (including ACLs and capabilities).
+        // SAFETY: the fd is live and the pathname is a static empty C string.
+        let rc = unsafe {
+            syscall(
+                SYS_faccessat2,
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                W_OK,
+                AT_EMPTY_PATH | AT_EACCESS,
+            )
+        };
+        if rc == -1 && matches!(Errno::last(), Errno::EACCES | Errno::EROFS) {
+            return Ok(());
+        }
+    }
+    Err(ExecError::Journal(
+        "system coreutils custody requires root ownership and no daemon write access".into(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -900,9 +990,10 @@ pub(super) fn build_prepared_command(
     let args = effective_args(req);
     #[cfg(target_os = "linux")]
     let (mut command, descriptors) = match prepared.image {
-        PreparedImage::Descriptor(image) => {
+        PreparedImage::Descriptor { image, coreutils } => {
+            let argv0 = &prepared.approved_argv0;
             let command =
-                linux_descriptor_command(&image, None, &prepared.approved_argv0, &args, &req.env)?;
+                linux_descriptor_command(&image, None, argv0, &args, &req.env, coreutils)?;
             (command, vec![image])
         }
         PreparedImage::Script {
@@ -926,6 +1017,7 @@ pub(super) fn build_prepared_command(
                 &interpreter_argv0,
                 &interpreter_args,
                 &req.env,
+                false,
             )?;
             (command, vec![script, interpreter])
         }
@@ -1092,127 +1184,4 @@ fn effective_args(req: &RunRequest) -> Vec<String> {
     return vec!["/C".into(), full];
     #[cfg(not(windows))]
     vec!["-c".into(), full]
-}
-
-#[cfg(target_os = "linux")]
-fn close_inherited_fds_cloexec(exec_fd: std::os::fd::RawFd, script_fd: Option<std::os::fd::RawFd>) {
-    use std::ffi::{c_int, c_long, c_uint};
-
-    // Linux universal syscall number for `close_range(2)` across all
-    // architectures (added in Linux 5.9; `CLOSE_RANGE_CLOEXEC` in Linux 5.11).
-    const SYS_CLOSE_RANGE: c_long = 436;
-    const CLOSE_RANGE_CLOEXEC: c_uint = 1 << 2;
-    const F_SETFD: c_int = 2;
-    const FD_CLOEXEC: c_int = 1;
-    const FALLBACK_MAX_FD: c_int = 65_536;
-
-    extern "C" {
-        fn syscall(num: c_long, ...) -> c_long;
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    }
-
-    let mark_range = |first: c_uint, last: c_uint| -> bool {
-        if first > last {
-            return true;
-        }
-        // SAFETY: `close_range(2)` is async-signal-safe and takes three integer
-        // arguments (`first`, `last`, `flags`) with no pointers.
-        // `CLOSE_RANGE_CLOEXEC` marks inherited descriptors close-on-exec
-        // without closing Rust std's internal error pipe before `fexecve` runs.
-        let rc = unsafe { syscall(SYS_CLOSE_RANGE, first, last, CLOSE_RANGE_CLOEXEC) };
-        rc == 0
-    };
-
-    let mut keep = [exec_fd, script_fd.unwrap_or(exec_fd)];
-    if keep[0] > keep[1] {
-        keep.swap(0, 1);
-    }
-
-    let mut all_ok = true;
-    let mut cursor: c_uint = 3;
-    let mut exhausted = false;
-    for keep_fd in keep {
-        if keep_fd < 3 {
-            continue;
-        }
-        let Ok(keep_u32) = c_uint::try_from(keep_fd) else {
-            continue;
-        };
-        if keep_u32 > cursor {
-            all_ok &= mark_range(cursor, keep_u32 - 1);
-        }
-        if keep_u32 == c_uint::MAX {
-            exhausted = true;
-        } else {
-            cursor = cursor.max(keep_u32 + 1);
-        }
-    }
-    if !exhausted {
-        all_ok &= mark_range(cursor, c_uint::MAX);
-    }
-
-    if !all_ok {
-        let upper = FALLBACK_MAX_FD.max(keep[1].saturating_add(1));
-        for fd in 3..upper {
-            if fd == exec_fd || Some(fd) == script_fd {
-                continue;
-            }
-            // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` is POSIX async-signal-safe
-            // and safely returns `EBADF` on closed descriptors.
-            let _ = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_descriptor_command(
-    image: &File,
-    script: Option<&File>,
-    argv0: &str,
-    args: &[String],
-    overlay: &std::collections::HashMap<String, String>,
-) -> ExecResult<Command> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    let mut exec_argv = Vec::with_capacity(args.len() + 1);
-    exec_argv.push(
-        CString::new(argv0.as_bytes())
-            .map_err(|_| ExecError::Spawn("approved argv0 contains an interior NUL".into()))?,
-    );
-    for arg in args {
-        exec_argv
-            .push(CString::new(arg.as_bytes()).map_err(|_| {
-                ExecError::Spawn("structured argv contains an interior NUL".into())
-            })?);
-    }
-    let environment = super::env_sanitize::build_sanitized_env(overlay)?;
-    let mut env = Vec::with_capacity(environment.len());
-    for (key, value) in environment {
-        let mut item = key;
-        item.push("=");
-        item.push(value);
-        env.push(CString::new(item.as_os_str().as_bytes()).map_err(|_| {
-            ExecError::Spawn("execution environment contains an interior NUL".into())
-        })?);
-    }
-    let exec_fd = image.as_raw_fd();
-    let script_fd = script.map(AsRawFd::as_raw_fd);
-    // `/bin/false` is never executed: a failing pre-exec callback aborts spawn,
-    // and successful `fexecve` replaces the child image from the retained fd.
-    let mut command = Command::new("/bin/false");
-    // SAFETY: after fork the callback performs only async-signal-safe syscalls
-    // (`close_range`/`fcntl` to mark inherited non-stdio fds close-on-exec,
-    // followed by `fexecve` through nix). All CString allocation and
-    // environment construction happened in the parent before this callback was
-    // installed.
-    unsafe {
-        command.pre_exec(move || {
-            close_inherited_fds_cloexec(exec_fd, script_fd);
-            match nix::unistd::fexecve(exec_fd, &exec_argv, &env) {
-                Ok(never) => match never {},
-                Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
-            }
-        });
-    }
-    Ok(command)
 }

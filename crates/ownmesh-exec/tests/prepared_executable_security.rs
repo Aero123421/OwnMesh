@@ -117,6 +117,34 @@ async fn prepared_proxy_preserves_the_exact_approved_argv0() {
     assert_eq!(result.stdout, alias.to_string_lossy());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prepared_system_echo_dispatches_the_approved_applet() {
+    // Ubuntu 26.04's uutils checks both the kernel invocation name and
+    // /proc/self/exe. Run the system echo, not a shell builtin or fake proxy.
+    let temp = tempfile::tempdir().unwrap();
+    let echo = temp.path().join("echo");
+    symlink("/bin/echo", &echo).unwrap();
+    let (invocation, backing) = proxy_pins(&echo, CommandKind::Structured);
+    let prepared = prepare_executable(&echo, &invocation, &backing, None).unwrap();
+
+    // A later retarget must not run false instead of the pinned applet.
+    std::fs::remove_file(&echo).unwrap();
+    symlink(false_program(), &echo).unwrap();
+    let result = run_prepared_command_cancellable(
+        &request(&echo, &["approved applet", "literal;argument"]),
+        prepared,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.exit_code, Some(0), "{result:?}");
+    assert_eq!(result.stdout, "approved applet literal;argument\n");
+    assert!(result.stderr.is_empty(), "{result:?}");
+}
+
 #[tokio::test]
 async fn replacement_after_preparation_cannot_change_the_executed_image() {
     let temp = tempfile::tempdir().unwrap();
