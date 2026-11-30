@@ -4,6 +4,8 @@
 //! connect race, the whole-open timeout, and the jittered reconnect schedule
 //! are one concern that the session protocol never needs to look inside.
 
+use super::containment::Signal;
+use super::edge::AgentEdge;
 use super::AgentSocket;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
@@ -12,11 +14,13 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{lookup_host, TcpStream};
 use tokio_tungstenite::client_async_tls_with_config;
 use tokio_tungstenite::tungstenite::handshake::client::Request as ClientHttpRequest;
+use tokio_tungstenite::tungstenite::http::header::DATE;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Error as WsError;
 
 /// Bounded TCP+TLS+WebSocket connect budget. `HANDSHAKE_TIMEOUT` only guards
 /// the post-connect handshake frames; without this bound a blackholed address
@@ -208,6 +212,7 @@ pub(super) async fn open_bounded_websocket(
     max_bytes: usize,
     label: &'static str,
     budget: Duration,
+    edge: &AgentEdge,
 ) -> Result<AgentSocket, String> {
     let open = async move {
         let uri = request.uri();
@@ -219,7 +224,12 @@ pub(super) async fn open_bounded_websocket(
             Some("wss") => 443,
             _ => 80,
         });
-        let addrs: Vec<SocketAddr> = lookup_host((host.as_str(), port))
+        // NO_PROXY-excluded hosts dial direct; otherwise dial the proxy and
+        // tunnel with CONNECT before TLS (a 407 surfaces OWNMESH_E_PROXY_AUTH).
+        let proxy = edge.proxy().filter(|proxy| !proxy.bypasses(&host));
+        let (dial_host, dial_port) =
+            proxy.map_or((host.as_str(), port), ownmesh_net::ProxyConfig::endpoint);
+        let addrs: Vec<SocketAddr> = lookup_host((dial_host, dial_port))
             .await
             .map_err(|error| format!("{label}: DNS resolution failed: {error}"))?
             .take(MAX_CONNECT_ADDRESSES)
@@ -228,14 +238,29 @@ pub(super) async fn open_bounded_websocket(
         let ws_config = WebSocketConfig::default()
             .max_message_size(Some(max_bytes))
             .max_frame_size(Some(max_bytes));
-        let (stream, _) = dial_addresses_bounded(ordered, CONNECT_TIMEOUT, tcp_dialer())
+        let (mut stream, _) = dial_addresses_bounded(ordered, CONNECT_TIMEOUT, tcp_dialer())
             .await
             .map_err(|error| format!("{label}: {error}"))?;
         // Match the nagle behavior of connect_async_with_config(.., disable_nagle=true).
         let _ = stream.set_nodelay(true);
-        let (socket, _) = client_async_tls_with_config(request, stream, Some(ws_config), None)
-            .await
-            .map_err(|error| format!("{label}: {error}"))?;
+        if let Some(proxy) = proxy {
+            proxy
+                .establish_tunnel(&mut stream, &host, port)
+                .await
+                .map_err(|error| format!("{label}: {}: {error}", error.code()))?;
+        }
+        let sent = Instant::now();
+        let (socket, response) =
+            client_async_tls_with_config(request, stream, Some(ws_config), edge.connector())
+                .await
+                .map_err(|error| match &error {
+                    WsError::Http(response) => Signal::from_http_status(response.status().as_u16())
+                        .map_or_else(|| format!("{label}: {error}"), |s| s.error().to_owned()),
+                    _ => format!("{label}: {error}"),
+                })?;
+        if let Some(date) = response.headers().get(DATE).and_then(|v| v.to_str().ok()) {
+            edge.observe_http_date(date, sent, Instant::now());
+        }
         Ok(socket)
     };
     tokio::time::timeout(budget, open)

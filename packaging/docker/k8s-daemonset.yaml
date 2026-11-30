@@ -1,0 +1,95 @@
+# OwnMesh device agent as a Kubernetes DaemonSet (template).
+#
+# The namespace enforces Pod Security Standards "restricted"; the pod spec
+# satisfies it: non-root 10001, no privilege escalation, every capability
+# dropped, RuntimeDefault seccomp, read-only root filesystem, no hostPath.
+#
+# State lives in an emptyDir, so a rescheduled pod must re-enroll. For durable
+# enrollment, replace `ownmesh-state` with a per-node PersistentVolumeClaim.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ownmesh
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ownmeshd
+  namespace: ownmesh
+  labels:
+    app.kubernetes.io/name: ownmeshd
+    app.kubernetes.io/part-of: ownmesh
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ownmeshd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ownmeshd
+        app.kubernetes.io/part-of: ownmesh
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ownmeshd
+          image: ownmesh/ownmeshd:dev
+          args: ["run"]
+          env:
+            - name: OWNMESH_CONFIG_DIR
+              value: /etc/ownmesh
+            - name: OWNMESH_STATE_DIR
+              value: /var/lib/ownmesh
+            - name: OWNMESH_RUNTIME_DIR
+              value: /run/ownmesh
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/ownmeshd", "status"]
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: ownmesh-config
+              mountPath: /etc/ownmesh
+              readOnly: true
+            - name: ownmesh-state
+              mountPath: /var/lib/ownmesh
+            - name: ownmesh-runtime
+              mountPath: /run/ownmesh
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: ownmesh-config
+          configMap:
+            name: ownmesh-config
+        - name: ownmesh-state
+          emptyDir: {}
+        - name: ownmesh-runtime
+          emptyDir:
+            medium: Memory
+        - name: tmp
+          emptyDir: {}

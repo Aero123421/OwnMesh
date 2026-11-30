@@ -101,7 +101,27 @@ pub fn select_release(
         UpdateChannel::Stable => fetch_latest_stable(transport, repository)?,
         UpdateChannel::Beta => fetch_latest_beta(transport, repository)?,
     };
-    materialize_selection(release, asset)
+    let selected = materialize_selection(release, asset)?;
+    refuse_prerelease_on_stable(channel, &selected.version)?;
+    Ok(selected)
+}
+
+/// The stable channel never accepts a semver prerelease, even when GitHub's
+/// `prerelease` flag was left unset on the release.
+///
+/// # Errors
+///
+/// Returns [`UpdateError::MissingMetadata`] for `-rc`/`-beta`-style versions on stable.
+pub(crate) fn refuse_prerelease_on_stable(
+    channel: UpdateChannel,
+    version: &str,
+) -> UpdateResult<()> {
+    if channel == UpdateChannel::Stable && !parse_version(version)?.pre.is_empty() {
+        return Err(UpdateError::MissingMetadata(format!(
+            "prerelease version {version} refused on the stable channel"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_repository(repository: &str) -> UpdateResult<()> {

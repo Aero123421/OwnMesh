@@ -81,7 +81,8 @@ The local runtime ships five binaries backed by shared library crates (MSRV `1.9
 
 | Crate | Role |
 | --- | --- |
-| `ownmesh-update` | Fail-closed signed release verification (`minisign` → `SHA256SUMS` → assets) and atomic multi-binary upgrades |
+| `ownmesh-update` | Fail-closed signed release verification (`minisign` → `SHA256SUMS` → assets, channel/prerelease binding, ≤5 exact-host redirects) and atomic multi-binary upgrades. Also ships two library modules not yet wired into `ownmesh update`: `tuf_chain` (TUF §5.2–5.5 Ed25519 multi-root rotation with freeze/rollback checks) and `slot_manager` (A/B release slots: trial → committed after 120 s healthy, rollback and quarantine after 3 failed trial boots) |
+| `ownmesh-net` | Edge resilience for the Agent connection: `CalibratedClock` (monotonic control-plane time from `Date` / `server_time_ms` / `pong.t`), proxy resolution with `NO_PROXY` and HTTP `CONNECT`, and additive enterprise CA bundles |
 | `ownmesh-diagnostics` | Read-only health checks (`ownmesh doctor`) and redacted support bundle generation |
 
 ### Cloudflare control plane & shared schemas (`packages/`, `spec-bundle/`)
