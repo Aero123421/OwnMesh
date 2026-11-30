@@ -263,7 +263,7 @@ test("router operation.request stages pending and returns deferred_dispatch with
   const result = await router.handleMessage(
     "cls_r1",
     JSON.stringify(
-      envFor("cls_r1", "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/" }, corr, {
+      envFor("cls_r1", "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/", workspace_id: "ws_default" }, corr, {
         seq: 1,
         message_id: "m_defer_r1",
       }),
@@ -308,7 +308,7 @@ test("router operation.request offline defers device_offline without pending", a
   const result = await router.handleMessage(
     "cls_off",
     JSON.stringify(
-      envFor("cls_off", "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/" }, corr, {
+      envFor("cls_off", "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/", workspace_id: "ws_default" }, corr, {
         seq: 1,
         message_id: "m_off_1",
       }),
@@ -342,7 +342,7 @@ test("DeviceRoomHarness still dispatches deferred operation.request immediately"
   const corr = randomId("op_");
   const result = await room.send(
     client,
-    envFor(client, "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/" }, corr),
+    envFor(client, "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/", workspace_id: "ws_default" }, corr),
   );
   assert.equal(result.ok, true);
   assert.ok(result.deferred_dispatch, "result still carries deferred_dispatch metadata");
@@ -429,7 +429,7 @@ test("webSocketMessage: no agent send before persist; send after durable pending
         clientAtt.session_id,
         "operation.request",
         deviceId,
-        { op: "ownmesh_fs_list", path: "/w" },
+        { op: "ownmesh_workspace_list" },
         corr,
         { seq: 1, message_id: "m_defer_ws_ok" },
       ),
@@ -517,7 +517,7 @@ test("webSocketMessage: persist failure fail-closed with zero agent frames", asy
         clientAtt.session_id,
         "operation.request",
         deviceId,
-        { op: "ownmesh_fs_list", path: "/" },
+        { op: "ownmesh_workspace_list" },
         corr,
         { seq: 1, message_id: "m_defer_ws_fail" },
       ),

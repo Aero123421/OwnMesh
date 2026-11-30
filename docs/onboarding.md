@@ -197,8 +197,10 @@ Approval decisions, policy changes, unlock, and token revocation are security
 mutations. They use typed requests rather than a generic local RPC escape hatch:
 
 1. OwnMesh validates and records the exact requested action.
-2. The browser approval page requires a fresh passkey assertion for that action
-   or selected set. Bounded tool grants (`ownmesh grants mint`) use the same
+2. The signed-in owner can open the browser approval page and review the action,
+   but approving or denying requires a fresh passkey assertion for that action
+   or selected set; the page asks for it inline (and Web Push notifications only
+   open the page). Bounded tool grants (`ownmesh grants mint`) use the same
    admin passkey path and lift **Ask** only; they never override Deny.
 3. The control plane delivers a decision bound to the operation ID, payload
    hash, owner/tenant, and expiry. Batch delivery still consumes each

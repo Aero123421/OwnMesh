@@ -78,7 +78,7 @@ test("quota exhaustion degrades without killing the refresh family", async () =>
   // Degraded: sanitized 503, retryable, never invalid_grant.
   const degraded = await tokenCall(
     store,
-    { grant_type: "refresh_token", refresh_token: issued.refresh_token },
+    { grant_type: "refresh_token", client_id: "client_ownmesh_cli", refresh_token: issued.refresh_token },
     budget,
   );
   assert.equal(degraded.status, 503);
@@ -87,7 +87,7 @@ test("quota exhaustion degrades without killing the refresh family", async () =>
 
   // Recovered: the SAME family rotates with no reinstall and no re-consent.
   const recovered = await tokenCall(store, {
-    grant_type: "refresh_token",
+    grant_type: "refresh_token", client_id: "client_ownmesh_cli",
     refresh_token: issued.refresh_token,
   });
   assert.equal(recovered.status, 200);
@@ -95,7 +95,7 @@ test("quota exhaustion degrades without killing the refresh family", async () =>
   assert.ok(rotated && rotated !== issued.refresh_token);
   // Exact response-loss retry converges instead of tripping reuse detection.
   const retry = await tokenCall(store, {
-    grant_type: "refresh_token",
+    grant_type: "refresh_token", client_id: "client_ownmesh_cli",
     refresh_token: issued.refresh_token,
   });
   assert.equal(retry.status, 200);
@@ -110,7 +110,7 @@ test("transient failure, revoke, and reuse stay distinct", async () => {
   // Transient backend failure is 503, not a credential verdict.
   const transient = await tokenCall(
     store,
-    { grant_type: "refresh_token", refresh_token: issued.refresh_token },
+    { grant_type: "refresh_token", client_id: "client_ownmesh_cli", refresh_token: issued.refresh_token },
     authOnlyBudget(),
   );
   assert.equal(transient.body.error, "temporarily_unavailable");
@@ -118,7 +118,7 @@ test("transient failure, revoke, and reuse stay distinct", async () => {
   // Explicit revoke is invalid_grant, without Retry-After semantics.
   await store.revokeToken(issued.refresh_token);
   const revoked = await tokenCall(store, {
-    grant_type: "refresh_token",
+    grant_type: "refresh_token", client_id: "client_ownmesh_cli",
     refresh_token: issued.refresh_token,
   });
   assert.equal(revoked.body.error, "invalid_grant");
@@ -275,7 +275,7 @@ test("OAuth 503 carries bounded reason/retryable/reset/diagnostic/version", asyn
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
-          grant_type: "refresh_token",
+          grant_type: "refresh_token", client_id: "client_ownmesh_cli",
           refresh_token: issued.refresh_token,
         }),
       }),
@@ -548,7 +548,7 @@ test("unexpected D1 throw during refresh converges to sanitized 503, family surv
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client_ownmesh_cli",
         refresh_token: issued.refresh_token,
       }),
     }),
@@ -568,7 +568,7 @@ test("unexpected D1 throw during refresh converges to sanitized 503, family surv
   assert.doesNotMatch(blob, /atk_|rtk_|fam_|D1_ERROR|database unavailable/);
   // Family survives: the same refresh rotates cleanly after recovery.
   const recovered = await tokenCall(base, {
-    grant_type: "refresh_token",
+    grant_type: "refresh_token", client_id: "client_ownmesh_cli",
     refresh_token: issued.refresh_token,
   });
   assert.equal(recovered.status, 200);
@@ -647,7 +647,7 @@ test("non-storage throw rethrows fail-closed instead of sanitized 503", async ()
           method: "POST",
           headers: { "content-type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
-            grant_type: "refresh_token",
+            grant_type: "refresh_token", client_id: "client_ownmesh_cli",
             refresh_token: issued.refresh_token,
           }),
         }),

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { MemoryStore, SqlStore, type SqlDatabase, type SqlStatement } from "./store.ts";
 import { sha256Hex } from "./util.ts";
+import { handleToken } from "./oauth.ts";
 
 function openSql(): { store: SqlStore; db: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
@@ -351,4 +352,41 @@ test("SQL rotateRefresh source has no cross-statement changes() gate", async () 
   assert.equal(body.includes("changes() > 0"), false);
   assert.ok(body.includes("expires_at >"));
   assert.ok(body.includes("EXISTS ("));
+});
+
+test("#327: a refresh token redeems only for its own client, never rotating on a mismatch", async () => {
+  for (const store of [new MemoryStore(), openSql().store]) {
+    await store.ensureBootstrap();
+    for (const clientId of ["client_a", "client_b"]) {
+      await store.putClient({
+        client_id: clientId,
+        tenant_id: "ten_default",
+        client_name: clientId,
+        redirect_uris: ["http://localhost/cb"],
+        created_at: new Date().toISOString(),
+      });
+    }
+    const issued = await store.issueTokens("client_a", "prin_dev", "ownmesh.read offline_access");
+    assert.deepEqual(await store.rotateRefresh(issued.refresh_token, undefined, "client_b"), { ok: false, error: "invalid_grant" });
+    const rotated = await store.rotateRefresh(issued.refresh_token, undefined, "client_a");
+    assert.equal(rotated.ok, true, `${store.kind}: the mismatch did not consume the token`);
+    // A different client replaying inside the retry grace window gets no successor.
+    assert.deepEqual(await store.rotateRefresh(issued.refresh_token, undefined, "client_b"), { ok: false, error: "invalid_grant" });
+    const retry = await store.rotateRefresh(issued.refresh_token, undefined, "client_a");
+    assert.equal(retry.ok && rotated.ok && retry.token.refresh_token === rotated.token.refresh_token, true);
+  }
+  const store = new MemoryStore();
+  await store.ensureBootstrap();
+  const issued = await store.issueTokens("client_ownmesh_cli", "prin_dev", "ownmesh.read offline_access");
+  const grant = (body: Record<string, string>) => handleToken(new Request("https://cp.test/oauth/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: issued.refresh_token, ...body }),
+  }), store);
+  const missing = await grant({});
+  assert.equal(missing.status, 400);
+  assert.equal((await missing.json() as { error: string }).error, "invalid_request");
+  const foreign = await grant({ client_id: "client_other" });
+  assert.equal((await foreign.json() as { error: string }).error, "invalid_grant");
+  assert.equal((await grant({ client_id: "client_ownmesh_cli" })).status, 200);
 });

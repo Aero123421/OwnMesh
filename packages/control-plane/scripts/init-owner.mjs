@@ -51,7 +51,9 @@ const ownerCode = `own_${randomBytes(24).toString("base64url")}`;
 const secrets = {
   OWNER_TOKEN_HASH: createHash("sha256").update(ownerCode, "utf8").digest("hex"),
 };
-if (!names.has("SESSION_SECRET") || resetPasskey) {
+// Never rotate an existing SESSION_SECRET: it also signs DeviceRoom and
+// TransferRoom internal requests. Owner sessions end through D1 instead.
+if (!names.has("SESSION_SECRET")) {
   secrets.SESSION_SECRET = randomBytes(32).toString("hex");
 }
 
@@ -64,7 +66,18 @@ if (resetPasskey) {
     "DB",
     "--remote",
     "--command",
-    "DELETE FROM owner_auth_challenges; DELETE FROM owner_passkeys WHERE principal_id = 'prin_owner'; DELETE FROM oauth_auth_codes WHERE principal_id = 'prin_owner'; UPDATE oauth_tokens SET revoked = 1 WHERE principal_id = 'prin_owner'; UPDATE principals SET credential_generation = credential_generation + 1 WHERE id = 'prin_owner';",
+    [
+      "DELETE FROM owner_auth_challenges;",
+      "DELETE FROM owner_sessions WHERE principal_id = 'prin_owner';",
+      "DELETE FROM owner_recovery_codes WHERE principal_id = 'prin_owner';",
+      "DELETE FROM owner_push_subscriptions WHERE principal_id = 'prin_owner';",
+      "DELETE FROM owner_passkeys WHERE principal_id = 'prin_owner';",
+      "DELETE FROM oauth_auth_codes WHERE principal_id = 'prin_owner';",
+      "UPDATE oauth_tokens SET revoked = 1 WHERE principal_id = 'prin_owner';",
+      // One reset ends every session, OAuth credential, and pending approval authority.
+      "UPDATE principals SET credential_generation = credential_generation + 1, revocation_epoch = revocation_epoch + 1,",
+      "revocation_reason = 'explicit_revocation', session_epoch = session_epoch + 1, webauthn_user_id = NULL WHERE id = 'prin_owner';",
+    ].join(" "),
   ], { stdio: ["ignore", "inherit", "inherit"] });
 }
 

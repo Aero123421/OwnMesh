@@ -8,6 +8,7 @@ import worker, { __setTestStore } from "./index.ts";
 import { MemoryStore } from "./store.ts";
 import {
   checkBudget,
+  peekBudget,
   resolveBudgetOverride,
   secondsUntilUtcReset,
   utcResetIso,
@@ -205,12 +206,25 @@ test("/health/ready reports budget state and fails on auth_only", async () => {
   }
 });
 
-test("/health/ready surfaces a failing write probe with its category", async () => {
+test("/health/ready surfaces a write path's failing probe without probing itself", async () => {
   const store = new MemoryStore();
-  store.probeWriteReadiness = async () => ({ ok: false, category: "quota_exceeded" });
+  let probes = 0;
+  store.probeWriteReadiness = async () => {
+    probes += 1;
+    return { ok: false, category: "quota_exceeded" };
+  };
   __setTestStore(store);
   try {
+    // #375: readiness is read-only; before any write path probes, it reports default.
+    const before = await worker.fetch(new Request("https://cp.test/health/ready"), readyEnv(), ctx);
+    assert.equal(before.status, 200);
+    assert.equal(probes, 0, "/health/ready must never run the D1 write probe");
+    // A write path (OAuth/MCP admission) probes and caches the failure...
+    await checkBudget(store, readyEnv());
+    assert.equal(probes, 1);
+    // ...which readiness then reports, still without probing.
     const res = await worker.fetch(new Request("https://cp.test/health/ready"), readyEnv(), ctx);
+    assert.equal(probes, 1);
     assert.equal(res.status, 503);
     const body = (await res.json()) as {
       status: string;
@@ -222,6 +236,12 @@ test("/health/ready surfaces a failing write probe with its category", async () 
     assert.equal(body.auth_write_ready, false);
     assert.equal(body.budget_mode, "auth_only");
     assert.equal(body.budget_probe_category, "quota_exceeded");
+    // The failure outlives the 30 s cache: an idle exhausted instance stays not-ready until reset...
+    assert.equal(peekBudget(store, readyEnv(), Date.now() + 31_000).mode, "auth_only");
+    // ...or until a write path's probe succeeds again.
+    store.probeWriteReadiness = async () => ({ ok: true });
+    await checkBudget(store, readyEnv(), Date.now() + 31_000);
+    assert.equal(peekBudget(store, readyEnv(), Date.now() + 31_000).mode, "normal");
   } finally {
     __setTestStore(null);
   }

@@ -36,6 +36,30 @@
       "AUTH_PROVIDER": {
         "description": "Optional external identity service for multi-user deployments. Built-in single-owner auth is the default."
       },
+      "WEBAUTHN_RP_ID": {
+        "description": "Optional WebAuthn RP ID for owner passkeys: the issuer host or a parent domain of it."
+      },
+      "VAPID_PUBLIC_KEY": {
+        "description": "Optional Web Push application server public key (base64url P-256). Approval notifications need all three VAPID secrets."
+      },
+      "VAPID_PRIVATE_KEY": {
+        "description": "Optional Web Push private key (base64url 32-byte P-256 scalar). Store only as a Wrangler secret."
+      },
+      "VAPID_SUBJECT": {
+        "description": "Optional Web Push contact for push services: a mailto: or https: URI."
+      },
+      "LOCKDOWN_COORDINATOR": {
+        "description": "Durable Object namespace for the global kill-switch (works while D1 is down)."
+      },
+      "AUDIT_LEDGER": {
+        "description": "Durable Object namespace for the hash-chained security audit ledger."
+      },
+      "OWNMESH_BREAK_GLASS_PUBKEY": {
+        "description": "Optional hex Ed25519 public key of an offline break-glass key for emergency lockdown. Unset rejects break-glass."
+      },
+      "OWNMESH_D1_DAILY_WRITE_ROWS": {
+        "description": "Optional daily D1 rows-written allowance for quota tiers (default 100000, the Free plan)."
+      },
       "OWNMESH_DEV_AUTH_BYPASS": {
         "description": "Explicit local/test-only bypass. Must remain false in production."
       }

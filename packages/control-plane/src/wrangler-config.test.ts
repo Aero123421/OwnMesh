@@ -61,6 +61,11 @@ test("wrangler.jsonc has D1 + DeviceRoom and no R2/TURN bindings", () => {
   const classes = [...(v1.new_classes || []), ...(v1.new_sqlite_classes || [])];
   assert.ok(classes.includes("DeviceRoom"));
 
+  // #375: kill-switch coordinator + audit ledger are SQLite-backed DOs added in v4.
+  assert.ok(dob.bindings.some((b) => b.name === "LOCKDOWN_COORDINATOR" && b.class_name === "LockdownCoordinatorDO"));
+  assert.ok(dob.bindings.some((b) => b.name === "AUDIT_LEDGER" && b.class_name === "AuditLedgerDO"));
+  assert.deepEqual(migrations.find((m) => m.tag === "v4")?.new_sqlite_classes, ["LockdownCoordinatorDO", "AuditLedgerDO"]);
+
   const rateLimits = cfg.ratelimits as {
     name: string;
     namespace_id: string;
