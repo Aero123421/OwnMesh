@@ -74,7 +74,9 @@ export async function encryptTargetField(sessionSecret: string, targetId: string
 
 /** Null on any tamper, wrong key, or wrong row/field binding. */
 export async function decryptTargetField(sessionSecret: string, targetId: string, field: TargetField, sealed: string): Promise<string | null> {
-  const [version, ivB64, ctB64] = sealed.split(".");
+  const parts = sealed.split(".");
+  if (parts.length !== 3) return null;
+  const [version, ivB64, ctB64] = parts;
   const iv = ivB64 ? base64UrlToBytes(ivB64) : null;
   const ct = ctB64 ? base64UrlToBytes(ctB64) : null;
   if (version !== "v1" || !iv || iv.length !== 12 || !ct) return null;

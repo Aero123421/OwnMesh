@@ -148,7 +148,7 @@ export const MCP_V2_TOOLS: readonly V2Tool[] = [
   {
     name: "ownmesh_session_control",
     description: "Open, attach, write to, resize, replay, list, or close terminal sessions on a device." + TAINT_NOTE,
-    inputSchema: schema({ ...selector("action", ["list", "show", "replay", "open", "attach", "write", "resize", "claim", "renew", "detach", "give", "close", "terminate"], "Session action"), ...device, ...workspace, session_id: s("Session id"), program: s("open: program"), args: { type: "array", items: { type: "string" }, description: "open: arguments" }, title: s("open: title"), data: s("write: input"), cols: n("resize: columns"), rows: n("resize: rows"), lease_id: s("Controller lease"), controller_epoch: n("Controller epoch"), input_seq: n("write: sequence"), resize_seq: n("resize: sequence"), from_seq: n("replay: start sequence"), to: s("give: target"), ttl_secs: n("renew: lease seconds"), ...idem }, ["device_id", "action"]),
+    inputSchema: schema({ ...selector("action", ["list", "show", "replay", "open", "attach", "write", "resize", "claim", "renew", "detach", "give", "close", "terminate"], "Session action"), ...device, ...workspace, session_id: s("Session id"), role: { type: "string", enum: ["observer", "controller"], description: "attach: role" }, program: s("open: program"), args: { type: "array", items: { type: "string" }, description: "open: arguments" }, title: s("open: title"), data: s("write: input"), cols: n("resize: columns"), rows: n("resize: rows"), lease_id: s("Controller lease"), controller_epoch: n("Controller epoch"), input_seq: n("write: sequence"), resize_seq: n("resize: sequence"), from_seq: n("replay: start sequence"), to: s("give: target"), ttl_secs: n("renew: lease seconds"), ...idem }, ["device_id", "action"]),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true, idempotentHint: false },
     selector: {
       key: "action",
@@ -156,30 +156,31 @@ export const MCP_V2_TOOLS: readonly V2Tool[] = [
         list: { legacy: "ownmesh_session_list" },
         show: { legacy: "ownmesh_session_show" },
         replay: { legacy: "ownmesh_session_replay", untrusted: true },
+        // INV-3: every session-changing action is refused once tainted.
         open: { legacy: "ownmesh_session_open", taintGated: true },
-        attach: { legacy: "ownmesh_session_attach" },
+        attach: { legacy: "ownmesh_session_attach", taintGated: true },
         write: { legacy: "ownmesh_session_write", taintGated: true },
-        resize: { legacy: "ownmesh_session_resize" },
-        claim: { legacy: "ownmesh_session_claim" },
-        renew: { legacy: "ownmesh_session_renew" },
-        detach: { legacy: "ownmesh_session_detach" },
+        resize: { legacy: "ownmesh_session_resize", taintGated: true },
+        claim: { legacy: "ownmesh_session_claim", taintGated: true },
+        renew: { legacy: "ownmesh_session_renew", taintGated: true },
+        detach: { legacy: "ownmesh_session_detach", taintGated: true },
         give: { legacy: "ownmesh_session_give", taintGated: true },
-        close: { legacy: "ownmesh_session_close" },
-        terminate: { legacy: "ownmesh_session_terminate" },
+        close: { legacy: "ownmesh_session_close", taintGated: true },
+        terminate: { legacy: "ownmesh_session_terminate", taintGated: true },
       },
     },
   },
   {
     name: "ownmesh_copy",
-    description: "Plan, send, or cancel a device-to-device file copy. Only metadata passes through MCP. send moves data across devices and always needs fresh human approval; until the approval hold flow ships it returns fresh_approval_required.",
+    description: "Plan, send, or cancel a device-to-device file copy. Only metadata passes through MCP. send moves data across devices and always needs fresh human approval; until the approval hold flow ships it returns fresh_approval_required." + TAINT_NOTE,
     inputSchema: schema({ ...selector("action", ["plan", "send", "cancel"], "Copy action"), source_device_id: s("plan: source device"), destination_device_id: s("plan: destination device"), source_workspace_id: s("plan: source workspace"), destination_workspace_id: s("plan: destination workspace"), source_path: s("plan: source path"), destination_path: s("plan: destination path"), ttl_seconds: n("plan: lifetime"), overwrite_expected_sha256: s("plan: expected destination SHA-256"), transfer_id: s("send/cancel: transfer id"), ...idem }, ["action", "idempotency_key"]),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true, idempotentHint: true },
     selector: {
       key: "action",
       routes: {
-        plan: { legacy: "ownmesh_transfer_plan" },
-        send: { legacy: "ownmesh_transfer_send", exfil: true },
-        cancel: { legacy: "ownmesh_transfer_cancel" },
+        plan: { legacy: "ownmesh_transfer_plan", taintGated: true },
+        send: { legacy: "ownmesh_transfer_send", exfil: true, taintGated: true },
+        cancel: { legacy: "ownmesh_transfer_cancel", taintGated: true },
       },
     },
   },
@@ -220,7 +221,7 @@ export const MCP_V2_ADMIN_TOOL: V2Tool = {
   description: "Administer a device: policy presets and rules, standing grants, daemon unlock, token revocation, approval bridge, and workspace registration. Requires the ownmesh.admin scope." + TAINT_NOTE,
   inputSchema: schema({
     ...selector("action", ["policy_preset", "policy_rule_add", "policy_rule_remove", "grants_mint", "grants_revoke", "daemon_unlock", "token_revoke", "request_approval", "workspace_add", "workspace_update", "workspace_remove"], "Admin action"),
-    ...device, name: s("policy_preset: preset"), id: s("Rule, grant, or workspace id"), rule_decision: s("Rule decision"), capability: s("Rule capability"), priority: n("Rule priority"), path_prefix: s("Rule path prefix"), program_equals: s("Rule program"), description: s("Rule description"), tools: { type: "array", items: { type: "string" }, description: "grants_mint: tools" }, ttl_seconds: n("grants_mint: lifetime"), max_uses: n("grants_mint: uses"), workspace_id: s("grants_mint: workspace"), target_principal: s("token_revoke: principal"), approval_id: s("request_approval: id"), requested_decision: s("request_approval: decision"), path: s("workspace: path"), label: s("workspace: label"), ...idem,
+    ...device, name: s("policy_preset: preset"), id: s("Rule, grant, or workspace id"), rule_decision: s("Rule decision"), capability: s("Rule capability"), priority: n("Rule priority"), path_prefix: s("Rule path prefix"), program_equals: s("Rule program"), description: s("Rule description"), tools: { type: "array", items: { type: "string" }, description: "grants_mint: tools" }, ttl_seconds: n("grants_mint: lifetime"), max_uses: n("grants_mint: uses"), workspace_id: s("grants_mint: workspace"), target_principal: s("token_revoke: principal"), approval_id: s("request_approval: id"), requested_decision: s("request_approval: decision"), temporary_grant: { type: "boolean", description: "request_approval: grant a temporary allow" }, grant_seconds: n("request_approval: grant lifetime"), delegate_remote_mcp: { type: "boolean", description: "policy_preset: delegate approvals to remote MCP" }, when_elevated: { type: "boolean", description: "Rule: match elevated requests" }, when_kind: s("Rule: match request kind"), path: s("workspace: path"), label: s("workspace: label"), ...idem,
   }, ["device_id", "action", "idempotency_key"]),
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false, idempotentHint: false },
   requiredScope: "ownmesh.admin",
@@ -254,6 +255,12 @@ export function resolveV2Route(tool: V2Tool, args: Record<string, unknown>): { s
   const value = raw === undefined ? Object.keys(routes)[0]! : raw;
   if (typeof value !== "string" || !Object.hasOwn(routes, value)) return null;
   return { selector: value, route: routes[value]! };
+}
+
+/** v2 argument names outside the tool's inputSchema (`additionalProperties: false`). */
+export function unknownV2Arguments(tool: V2Tool, args: Record<string, unknown>): string[] {
+  const properties = (tool.inputSchema.properties ?? {}) as Record<string, unknown>;
+  return Object.keys(args).filter((key) => !Object.hasOwn(properties, key));
 }
 
 /** Legacy arguments: drop the selector, apply renames; legacy sanitization still runs. */

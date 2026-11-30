@@ -121,7 +121,9 @@ export async function dispatchToTarget(
   const startedAt = now();
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= startedAt) return "expired";
   // Pre-dispatch guard (re-resolves custom hosts; pinned hosts are static).
-  const verdict = await guardWebhookUrl(target.record.adapter, target.url, deps.resolver ?? cloudflareDohResolver(fetcher));
+  const resolver = deps.resolver ?? cloudflareDohResolver(fetcher);
+  const guard = () => guardWebhookUrl(target.record.adapter, target.url, resolver);
+  const verdict = await guard();
   if (!verdict.ok) return "rejected";
   let request;
   try {
@@ -137,6 +139,9 @@ export async function dispatchToTarget(
     if (delay === null) return failures >= WEBHOOK_RETRY_SCHEDULE_MS.length ? "dead_letter" : "expired";
     if (now() - startedAt + delay > budgetMs) return "abandoned";
     await sleep(delay);
+    // Re-resolve before every retry: DNS may have been rebound to a private
+    // address since the previous attempt.
+    if (!(await guard()).ok) return "rejected";
   }
 }
 

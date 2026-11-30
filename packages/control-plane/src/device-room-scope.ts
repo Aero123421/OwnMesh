@@ -23,30 +23,42 @@ type ActionSpec = {
   sideEffect: boolean;
   /** MCP tool whose inputSchema is the argument allowlist. */
   tool: string;
+  /**
+   * How the action is E4 custody-checked (mirrors `WORKSPACE_SCOPED_TOOL_NAMES`
+   * in mcp.ts): `workspace_id` names the workspace, `id` names the inspected
+   * workspace record (workspace.show). Absent → not workspace-scoped.
+   */
+  workspaceKey?: "workspace_id" | "id";
 };
 
-function spec(capability: string, scope: Scope, sideEffect: boolean, tool: string): ActionSpec {
-  return { capability, scope, sideEffect, tool };
+function spec(
+  capability: string,
+  scope: Scope,
+  sideEffect: boolean,
+  tool: string,
+  workspaceKey?: ActionSpec["workspaceKey"],
+): ActionSpec {
+  return { capability, scope, sideEffect, tool, ...(workspaceKey ? { workspaceKey } : {}) };
 }
 
 /** Every action a DeviceRoom client frame may name. Anything else is denied. */
 export const DEVICE_ACTIONS: Readonly<Record<string, ActionSpec>> = {
-  "fs.list": spec("filesystem.read", "ownmesh.read", false, "ownmesh_fs_list"),
-  "fs.stat": spec("filesystem.read", "ownmesh.read", false, "ownmesh_fs_stat"),
-  "fs.read": spec("filesystem.read", "ownmesh.read", false, "ownmesh_fs_read"),
-  "fs.write": spec("filesystem.write", "ownmesh.write", true, "ownmesh_fs_write"),
-  "fs.delete": spec("filesystem.write", "ownmesh.write", true, "ownmesh_fs_delete"),
-  "fs.patch": spec("filesystem.write", "ownmesh.write", true, "ownmesh_fs_patch"),
-  "system.diagnose": spec("system.diagnose", "ownmesh.read", false, "ownmesh_system_diagnose"),
-  "git.status": spec("git.status", "ownmesh.read", false, "ownmesh_git_status"),
-  "git.diff": spec("git.diff", "ownmesh.read", false, "ownmesh_git_diff"),
+  "fs.list": spec("filesystem.read", "ownmesh.read", false, "ownmesh_fs_list", "workspace_id"),
+  "fs.stat": spec("filesystem.read", "ownmesh.read", false, "ownmesh_fs_stat", "workspace_id"),
+  "fs.read": spec("filesystem.read", "ownmesh.read", false, "ownmesh_fs_read", "workspace_id"),
+  "fs.write": spec("filesystem.write", "ownmesh.write", true, "ownmesh_fs_write", "workspace_id"),
+  "fs.delete": spec("filesystem.write", "ownmesh.write", true, "ownmesh_fs_delete", "workspace_id"),
+  "fs.patch": spec("filesystem.write", "ownmesh.write", true, "ownmesh_fs_patch", "workspace_id"),
+  "system.diagnose": spec("system.diagnose", "ownmesh.read", false, "ownmesh_system_diagnose", "workspace_id"),
+  "git.status": spec("git.status", "ownmesh.read", false, "ownmesh_git_status", "workspace_id"),
+  "git.diff": spec("git.diff", "ownmesh.read", false, "ownmesh_git_diff", "workspace_id"),
   "workspace.list": spec("workspace.list", "ownmesh.read", false, "ownmesh_workspace_list"),
-  "workspace.show": spec("workspace.list", "ownmesh.read", false, "ownmesh_workspace_show"),
+  "workspace.show": spec("workspace.list", "ownmesh.read", false, "ownmesh_workspace_show", "id"),
   "workspace.add": spec("workspace.add", "ownmesh.write", true, "ownmesh_workspace_add"),
   "workspace.update": spec("workspace.update", "ownmesh.write", true, "ownmesh_workspace_update"),
   "workspace.remove": spec("workspace.remove", "ownmesh.write", true, "ownmesh_workspace_remove"),
-  "command.run": spec("command.run", "ownmesh.exec", true, "ownmesh_command_run"),
-  "command.shell": spec("command.run", "ownmesh.exec", true, "ownmesh_command_shell"),
+  "command.run": spec("command.run", "ownmesh.exec", true, "ownmesh_command_run", "workspace_id"),
+  "command.shell": spec("command.run", "ownmesh.exec", true, "ownmesh_command_shell", "workspace_id"),
   cancel: spec("operation.cancel", "ownmesh.exec", true, "ownmesh_cancel_operation"),
   "session.list": spec("session.list", "ownmesh.session", false, "ownmesh_session_list"),
   "session.show": spec("session.show", "ownmesh.session", false, "ownmesh_session_show"),
@@ -104,9 +116,14 @@ export type ClientOperation = {
   capability: string;
   /** ownmesh.operation/1.0 payload with every client authority field removed. */
   payload: Record<string, unknown>;
-  /** Workspace the DeviceRoom must custody-check (E4) before dispatch. */
-  workspace_id?: string;
+  /**
+   * Workspace the DeviceRoom must custody-check (E4) before dispatch. `visible`
+   * mirrors the /mcp gate for workspace.show; everything else must be operable.
+   */
+  workspace?: ClientWorkspaceGate;
 };
+
+export type ClientWorkspaceGate = { id: string; gate: "visible" | "operable" };
 
 function reject(
   error: ClientOperationRejection["error"],
@@ -154,9 +171,18 @@ export function buildClientOperation(
       "side-effect operations must be requested through /mcp",
     );
   }
-  const workspaceRaw = contract ? raw.workspace_id : rawArgs.workspace_id;
+  // E4: a workspace-scoped read must name its workspace explicitly. The client
+  // socket has no Full Access (`workspace_id: null`) path, so an omitted id
+  // fails closed instead of skipping the DeviceRoom custody gate.
+  const workspaceRaw = actionSpec.workspaceKey === "id"
+    ? rawArgs.id
+    : contract ? raw.workspace_id : rawArgs.workspace_id;
   if (workspaceRaw !== undefined && (typeof workspaceRaw !== "string" || workspaceRaw.trim() === "")) {
     return reject("invalid_workspace_id", "OWNMESH_E_WORKSPACE_ID_INVALID", "workspace_id must be a non-empty string");
+  }
+  const workspaceId = typeof workspaceRaw === "string" ? workspaceRaw.trim() : undefined;
+  if (actionSpec.workspaceKey && workspaceId === undefined) {
+    return reject("invalid_workspace_id", "OWNMESH_E_WORKSPACE_ID_REQUIRED", `${actionSpec.workspaceKey} is required`);
   }
   // The payload is rebuilt from scratch and arguments pass the tool's schema
   // allowlist, so client E3 authority (authorization, payload_hash, policy
@@ -170,14 +196,20 @@ export function buildClientOperation(
     operation_id: operationId,
     capability: actionSpec.capability,
     idempotency_key: operationId,
-    arguments: { action, ...sanitizeMcpArgs(argsInput, actionSpec.tool) },
+    arguments: {
+      action,
+      ...sanitizeMcpArgs(argsInput, actionSpec.tool),
+      ...(actionSpec.workspaceKey === "id" ? { id: workspaceId } : {}),
+    },
   };
-  if (typeof workspaceRaw === "string") payload.workspace_id = workspaceRaw;
+  if (workspaceId !== undefined && actionSpec.workspaceKey !== "id") payload.workspace_id = workspaceId;
   return {
     ok: true,
     action,
     capability: actionSpec.capability,
     payload,
-    ...(typeof workspaceRaw === "string" ? { workspace_id: workspaceRaw } : {}),
+    ...(workspaceId !== undefined
+      ? { workspace: { id: workspaceId, gate: actionSpec.workspaceKey === "id" ? "visible" : "operable" } }
+      : {}),
   };
 }

@@ -55,7 +55,7 @@ import {
 import { parseTransferPreflightResult, type TransferServerBinding } from "./transfer-orchestrator.ts";
 import { type PushEnv } from "./web-push.ts";
 import { notifyApprovalRequired } from "./notification-dispatcher.ts";
-import { buildClientOperation, legacyAction, legacyCapability } from "./device-room-scope.ts";
+import { buildClientOperation, legacyAction, legacyCapability, type ClientWorkspaceGate } from "./device-room-scope.ts";
 import { CompletionWaiters } from "./device-room-waiters.ts";
 
 export const PROTOCOL = "ownmesh.device/1.0";
@@ -331,7 +331,7 @@ export type HandleMessageResult = {
    */
   deferred_dispatch?: DeferredDispatch;
   /** #318 E4: client workspace the DO must custody-check before dispatch. */
-  client_workspace_id?: string;
+  client_workspace?: ClientWorkspaceGate;
   /** #372: older ready agent sessions the DO must close with 4001 superseded. */
   superseded_agent_sessions?: string[];
   /** Pending entries dropped for TTL/expiry — DO must mark matching MCP ops failed. */
@@ -1311,7 +1311,7 @@ export class DeviceRoomRouter {
             pending_key: pendingKey,
             client_session_id: sessionId,
           },
-          ...(client.workspace_id ? { client_workspace_id: client.workspace_id } : {}),
+          ...(client.workspace ? { client_workspace: client.workspace } : {}),
         };
       }
       case "operation.result":
@@ -2322,13 +2322,13 @@ export class DeviceRoom {
       return json({ error: "bad_json" }, { status: 400 });
     }
     const correlationId = typeof body?.correlation_id === "string" ? body.correlation_id : "";
-    if (!correlationId || correlationId !== ctx.claims.correlation_id || typeof body.wait_ms !== "number") {
+    if (!correlationId || correlationId !== ctx.claims.correlation_id || !Number.isFinite(body.wait_ms)) {
       return json({ error: "binding_mismatch" }, { status: 403 });
     }
     // The reply is completion timing only (no result data); replay is read-only.
     const pending = this.router.pending.get(correlationId);
     const own = (): boolean => pending !== undefined && this.router.pending.get(correlationId) === pending;
-    const outcome = await this.completionWaiters.wait(correlationId, body.wait_ms, own);
+    const outcome = await this.completionWaiters.wait(correlationId, body.wait_ms as number, own);
     return json({ outcome });
   }
 
@@ -2349,11 +2349,14 @@ export class DeviceRoom {
   }
 
   /** #318 E4 gate for a client-named workspace; returns a denial cause or null. */
-  private async clientWorkspaceDenied(sessionId: string, workspaceId: string): Promise<string | null> {
+  private async clientWorkspaceDenied(sessionId: string, workspace: ClientWorkspaceGate): Promise<string | null> {
     const att = this.router.sessions.get(sessionId);
     if (!att?.principal_id || !att.tenant_id || !this.env.DB) return "workspace custody unavailable";
     try {
-      const gate = await createStore(this.env).assertWorkspaceOperableForMcp(workspaceId, this.deviceId, att.principal_id, att.tenant_id);
+      const store = createStore(this.env);
+      const gate = workspace.gate === "visible"
+        ? await store.assertWorkspaceVisibleForMcp(workspace.id, this.deviceId, att.principal_id, att.tenant_id)
+        : await store.assertWorkspaceOperableForMcp(workspace.id, this.deviceId, att.principal_id, att.tenant_id);
       return gate.ok ? null : `workspace_not_available:${gate.cause}`;
     } catch {
       return "workspace custody unavailable";
@@ -3403,8 +3406,8 @@ export class DeviceRoom {
     }
 
     // #318 E4: a client workspace must pass the same custody gate as /mcp.
-    if (result.ok && result.deferred_dispatch && result.client_workspace_id) {
-      const denied = await this.clientWorkspaceDenied(sessionId, result.client_workspace_id);
+    if (result.ok && result.deferred_dispatch && result.client_workspace) {
+      const denied = await this.clientWorkspaceDenied(sessionId, result.client_workspace);
       if (denied) {
         this.router.rollbackDeferredDispatch(result.deferred_dispatch);
         this.router.sendError(sessionId, "OWNMESH_E_WORKSPACE_NOT_AVAILABLE", denied, result.deferred_dispatch.pending_key);

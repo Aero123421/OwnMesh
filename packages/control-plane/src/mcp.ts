@@ -2767,7 +2767,8 @@ async function waitForAuthoritativeCompletion(
   for (let attempt = settled ? MCP_WAIT_MAX_STORE_READS - 1 : 0; attempt < MCP_WAIT_MAX_STORE_READS; attempt += 1) {
     if (!SYNC_WAIT_NON_TERMINAL.has(current.status)) break;
     const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
+    // A settled wake still gets its one authoritative read past the deadline.
+    if (remaining <= 0 && !settled) break;
     const exponential = MCP_WAIT_RETRY_BASE_MS * MCP_WAIT_RETRY_FACTOR ** attempt;
     // Reserve the final attempt for the authoritative deadline snapshot.
     const delayMs = settled ? 0 : attempt === MCP_WAIT_MAX_STORE_READS - 1
@@ -3051,7 +3052,7 @@ function mcpProtectedResourceMetadataUrl(issuer: string): string | null {
   }
 }
 
-function mcpBearerChallenge(issuer: string, error?: "invalid_token" | "insufficient_scope", scope?: string): string {
+export function mcpBearerChallenge(issuer: string, error?: "invalid_token" | "insufficient_scope", scope?: string): string {
   const parts = ['Bearer realm="ownmesh"'];
   if (error) parts.push(`error="${error}"`);
   if (scope) {

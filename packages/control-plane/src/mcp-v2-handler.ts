@@ -2,7 +2,8 @@
  * `/mcp/v2`: compact catalog adapter over the legacy MCP core (#365/#368).
  *
  * v2 answers discovery (GET, initialize, tools/list) itself. For `tools/call`
- * it applies the v2-only gates (selector validation, `ownmesh.admin` scope,
+ * it first requires a bearer (else the legacy 401 challenge), then applies the
+ * v2-only gates (`ownmesh.admin` scope, schema allowlist, selector validation,
  * INV-4 exfiltration, INV-3 taint), translates the call to one legacy tool,
  * and delegates to `handleMcp`, so authentication, RFC 8707 audience binding,
  * policy, E3/E4, idempotency, approvals, and audit run in one place. Results
@@ -10,13 +11,14 @@
  * and validation failures inside a call become recoverable `isError` results
  * (INV-8).
  */
-import { handleMcp, type McpHandleOptions, type OperationRouter } from "./mcp.ts";
+import { handleMcp, mcpBearerChallenge, type McpHandleOptions, type OperationRouter } from "./mcp.ts";
 import {
   findV2Tool,
   legacyArguments,
   MCP_V2_TOOLS,
   mcpV2ToolList,
   resolveV2Route,
+  unknownV2Arguments,
   type V2Route,
   type V2Tool,
 } from "./mcp-v2-catalog.ts";
@@ -105,14 +107,39 @@ async function callTool(
   access: TokenRecord | null,
 ): Promise<Response> {
   const id = body.id ?? null;
+  // Authentication (and its OAuth 401 challenge) is owned by the legacy core and
+  // runs before anything about the catalog (tool names, schemas) is revealed.
+  if (!access) return delegate(req, url, { ...body, method: "tools/call" }, store, router, opts);
   const name = typeof body.params?.name === "string" ? body.params.name : "";
   const tool = findV2Tool(name);
   if (!tool) return rpcError(id, -32602, `Unknown tool: ${name.slice(0, 64)}`, { tools: [...MCP_V2_TOOLS.map((t) => t.name), "ownmesh_admin"] });
+  if (tool.requiredScope && !requireScope(access.scope, tool.requiredScope)) {
+    return json(
+      { jsonrpc: "2.0", id, error: { code: -32003, message: "insufficient_scope", data: { required_scope: tool.requiredScope } } },
+      {
+        status: 403,
+        noStore: true,
+        headers: { "www-authenticate": mcpBearerChallenge(opts.issuer || url.origin, "insufficient_scope", tool.requiredScope) },
+      },
+    );
+  }
   const rawArgs = body.params?.arguments ?? {};
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
     return rpc(id, recoverableToolError("invalid_arguments", { reason: "arguments must be an object", retryable: false, next_action: "fix_arguments", field: "arguments" }));
   }
   const args = rawArgs as Record<string, unknown>;
+  // INV-8 + additionalProperties:false: unknown keys (e.g. elevated, async)
+  // never reach the legacy core, the taint tracker, or the device.
+  const unknown = unknownV2Arguments(tool, args);
+  if (unknown.length > 0) {
+    const named = unknown.filter((key) => /^[A-Za-z0-9_]{1,64}$/.test(key)).slice(0, 8);
+    return rpc(id, recoverableToolError("invalid_argument", {
+      field: named[0] ?? "arguments",
+      reason: named.length > 0 ? `unknown argument(s): ${named.join(", ")}` : "unknown argument",
+      retryable: false,
+      next_action: "fix_arguments",
+    }));
+  }
   const resolved = resolveV2Route(tool, args);
   if (!resolved) {
     return rpc(id, recoverableToolError("invalid_argument", {
@@ -121,14 +148,6 @@ async function callTool(
       retryable: false,
       next_action: "fix_arguments",
     }));
-  }
-  // Authentication (and its OAuth challenge) is owned by the legacy core.
-  if (!access) return delegate(req, url, { ...body, method: "tools/call" }, store, router, opts);
-  if (tool.requiredScope && !requireScope(access.scope, tool.requiredScope)) {
-    return json(
-      { jsonrpc: "2.0", id, error: { code: -32003, message: "insufficient_scope", data: { required_scope: tool.requiredScope } } },
-      { status: 403, headers: { "www-authenticate": `Bearer error="insufficient_scope", scope="${tool.requiredScope}"` } },
-    );
   }
   const gate = await securityGate(tool, resolved.route, req, store, access);
   if (gate) return rpc(id, gate);

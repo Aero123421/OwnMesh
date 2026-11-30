@@ -222,7 +222,7 @@ test("exportState/importState restores lastSeq, seenMessageIds, pending across h
   const corr = randomId("op_");
   await room.send(
     client,
-    envFor(client, "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/" }, corr),
+    envFor(client, "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/", workspace_id: "ws_default" }, corr),
   );
   assert.equal(room.router.pending.has(corr), true);
   assert.equal(room.router.ingressGuards.get(agent)!.lastSeq, 7);
@@ -423,7 +423,7 @@ test("operation.request rejects when pending hard cap reached", async () => {
   }
   const denied = await room.send(
     client,
-    envFor(client, "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/" }, randomId("op_")),
+    envFor(client, "operation.request", deviceId, { op: "ownmesh_fs_list", path: "/", workspace_id: "ws_default" }, randomId("op_")),
   );
   assert.equal(denied.ok, false);
   assert.equal(denied.error, "pending_limit");

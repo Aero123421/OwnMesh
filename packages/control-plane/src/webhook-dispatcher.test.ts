@@ -104,6 +104,10 @@ test("SSRF: vendor adapters are pinned to their HTTPS host and path", () => {
   assert.equal(!mismatch.ok && mismatch.reason, "adapter_host_mismatch");
   const path = checkWebhookUrl("discord", "https://discord.com/oauth2/authorize");
   assert.equal(!path.ok && path.reason, "adapter_path_mismatch");
+  for (const suffix of ["/1/messages.json/extra", "/1/messages.jsonx", "/1/messages.json.evil"]) {
+    const pushover = checkWebhookUrl("pushover", `https://api.pushover.net${suffix}`);
+    assert.equal(!pushover.ok && pushover.reason, "adapter_path_mismatch", suffix);
+  }
 });
 
 test("SSRF: private, CGNAT, metadata, ULA, link-local, and IPv4-mapped addresses are forbidden", () => {
@@ -112,10 +116,12 @@ test("SSRF: private, CGNAT, metadata, ULA, link-local, and IPv4-mapped addresses
     "127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "255.255.255.255",
     "::", "::1", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1",
     "::ffff:8.8.8.8", "0:0:0:0:0:ffff:a00:1", "64:ff9b::808:808", "2002:c000:0204::1", "2001:db8::1", "not-an-ip",
+    "100::1", "100::ffff:1", "::ffff:0:127.0.0.1", "::ffff:0:8.8.8.8", "fec0::1", "feff::1",
+    "1:2:3:4:5:6:7:1.2.3.4", "2606:4700:4700:0:0:0:0:1.1.1.1",
   ]) {
     assert.equal(isForbiddenIp(ip), true, ip);
   }
-  for (const ip of ["8.8.8.8", "1.1.1.1", "93.184.216.34", "100.128.0.1", "2606:4700:4700::1111", "2a00:1450:4001::200e"]) {
+  for (const ip of ["8.8.8.8", "1.1.1.1", "93.184.216.34", "100.128.0.1", "2606:4700:4700::1111", "2a00:1450:4001::200e", "100:1::1", "2606:4700:4700:0:0:0:101:101"]) {
     assert.equal(isForbiddenIp(ip), false, ip);
   }
 });
@@ -146,12 +152,39 @@ test("SSRF: Cloudflare DoH resolver parses answers, treats NXDOMAIN as empty, an
     seen.push(init);
     return new Response(JSON.stringify(body), { status });
   };
-  const ok = cloudflareDohResolver(answer({ Status: 0, Answer: [{ type: 5, data: "alias.example.", TTL: 30 }, { type: 1, data: "93.184.216.34", TTL: 120 }] }));
+  const ok = cloudflareDohResolver(answer({ Status: 0, Answer: [{ type: 5, data: "alias.example.", TTL: 300 }, { type: 1, data: "93.184.216.34", TTL: 120 }] }));
   assert.deepEqual(await ok("hooks.example.com", "A"), [{ address: "93.184.216.34", ttl: 120 }]);
   assert.equal(seen[0]?.redirect, "manual");
   assert.deepEqual(await cloudflareDohResolver(answer({ Status: 3 }))("nx.example.com", "A"), []);
   await assert.rejects(cloudflareDohResolver(answer({ Status: 2 }))("x.example.com", "A"));
   await assert.rejects(cloudflareDohResolver(answer({}, 502))("x.example.com", "A"));
+});
+
+test("SSRF: DoH fails closed on truncated answers and on any low-TTL CNAME in the chain", async () => {
+  const doh = (body: unknown) => cloudflareDohResolver(async () => new Response(JSON.stringify(body)));
+  const address = { type: 1, data: "93.184.216.34", TTL: 300 };
+  const truncated = doh({ Status: 0, TC: true, Answer: [address] });
+  await assert.rejects(truncated("hooks.example.com", "A"), /doh_truncated/);
+  const truncatedVerdict = await guardWebhookUrl("generic", "https://hooks.example.com/x", truncated);
+  assert.equal(!truncatedVerdict.ok && truncatedVerdict.reason, "dns_unavailable");
+
+  for (const cnames of [
+    [{ type: 5, data: "a.example.", TTL: 5 }],
+    [{ type: 5, data: "a.example.", TTL: 300 }, { type: 5, data: "b.example.", TTL: 59 }],
+    [{ type: 5, data: "a.example.", TTL: 300 }, { type: 5, data: "b.example." }],
+  ]) {
+    const resolver = doh({ Status: 0, Answer: [...cnames, address] });
+    const verdict = await guardWebhookUrl("generic", "https://hooks.example.com/x", resolver);
+    assert.equal(!verdict.ok && verdict.reason, "dns_ttl_too_low", JSON.stringify(cnames));
+  }
+  // A clean A answer cannot mask a low-TTL CNAME-only AAAA answer.
+  const split = cloudflareDohResolver(async (url) => new Response(JSON.stringify(url.includes("type=AAAA")
+    ? { Status: 0, Answer: [{ type: 5, data: "flip.example.", TTL: 5 }] }
+    : { Status: 0, Answer: [address] })));
+  const splitVerdict = await guardWebhookUrl("generic", "https://hooks.example.com/x", split);
+  assert.equal(!splitVerdict.ok && splitVerdict.reason, "dns_ttl_too_low");
+  const stable = doh({ Status: 0, Answer: [{ type: 5, data: "a.example.", TTL: 60 }, address] });
+  assert.equal((await guardWebhookUrl("generic", "https://hooks.example.com/x", stable)).ok, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -338,6 +371,33 @@ test("dispatch: a custom target resolving to a private address is never fetched"
   assert.equal(sent.calls.length, 0);
 });
 
+test("dispatch: every retry re-validates DNS, so a rebind to a private address stops delivery", async () => {
+  const c = clock();
+  const sent = scriptedFetch([503, 200]);
+  const answers = ["93.184.216.34", "10.0.0.7"];
+  const lookups: string[] = [];
+  const result = await dispatchToTarget(
+    { record: { adapter: "generic" } as NotificationTargetRecord, url: "https://rebind.example.com/x", secret: "s".repeat(32) },
+    notice(60_000, c.now()),
+    {
+      fetcher: sent.fetcher,
+      now: c.now,
+      sleep: c.sleep,
+      random: () => 0.5,
+      resolver: async (_h, t) => {
+        if (t !== "A") return [];
+        const address = lookups.length < 1 ? answers[0]! : answers[1]!;
+        lookups.push(address);
+        return [{ address, ttl: 300 }];
+      },
+    },
+  );
+  assert.equal(result, "rejected");
+  assert.equal(sent.calls.length, 1, "only the pre-rebind attempt was sent");
+  assert.deepEqual(c.sleeps, [5_000]);
+  assert.deepEqual(lookups, ["93.184.216.34", "10.0.0.7"], "DNS re-resolved after the retry sleep");
+});
+
 // ---------------------------------------------------------------------------
 // Encrypted storage + fan-out
 // ---------------------------------------------------------------------------
@@ -350,6 +410,9 @@ test("target fields are AES-GCM sealed and bound to their row and column", async
   assert.equal(await decryptTargetField(SECRET, "ntg_a", "secret", sealed), null, "column swap");
   assert.equal(await decryptTargetField("another-secret-value-0123456789abcd", "ntg_a", "url", sealed), null, "wrong key");
   assert.equal(await decryptTargetField(SECRET, "ntg_a", "url", `${sealed.slice(0, -2)}AA`), null, "tamper");
+  for (const extra of [`${sealed}.x`, `${sealed}.`, sealed.split(".").slice(0, 2).join(".")]) {
+    assert.equal(await decryptTargetField(SECRET, "ntg_a", "url", extra), null, `exactly three segments: ${extra.split(".").length}`);
+  }
 });
 
 const OWNER_ROW = "INSERT OR IGNORE INTO principals (id, tenant_id, kind, display_name, created_at) VALUES ('prin_owner', 'ten_default', 'human', 'Owner', '2030-01-01T00:00:00Z')";

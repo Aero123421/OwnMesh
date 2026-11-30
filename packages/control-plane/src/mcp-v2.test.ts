@@ -10,7 +10,7 @@ import { sqliteStore } from "./__tests__/owner-harness.ts";
 import { applyMcpOperationResult } from "./device-room.ts";
 import worker, { __setTestStore } from "./index.ts";
 import { handleMcp, MCP_TOOLS, type McpHandleOptions, type OperationRouter } from "./mcp.ts";
-import { findV2Tool, MCP_V2_ADMIN_TOOL, MCP_V2_TOOLS } from "./mcp-v2-catalog.ts";
+import { findV2Tool, MCP_V2_ADMIN_TOOL, MCP_V2_TOOLS, unknownV2Arguments } from "./mcp-v2-catalog.ts";
 import { handleMcpV2 } from "./mcp-v2-handler.ts";
 import {
   sanitizeOutputText,
@@ -153,6 +153,13 @@ test("admin: ownmesh.device alone neither lists nor calls ownmesh_admin; ownmesh
   const denied = await call(store, token, "ownmesh_admin", { action: "daemon_unlock", device_id: DEVICE, idempotency_key: "k1" });
   assert.equal(denied.status, 403);
   assert.equal((denied.body.error as { code: number }).code, -32003);
+  const raw = await handleMcpV2(v2("tools/call", { name: "ownmesh_admin", arguments: { action: "daemon_unlock", device_id: DEVICE, idempotency_key: "k2" } }, token), store, new URL("https://cp.test/mcp/v2"), undefined);
+  assert.equal(raw.status, 403);
+  assert.match(raw.headers.get("cache-control") ?? "", /no-store/);
+  const challenge = raw.headers.get("www-authenticate") ?? "";
+  assert.match(challenge, /error="insufficient_scope"/);
+  assert.match(challenge, /scope="ownmesh\.admin"/);
+  assert.match(challenge, /resource_metadata="https:\/\/cp\.test\/\.well-known\/oauth-protected-resource\/mcp"/);
 
   const admin = await setup("ownmesh.read ownmesh.device ownmesh.admin");
   const adminList = (await (await handleMcpV2(v2("tools/list", {}, admin.token), admin.store, new URL("https://cp.test/mcp/v2"), undefined)).json()) as { result: { tools: Array<{ name: string }> } };
@@ -200,6 +207,12 @@ test("auth: missing or invalid bearer gets the legacy OAuth challenge", async ()
   const anon = await handleMcpV2(v2("tools/call", { name: "ownmesh_inspect", arguments: {} }), store, new URL("https://cp.test/mcp/v2"), undefined);
   assert.equal(anon.status, 401);
   assert.match(anon.headers.get("www-authenticate") ?? "", /Bearer/);
+  for (const params of [{ name: "ownmesh_nope", arguments: {} }, { name: "ownmesh_admin", arguments: { action: "bogus" } }, { name: "ownmesh_fs_read", arguments: { mode: "bad" } }]) {
+    const response = await handleMcpV2(v2("tools/call", params), store, new URL("https://cp.test/mcp/v2"), undefined);
+    assert.equal(response.status, 401, params.name);
+    assert.match(response.headers.get("www-authenticate") ?? "", /resource_metadata=/, params.name);
+    assert.doesNotMatch(await response.text(), /ownmesh_(inspect|exec|admin|fs_)/, `${params.name}: no catalog leak`);
+  }
   const bad = await handleMcpV2(v2("tools/list", {}, "not-a-token"), store, new URL("https://cp.test/mcp/v2"), undefined);
   assert.equal(bad.status, 401);
 });
@@ -229,6 +242,20 @@ test("INV-1: device output is sanitized and spotlighted; completion wakes the wa
   assert.match(text, /日本 ✓/);
 });
 
+test("#359: a wake that settles after the deadline still returns the committed result", async () => {
+  const { store, token } = await setup();
+  const { router: base } = completingRouter(store, () => ({ content: "late" }));
+  const router: OperationRouter = {
+    ...base,
+    waitForCompletion: async (deviceId, correlationId, waitMs) => {
+      await new Promise((resolve) => setTimeout(resolve, waitMs + 40));
+      return base.waitForCompletion!(deviceId, correlationId, waitMs);
+    },
+  };
+  const read = await call(store, token, "ownmesh_fs_read", { device_id: DEVICE, workspace_id: null, path: "/late" }, { router, session: "mcp2_late", options: { waitForDeviceMs: 20 } });
+  assert.equal(structured(read.body).status, "completed", JSON.stringify(read.body));
+});
+
 test("INV-3: after an untrusted read, side effects in that session fail closed; other sessions are unaffected", async () => {
   const { store, token } = await setup();
   const { router, routed } = completingRouter(store, () => ({ content: "data" }));
@@ -249,6 +276,72 @@ test("INV-3: after an untrusted read, side effects in that session fail closed; 
   const fresh = await call(store, token, "ownmesh_fs_write", { device_id: DEVICE, workspace_id: null, path: "/x", content: "y", idempotency_key: "w2" }, { router, session: "mcp2_clean_session" });
   assert.notEqual(structured(fresh.body).error, "fresh_approval_required");
   assert.equal(routed.length, before + 1);
+});
+
+test("INV-3: every mutating session_control and copy route is refused once the session is tainted", async () => {
+  const { store, token } = await setup();
+  const { router, routed } = completingRouter(store, () => ({ content: "data" }));
+  const session = "mcp2_tainted_session_ops";
+  await call(store, token, "ownmesh_fs_read", { device_id: DEVICE, workspace_id: null, path: "/notes.txt" }, { router, session });
+  const before = routed.length;
+  const sessionArgs = { device_id: DEVICE, workspace_id: null, session_id: "ses_1", idempotency_key: "s1" };
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ...["open", "attach", "write", "resize", "claim", "renew", "detach", "give", "close", "terminate"]
+      .map((action): [string, Record<string, unknown>] => ["ownmesh_session_control", { ...sessionArgs, action }]),
+    ["ownmesh_copy", { action: "plan", source_device_id: DEVICE, destination_device_id: DEVICE, source_path: "/a", destination_path: "/b", idempotency_key: "c1" }],
+    ["ownmesh_copy", { action: "cancel", transfer_id: "tr_1", idempotency_key: "c2" }],
+  ];
+  for (const [name, args] of cases) {
+    const blocked = await call(store, token, name, args, { router, session });
+    const label = `${name}.${String(args.action)}`;
+    assert.equal(structured(blocked.body).error, "fresh_approval_required", label);
+    assert.equal(structured(blocked.body).reason, "session_read_untrusted_device_output", label);
+  }
+  assert.equal(routed.length, before, "no gated session or copy action reached the device");
+  for (const action of ["list", "show"]) {
+    const read = await call(store, token, "ownmesh_session_control", { device_id: DEVICE, action, session_id: "ses_1" }, { router, session });
+    assert.notEqual(structured(read.body).error, "fresh_approval_required", `session ${action} stays readable`);
+  }
+  const status = await call(store, token, "ownmesh_artifact", { action: "status", transfer_id: "tr_1" }, { router, session });
+  assert.notEqual(structured(status.body).error, "fresh_approval_required", "artifact status stays readable");
+  for (const tool of [findV2Tool("ownmesh_session_control")!, findV2Tool("ownmesh_copy")!]) {
+    for (const [selector, route] of Object.entries(tool.selector.routes)) {
+      const readOnly = selector === "list" || selector === "show" || selector === "replay";
+      assert.equal(route.taintGated === true, !readOnly, `${tool.name}.${selector}`);
+    }
+  }
+});
+
+test("INV-8: arguments outside the v2 schema are rejected before delegation, taint, or dispatch", async () => {
+  const { store, token } = await setup();
+  const { router, routed } = completingRouter(store, () => ({ content: "ok" }));
+  const exec = { device_id: DEVICE, workspace_id: null, program: "/bin/true", cwd: "/", idempotency_key: "x1" };
+  const operations = async () => (await store.listRecentMcpOperations({ tenantId: "ten_default", principalId: "prin_dev", limit: 100 })).length;
+  const before = await operations();
+  for (const extra of [{ elevated: true }, { async: true }, { include_diagnostics: true }, JSON.parse('{"__proto__":true}'), { constructor: 1 }, { toString: "x" }]) {
+    const session = `mcp2_clean_${Object.keys(extra)[0]}`;
+    const rejected = await call(store, token, "ownmesh_exec", { ...exec, ...extra }, { router, session });
+    assert.equal(rejected.status, 200);
+    assert.equal(rejected.body.result?.isError, true, JSON.stringify(extra));
+    assert.equal(structured(rejected.body).error, "invalid_argument", JSON.stringify(extra));
+    assert.equal(structured(rejected.body).next_action, "fix_arguments");
+  }
+  assert.equal(structured((await call(store, token, "ownmesh_exec", { ...exec, elevated: true }, { router })).body).field, "elevated");
+  assert.equal(routed.length, 0, "nothing was dispatched");
+  assert.equal(await operations(), before, "handleMcp never minted an operation");
+  // A rejected untrusted read must not taint the session either.
+  const session = "mcp2_reject_then_write";
+  await call(store, token, "ownmesh_fs_read", { device_id: DEVICE, workspace_id: null, path: "/x", async: true }, { router, session });
+  const write = await call(store, token, "ownmesh_fs_write", { device_id: DEVICE, workspace_id: null, path: "/x", content: "y", idempotency_key: "w9" }, { router, session });
+  assert.notEqual(structured(write.body).error, "fresh_approval_required");
+  // Positive control: the same exec without the extra key is delegated and routed.
+  const accepted = await call(store, token, "ownmesh_exec", { ...exec, idempotency_key: "x2" }, { router, session: "mcp2_clean_ok" });
+  assert.notEqual(structured(accepted.body).error, "invalid_argument");
+  assert.equal(routed.length, 2);
+  assert.ok((await operations()) > before, "the counter does observe a delegated call");
+  // Intended admin and session arguments are part of the allowlist.
+  assert.deepEqual(unknownV2Arguments(MCP_V2_ADMIN_TOOL, { temporary_grant: true, grant_seconds: 60, delegate_remote_mcp: false, when_elevated: true, when_kind: "shell" }), []);
+  assert.deepEqual(unknownV2Arguments(findV2Tool("ownmesh_session_control")!, { action: "attach", role: "observer" }), []);
 });
 
 test("INV-3: sessionless clients are scoped to their OAuth grant; taint survives a new isolate (D1)", async () => {

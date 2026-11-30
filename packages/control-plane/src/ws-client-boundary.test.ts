@@ -57,6 +57,7 @@ test("#318: client-forged authorization, payload_hash, and policy keys never rea
     payload_hash: "f".repeat(64),
     authorization: { bound_action: { operation_id: corr, device_id: "dev_strip_0001" } },
     force_allow: true,
+    workspace_id: "ws_strip",
     arguments: { action: "fs.read", path: "/etc/hosts", skip_approval: true, approved: true, smuggled: "x", max_bytes: 10_000_000 },
   }, corr));
   assert.equal(result.ok, true, result.error);
@@ -105,9 +106,48 @@ test("#318: unknown actions and capability/action spoofing fail closed", () => {
   assert.equal(!spoof.ok && spoof.error, "capability_mismatch");
   const emptyWorkspace = buildClientOperation({ op: "ownmesh_fs_list", path: "x", workspace_id: "" }, "op_d", FULL);
   assert.equal(!emptyWorkspace.ok && emptyWorkspace.error, "invalid_workspace_id");
-  const legacy = buildClientOperation({ op: "ownmesh_list_files", path: "/w" }, "op_e", "ownmesh.read");
+  const legacy = buildClientOperation({ op: "ownmesh_list_files", path: "/w", workspace_id: "ws_a" }, "op_e", "ownmesh.read");
   assert.ok(legacy.ok);
   assert.equal(legacy.capability, "filesystem.read");
+});
+
+test("#318 E4: workspace-scoped client reads require an explicit, trimmed workspace id", () => {
+  const scoped = ["fs.list", "fs.stat", "fs.read", "git.status", "git.diff", "system.diagnose"];
+  for (const action of scoped) {
+    assert.equal(DEVICE_ACTIONS[action]!.workspaceKey, "workspace_id", action);
+    for (const payload of [
+      { op: DEVICE_ACTIONS[action]!.tool, path: "a.txt" },
+      { operation_contract: "ownmesh.operation/1.0", arguments: { action, path: "a.txt" } },
+    ]) {
+      const built = buildClientOperation(payload, "op_req", FULL);
+      assert.equal(!built.ok && built.code, "OWNMESH_E_WORKSPACE_ID_REQUIRED", JSON.stringify(payload));
+    }
+    const blank = buildClientOperation({ op: DEVICE_ACTIONS[action]!.tool, path: "a.txt", workspace_id: "  " }, "op_blank", FULL);
+    assert.equal(!blank.ok && blank.code, "OWNMESH_E_WORKSPACE_ID_INVALID", action);
+  }
+  const padded = buildClientOperation({ op: "ownmesh_fs_read", path: "a.txt", workspace_id: "  ws_a \n" }, "op_pad", FULL);
+  assert.ok(padded.ok);
+  assert.equal(padded.payload.workspace_id, "ws_a");
+  assert.deepEqual(padded.workspace, { id: "ws_a", gate: "operable" });
+  const contract = buildClientOperation({
+    operation_contract: "ownmesh.operation/1.0", workspace_id: " ws_b ", arguments: { action: "git.status" },
+  }, "op_contract", FULL);
+  assert.ok(contract.ok);
+  assert.deepEqual(contract.workspace, { id: "ws_b", gate: "operable" });
+
+  assert.equal(DEVICE_ACTIONS["workspace.show"]!.workspaceKey, "id");
+  const showMissing = buildClientOperation({ op: "ownmesh_workspace_show" }, "op_show_0", FULL);
+  assert.equal(!showMissing.ok && showMissing.code, "OWNMESH_E_WORKSPACE_ID_REQUIRED");
+  const showBlank = buildClientOperation({ op: "ownmesh_workspace_show", id: " " }, "op_show_1", FULL);
+  assert.equal(!showBlank.ok && showBlank.code, "OWNMESH_E_WORKSPACE_ID_INVALID");
+  const show = buildClientOperation({ op: "ownmesh_workspace_show", id: " ws_other " }, "op_show_2", FULL);
+  assert.ok(show.ok);
+  assert.deepEqual(show.workspace, { id: "ws_other", gate: "visible" });
+  assert.equal((show.payload.arguments as { id?: string }).id, "ws_other");
+  assert.equal("workspace_id" in show.payload, false);
+  const list = buildClientOperation({ op: "ownmesh_workspace_list" }, "op_list", FULL);
+  assert.ok(list.ok);
+  assert.equal(list.workspace, undefined, "workspace.list is not workspace-scoped");
 });
 
 // ---------------------------------------------------------------------------
@@ -201,7 +241,7 @@ test("#338/#372: a critical frame revalidates credentials exactly once", async (
     calls += 1;
     return original(...args);
   };
-  await doRoom.webSocketMessage(client as unknown as WebSocket, JSON.stringify(envelope("cls_reval", "operation.request", "dev_reval_0001", { op: "ownmesh_fs_list", path: "/" }, "op_reval")));
+  await doRoom.webSocketMessage(client as unknown as WebSocket, JSON.stringify(envelope("cls_reval", "operation.request", "dev_reval_0001", { op: "ownmesh_workspace_list" }, "op_reval")));
   assert.equal(calls, 1);
   assert.equal(agent.sent.length, 1, "the read was routed");
 });
@@ -240,6 +280,58 @@ test("#318 E4: a client workspace must pass the /mcp custody gate before dispatc
     assert.equal(doRoom.router.pending.has(corr), false, sid);
   }
   assert.equal(agent.sent.length, 0, "nothing reached the Agent");
+});
+
+test("#318 E4: omitted workspace_id and unavailable workspace ids never reach the Agent", async () => {
+  const deviceId = "dev_custody_002";
+  const { doRoom, store, agentHash, clientHash } = await room(deviceId);
+  doRoom.deviceId = deviceId;
+  doRoom.router.deviceId = deviceId;
+  const now = new Date().toISOString();
+  const workspace = { tenant_id: DEFAULT_TENANT, device_id: deviceId, owner_principal_id: ROOM_PRINCIPAL, version: 1, active: true, created_at: now, updated_at: now };
+  await store.putWorkspace({ ...workspace, workspace_id: "ws_owner", local_generation: "wsg_00000000000000000000000000000002" });
+  // Reserved but not yet activated: visible to workspace.show, never operable.
+  await store.putWorkspace({ ...workspace, workspace_id: "ws_pending", active: false });
+  const agent = mockSocket(attachment("agent", deviceId, "ags_e4b", agentHash));
+  const client = mockSocket(attachment("client", deviceId, "cls_e4b", clientHash, { scope: FULL, principal_id: ROOM_PRINCIPAL, tenant_id: DEFAULT_TENANT }));
+  for (const socket of [agent, client]) attach(doRoom, socket);
+  let seq = 0;
+  const send = async (payload: Record<string, unknown>) => {
+    const corr = `op_e4b_${(seq += 1)}`;
+    const body = payload.operation_contract ? { ...payload, operation_id: corr } : payload;
+    client.sent.length = 0;
+    await doRoom.webSocketMessage(client as unknown as WebSocket, JSON.stringify(envelope("cls_e4b", "operation.request", deviceId, body, corr)));
+    const error = client.sent.map((raw) => JSON.parse(raw) as DeviceEnvelope).find((f) => f.type === "error");
+    return { corr, code: (error?.payload as { code?: string } | undefined)?.code };
+  };
+  for (const [payload, code] of [
+    [{ op: "ownmesh_fs_read", path: "a.txt" }, "OWNMESH_E_WORKSPACE_ID_REQUIRED"],
+    [{ op: "ownmesh_git_status" }, "OWNMESH_E_WORKSPACE_ID_REQUIRED"],
+    [{ operation_contract: "ownmesh.operation/1.0", arguments: { action: "fs.read", path: "a.txt" } }, "OWNMESH_E_WORKSPACE_ID_REQUIRED"],
+    [{ op: "ownmesh_workspace_show" }, "OWNMESH_E_WORKSPACE_ID_REQUIRED"],
+    [{ op: "ownmesh_workspace_show", id: "ws_other" }, "OWNMESH_E_WORKSPACE_NOT_AVAILABLE"],
+    [{ op: "ownmesh_workspace_show", id: " ws_other ", workspace_id: "ws_owner" }, "OWNMESH_E_WORKSPACE_NOT_AVAILABLE"],
+    [{ op: "ownmesh_fs_read", path: "a.txt", workspace_id: "ws_pending" }, "OWNMESH_E_WORKSPACE_NOT_AVAILABLE"],
+  ] as const) {
+    const { corr, code: actual } = await send(payload);
+    assert.equal(actual, code, JSON.stringify(payload));
+    assert.equal(doRoom.router.pending.has(corr), false, JSON.stringify(payload));
+  }
+  assert.equal(agent.sent.length, 0, "nothing reached the Agent");
+
+  // Positive controls: trimmed ids pass the same gates (show uses visibility).
+  for (const payload of [
+    { op: "ownmesh_fs_read", path: "a.txt", workspace_id: " ws_owner " },
+    { op: "ownmesh_workspace_show", id: " ws_pending " },
+  ]) {
+    const { corr, code } = await send(payload);
+    assert.equal(code, undefined, JSON.stringify(payload));
+    assert.equal(doRoom.router.pending.has(corr), true, JSON.stringify(payload));
+  }
+  const routed = agent.sent.map((raw) => (JSON.parse(raw) as DeviceEnvelope).payload);
+  assert.equal(routed.length, 2);
+  assert.equal(routed[0]!.workspace_id, "ws_owner");
+  assert.equal((routed[1]!.arguments as { id?: string }).id, "ws_pending");
 });
 
 test("#318: a client token bound (RFC 8707) to another audience cannot open the client socket", async () => {
@@ -339,4 +431,22 @@ test("#359: /wait rejects unsigned, mismatched, and unbound calls", async () => 
   assert.equal(mismatched.status, 403);
   const tampered = await doRoom.fetch(new Request(`https://device-room/wait?device_id=${deviceId}`, { method: "POST", headers, body: body.replace("10", "20") }));
   assert.equal(tampered.status, 403, "body hash binding");
+});
+
+test("#359: /wait refuses a non-finite wait_ms (JSON 1e999 → Infinity)", async () => {
+  const deviceId = "dev_waitinf_01";
+  const { doRoom } = await room(deviceId);
+  const signedWait = async (body: string) => {
+    const headers = await internalDoHeaders(ROOM_SECRET, {
+      op: "wait", device_id: deviceId, principal_id: ROOM_PRINCIPAL, tenant_id: DEFAULT_TENANT,
+      correlation_id: "op_inf", method: "POST", path: "/wait", body_sha256: await sha256Hex(body),
+    });
+    return doRoom.fetch(new Request(`https://device-room/wait?device_id=${deviceId}`, { method: "POST", headers, body }));
+  };
+  const infinite = await signedWait('{"correlation_id":"op_inf","wait_ms":1e999}');
+  assert.equal(infinite.status, 403);
+  assert.equal(((await infinite.json()) as { error?: string }).error, "binding_mismatch");
+  const finite = await signedWait('{"correlation_id":"op_inf","wait_ms":5}');
+  assert.equal(finite.status, 200, "a finite wait on the same binding is served");
+  assert.equal(((await finite.json()) as { outcome?: string }).outcome, "not_pending");
 });
