@@ -68,7 +68,7 @@ impl Widget for StatusBar<'_> {
             let x = area
                 .right()
                 .saturating_sub(u16::try_from(tail_width).unwrap_or(area.width));
-            buf.set_span(x, area.y, &self.tail, area.width);
+            buf.set_span(x, area.y, &self.tail, area.right().saturating_sub(x));
         }
     }
 }
@@ -113,6 +113,9 @@ impl KeyHintBar<'_> {
 
 impl Widget for KeyHintBar<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
         let width = usize::from(area.width);
         let mut right = self.right.clone();
         let notice_cols = self
@@ -141,8 +144,15 @@ impl Widget for KeyHintBar<'_> {
         };
         left_line.render(area, buf);
         if !right.is_empty() {
-            let x = area.right() - u16::try_from(right_cols).unwrap_or(area.width);
-            buf.set_line(x, area.y, &Line::from(self.spans(&right)), area.width);
+            let x = area
+                .right()
+                .saturating_sub(u16::try_from(right_cols).unwrap_or(area.width));
+            buf.set_line(
+                x,
+                area.y,
+                &Line::from(self.spans(&right)),
+                area.right().saturating_sub(x),
+            );
         }
     }
 }
@@ -215,5 +225,19 @@ mod tests {
             text.contains("Settings saved.") && !text.contains("open") && text.ends_with("q quit"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn zero_height_key_hint_bar_leaves_buffer_untouched() {
+        let theme = Theme::new(UiEnv::default());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 2));
+        KeyHintBar {
+            theme: &theme,
+            left: vec![("Enter", "open")],
+            right: vec![("q", "quit")],
+            notice: None,
+        }
+        .render(Rect::new(0, 0, 40, 0), &mut buf);
+        assert_eq!(row(&buf, 0).trim(), "");
     }
 }

@@ -113,7 +113,8 @@ pub fn layout(theme: &Theme, blocks: &[Block], width: usize) -> Vec<Row> {
                 selected,
                 hint,
             } => {
-                let room = width.saturating_sub(hint.as_ref().map_or(0, |h| h.width() + 2));
+                let room = width
+                    .saturating_sub(hint.as_ref().map_or(0, |h| display_width(&h.content) + 2));
                 rows.push(Row {
                     line: fit(line.clone(), room, theme.glyphs.ellipsis),
                     hint: hint.clone(),
@@ -226,8 +227,11 @@ pub fn window(len: usize, cursor: usize, height: usize) -> Range<usize> {
 /// selection tint and the field fill span the whole band; the selection bar
 /// sits in the left gutter.
 pub fn render_rows(buf: &mut Buffer, band: Rect, gutter: u16, rows: &[Row], theme: &Theme) {
+    if band.width == 0 || band.height == 0 {
+        return;
+    }
     let x = band.x + gutter.min(band.width);
-    let width = band.width.saturating_sub(gutter * 2);
+    let width = band.width.saturating_sub(gutter.saturating_mul(2));
     for (row, y) in rows.iter().zip(band.y..band.bottom()) {
         let line_area = Rect::new(band.x, y, band.width, 1);
         let line = match row.paint {
@@ -246,7 +250,9 @@ pub fn render_rows(buf: &mut Buffer, band: Rect, gutter: u16, rows: &[Row], them
         };
         buf.set_line(x, y, &line, width);
         if let Some(hint) = &row.hint {
-            let cols = u16::try_from(hint.width()).unwrap_or(width).min(width);
+            let cols = u16::try_from(display_width(&hint.content))
+                .unwrap_or(width)
+                .min(width);
             buf.set_span(x + width - cols, y, hint, cols);
         }
     }

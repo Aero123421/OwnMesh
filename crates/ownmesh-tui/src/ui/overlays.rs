@@ -202,7 +202,7 @@ fn confirm_modal<'a>(state: &'a AppState, confirm: &ConfirmDecision) -> Modal<'a
         ),
         Block::Field(
             t(lang, Msg::FieldId).to_owned(),
-            Line::styled(confirm.exact_id.clone(), theme.text),
+            Line::styled(SafeText::new(&confirm.exact_id).to_string(), theme.text),
         ),
         Block::Gap,
         Block::Text(Line::styled(t(lang, Msg::ConfirmDecisionBody), theme.muted)),

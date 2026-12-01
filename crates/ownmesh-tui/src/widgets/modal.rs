@@ -42,33 +42,48 @@ impl Modal<'_> {
         rows.truncate(usize::from(max_body));
         let body_rows = u16::try_from(rows.len()).unwrap_or(max_body);
         let area = centered(screen, width, body_rows + chrome);
+        if area.width < 6 || area.height < chrome {
+            return area;
+        }
         Clear.render(area, buf);
         buf.set_style(area, theme.elevated.patch(theme.text));
         if !theme.is_tonal() {
             let rule = theme.glyphs.rule.repeat(usize::from(area.width));
             buf.set_string(area.x, area.y, &rule, theme.rule);
-            buf.set_string(area.x, area.bottom() - 1, &rule, theme.rule);
+            buf.set_string(area.x, area.bottom().saturating_sub(1), &rule, theme.rule);
         }
         self.title_row(area, buf);
         let band = Rect::new(area.x, area.y + 3, area.width, body_rows);
         render_rows(buf, band, 2, &rows, theme);
         if !self.keys.is_empty() {
             let line = key_line(theme, &self.keys);
-            buf.set_line(area.x + 2, area.bottom() - 2, &line, area.width - 4);
+            buf.set_line(
+                area.x + 2,
+                area.bottom().saturating_sub(2),
+                &line,
+                area.width.saturating_sub(4),
+            );
         }
         area
     }
 
     fn title_row(&self, area: Rect, buf: &mut Buffer) {
         let theme = self.theme;
+        let inner = usize::from(area.width.saturating_sub(4));
         let meta = self.meta.as_deref().unwrap_or_default();
-        let meta_cols = display_width(meta);
-        let room = usize::from(area.width - 4).saturating_sub(meta_cols + 2);
+        let shown_meta = truncate(meta, inner, theme.glyphs.ellipsis);
+        let meta_cols = display_width(&shown_meta);
+        let room = if meta_cols > 0 {
+            inner.saturating_sub(meta_cols.saturating_add(2))
+        } else {
+            inner
+        };
         let title = truncate(self.title, room, theme.glyphs.ellipsis);
-        buf.set_string(area.x + 2, area.y + 1, title, theme.title);
+        buf.set_stringn(area.x + 2, area.y + 1, title, room, theme.title);
         if meta_cols > 0 {
-            let x = area.right() - 2 - u16::try_from(meta_cols).unwrap_or(0);
-            buf.set_string(x, area.y + 1, meta, theme.muted);
+            let shown_u16 = u16::try_from(meta_cols).unwrap_or(0);
+            let x = area.right().saturating_sub(2).saturating_sub(shown_u16);
+            buf.set_stringn(x, area.y + 1, shown_meta, meta_cols, theme.muted);
         }
     }
 }
@@ -112,5 +127,36 @@ mod tests {
         assert_eq!(short.height, 1 + CHROME_ROWS);
         let long = modal(&theme, vec![Block::Gap; 100]);
         assert_eq!(long.height, 38, "clamped to the screen, footer kept");
+    }
+
+    #[test]
+    fn long_meta_and_tiny_screen_never_underflow_or_spill() {
+        let theme = Theme::new(UiEnv::default());
+        let screen = Rect::new(0, 0, 40, 14);
+        let mut buf = Buffer::empty(screen);
+        let area = Modal {
+            theme: &theme,
+            title: "Setup",
+            meta: Some("非常に長いメタデータ文字列-extra-long-metadata-payload".into()),
+            width: 30,
+            body: vec![Block::Text(Line::raw("ok"))],
+            keys: vec![("Esc", "close")],
+        }
+        .render(screen, &mut buf);
+        for x in (0..area.x).chain(area.right()..screen.width) {
+            assert_eq!(buf[(x, area.y + 1)].symbol(), " ", "spilled at col {x}");
+        }
+
+        let tiny = Rect::new(0, 0, 10, 4);
+        let mut tiny_buf = Buffer::empty(tiny);
+        Modal {
+            theme: &theme,
+            title: "Setup",
+            meta: Some("1 / 5".into()),
+            width: 40,
+            body: vec![Block::Text(Line::raw("ok"))],
+            keys: vec![("Esc", "close")],
+        }
+        .render(tiny, &mut tiny_buf);
     }
 }

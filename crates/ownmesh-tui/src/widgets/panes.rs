@@ -108,14 +108,25 @@ impl Panel<'_> {
             } else {
                 (theme.rule, theme.subtle)
             };
-            let meta_cols = self.meta.as_ref().map_or(0, |m| display_width(&m.content));
-            let room = usize::from(area.width - 4).saturating_sub(meta_cols + 1);
+            let inner = usize::from(area.width.saturating_sub(4));
+            let shown_meta = self.meta.as_ref().map(|meta| {
+                let text = truncate(&meta.content, inner, theme.glyphs.ellipsis);
+                let cols = display_width(&text);
+                (Span::styled(text, meta.style), cols)
+            });
+            let meta_cols = shown_meta.as_ref().map_or(0, |(_, cols)| *cols);
+            let room = if meta_cols > 0 {
+                inner.saturating_sub(meta_cols.saturating_add(1))
+            } else {
+                inner
+            };
             buf.set_string(area.x, top, theme.glyphs.bar, bar);
             let title = truncate(title, room, theme.glyphs.ellipsis);
-            buf.set_string(area.x + 2, top, title, style);
-            if let Some(meta) = &self.meta {
-                let cols = u16::try_from(meta_cols).unwrap_or(0);
-                buf.set_span(area.right().saturating_sub(2 + cols), top, meta, cols);
+            buf.set_stringn(area.x + 2, top, title, room, style);
+            if let Some((meta, cols)) = &shown_meta {
+                let cols_u16 = u16::try_from(*cols).unwrap_or(0);
+                let x = area.right().saturating_sub(2).saturating_sub(cols_u16);
+                buf.set_span(x, top, meta, cols_u16);
             }
             let rule = theme.glyphs.rule.repeat(usize::from(area.width - 4));
             buf.set_string(area.x + 2, top + 1, rule, theme.rule);
@@ -159,5 +170,23 @@ mod tests {
     fn centered_never_exceeds_the_screen() {
         let screen = Rect::new(0, 0, 40, 10);
         assert_eq!(centered(screen, 100, 100), screen);
+    }
+
+    #[test]
+    fn narrow_panel_clips_long_meta_inside_its_bounds() {
+        let theme = Theme::new(crate::theme::UiEnv::default());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 6));
+        let panel_area = Rect::new(5, 0, 14, 6);
+        Panel {
+            theme: &theme,
+            title: Some("Approvals"),
+            meta: Some(Span::raw("非常に長いメタ文字列-overflowing-meta")),
+            focused: true,
+        }
+        .render(panel_area, &mut buf);
+        for x in (0..panel_area.x).chain(panel_area.right()..30) {
+            assert_eq!(buf[(x, 1)].symbol(), " ", "meta spilled at col {x}");
+        }
+        assert_eq!(buf[(panel_area.x, 1)].symbol(), theme.glyphs.bar);
     }
 }

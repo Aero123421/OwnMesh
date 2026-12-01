@@ -268,7 +268,7 @@ fn side_blocks(state: &AppState, width: usize) -> Vec<Block> {
     let mut blocks: Vec<Block> = tiles(state, width).into();
     blocks.extend([Block::Gap, Block::Rule, Block::Gap]);
     let actions = state.overview_actions();
-    if let Some(action) = actions.get(state.dashboard.cursor.min(actions.len() - 1)) {
+    if let Some(action) = actions.get(state.dashboard.cursor.min(actions.len().saturating_sub(1))) {
         let (title, desc) = action_copy(*action);
         blocks.extend([
             Block::Text(Line::styled(t(lang, title), theme.title)),
