@@ -651,6 +651,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     fn git(dir: &Path, args: &[&str]) {
         assert!(Command::new("git")
             .args(args)
@@ -660,6 +661,7 @@ mod tests {
             .success());
     }
 
+    #[cfg(unix)]
     fn append_config(repo: &Path, text: &str) {
         let path = repo.join(".git").join("config");
         let mut config = fs::read_to_string(&path).unwrap();
