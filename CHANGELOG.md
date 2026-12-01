@@ -1,5 +1,48 @@
 # Changelog
 
+## v2.0.3 — 2026-12-01
+
+OpenCode-inspired modern minimal TUI redesign and fail-closed UI hardening
+release on the v2.0 line. The shipped contract is
+`release/SUPPORTED_SURFACES.json`; release evidence keeps
+`completeness_claim: false`. See `docs/RELEASE_NOTES_v2.0.3.md`.
+
+- **OpenCode-Inspired Modern Minimal TUI Redesign (#434, #435)**:
+  - Replaced legacy boxed panels with a warm dark carbon tonal surface system
+    (`#0B0C0F` → `#121318` → `#1A1C23`), peach accent (`#FAB283`), semantic
+    tinted status chips, unified left accent bars (`▎`), hairline dividers, and
+    a centered 144-column max-width container on wide terminals.
+  - Preserved strict accessibility across all five display modes (`TrueColor`,
+    `Ansi256`, `Ansi16`, `HighContrast`, and strict zero-color `NO_COLOR=1`)
+    plus complete ASCII-only rendering (`OWNMESH_ASCII=1`).
+  - Redesigned the Overview with a status hero and check-count subtitle,
+    aligned readiness rows, deduplicated quick actions, 3-row tactile KPI
+    metric cards (always showing `unknown` rather than `0` when disconnected),
+    a live pending-approval preview card, a `DaemonInfo`-only Agent runtime
+    card, and calm recovery guidance with raw IPC errors tucked into a muted
+    inset block.
+  - Upgraded floating dialogs (`Setup`, `Command Palette`, `Help`, `Connector`,
+    `Confirm`, `Custody`) to compact content-fitted rounded cards over a
+    dimmed backdrop with wide-CJK left-border clearing, an `esc` title cap,
+    and a hairline keycap footer.
+  - Upgraded the Command Palette (`Ctrl+K` / `/`) with a framed search box,
+    tail-scrolling cursor preservation, placeholder, match counter, and grouped
+    Navigation / Actions sections; added a grouped keycap Help table, Wizard
+    step breadcrumb trail, master-list scrollbar, active Approvals pill badge,
+    transfer progress meter, secondary tab discoverability (`8 Diagnostics`,
+    `9 Settings`), and `Tab` footer keycaps.
+- **Fail-Closed TUI Truthfulness & Defensive Hardening (#434, #435)**:
+  - Separated `AppState::saved_preset()` from unsaved Settings edits so the
+    header and Full Access warning badge always reflect the active saved policy
+    on disk.
+  - Unified `AppState::can_decide()` across approval detail keycaps, footer
+    hints, and `queue_decision()` so stale or offline approval snapshots never
+    offer or trigger confirmation dialogs.
+  - Hardened `Modal`, `Panel`, `StatusBar`, `KeyHintBar`, `Block::Input`, and
+    `fit()` bounds/clipping across tiny rects and wide CJK graphemes, polished
+    all 4 locales (`en-US`, `ja-JP`, `zh-Hans`, `ru-RU`; 287 keys × 4 locales),
+    and expanded TUI test coverage to 171 unit tests + 4 PTY smoke tests.
+
 ## v2.0.2 — 2026-12-01
 
 Cross-OS user-service lifecycle, remote CLI MCP v2 alignment, daemon state

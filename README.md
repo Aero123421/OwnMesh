@@ -218,7 +218,7 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for setup and PR expectations.
 | Category | Documents |
 | --- | --- |
 | **Getting started & clients** | [Onboarding & service setup](./docs/onboarding.md) · [Cloudflare deployment](./docs/deploy-cloudflare.md) · [ChatGPT connection](./docs/chatgpt-connection.md) · [Other MCP clients](./docs/mcp-clients.md) · [Client compatibility matrix](./docs/client-compatibility.md) |
-| **Architecture & releases** | [Architecture](./ARCHITECTURE.md) · [v2.0.2 Release Notes](./docs/RELEASE_NOTES_v2.0.2.md) · [Changelog](./CHANGELOG.md) · [Supported surface manifest](./release/SUPPORTED_SURFACES.json) · [Roadmap](./docs/ROADMAP.md) |
+| **Architecture & releases** | [Architecture](./ARCHITECTURE.md) · [v2.0.3 Release Notes](./docs/RELEASE_NOTES_v2.0.3.md) · [Changelog](./CHANGELOG.md) · [Supported surface manifest](./release/SUPPORTED_SURFACES.json) · [Roadmap](./docs/ROADMAP.md) |
 | **Security & operations** | [Threat model](./docs/THREAT_MODEL.md) · [Security policy](./SECURITY.md) · [Incident response runbook](./docs/runbooks/incident-response.md) |
 | **Community & governance** | [Japanese README](./README.ja.md) · [Contributing](./CONTRIBUTING.md) · [Support](./SUPPORT.md) · [Governance](./GOVERNANCE.md) · [Maintainers](./MAINTAINERS.md) |
 
