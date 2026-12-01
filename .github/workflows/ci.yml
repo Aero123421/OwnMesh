@@ -45,6 +45,7 @@ jobs:
   plan:
     name: Change plan (always)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       full: ${{ steps.plan.outputs.full }}
       docs_only: ${{ steps.plan.outputs.docs_only }}
@@ -136,6 +137,11 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
+      - name: Install cargo-nextest (pinned)
+        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+
       # Suite commands are single-sourced from scripts/ci/suites.toml via the
       # canonical runner (no direct cargo duplication here).
       - name: Rust correctness via canonical runner
@@ -145,6 +151,11 @@ jobs:
 
       - name: Daemon/PTY stateful via canonical runner
         run: python3 scripts/ci/run.py rust-linux-stateful
+
+      # TUI i18n runs on the warm rust-linux workspace (avoids a duplicate VM +
+      # Rust cache restore while keeping suites.toml [tui-i18n] single-sourced).
+      - name: Translation completeness (en-US / ja-JP / zh-Hans / ru-RU)
+        run: python3 scripts/ci/run.py tui-i18n
 
       - name: Slow-test and runner-minute trend (best-effort, never fails gate)
         if: always()
@@ -160,6 +171,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.typescript == 'true' || needs.plan.outputs.full == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -293,18 +305,22 @@ jobs:
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
           GITLEAKS_ENABLE_SUMMARY: "true"
 
+      # Rust boundary crates already run once inside `rust-linux` on every Rust/full PR
+      # (and `security-required` aggregates `rust-linux` when Rust runs). Only run the
+      # targeted Rust boundary subset here when a non-Rust security boundary changes
+      # (e.g., docs/release-keys/) without triggering `rust-linux`.
       - name: Install Rust 1.92 toolchain for boundary tests
-        if: needs.plan.outputs.rust == 'true' || needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.security_boundary == 'true' && needs.plan.outputs.rust != 'true' && needs.plan.outputs.full != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: "1.92.0"
       - name: Cache Rust boundary tests
-        if: needs.plan.outputs.rust == 'true' || needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.security_boundary == 'true' && needs.plan.outputs.rust != 'true' && needs.plan.outputs.full != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: security-fast
-      - name: Affected boundary tests (when needed)
-        if: needs.plan.outputs.rust == 'true' || needs.plan.outputs.full == 'true'
+      - name: Affected boundary tests (when rust-linux skipped)
+        if: needs.plan.outputs.security_boundary == 'true' && needs.plan.outputs.rust != 'true' && needs.plan.outputs.full != 'true'
         run: python3 scripts/ci/run.py security-boundary
 
   release-policy:
@@ -312,6 +328,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.release_policy == 'true' || needs.plan.outputs.full == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       OWNMESH_REQUIRE_MINISIGN: "1"
     steps:
@@ -376,28 +393,6 @@ jobs:
       - name: PR real-binary × local workerd smoke via canonical runner
         run: python3 scripts/ci/run.py workerd-smoke
 
-  tui-i18n:
-    name: TUI i18n completeness
-    needs: [plan]
-    if: needs.plan.outputs.rust == 'true' || needs.plan.outputs.full == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust 1.92 toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: "1.92.0"
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-
-      # Snapshot tests run once in rust-linux workspace test; here only the
-      # unique --check-i18n invariant remains (no duplicate test binary run).
-      # Single-sourced from scripts/ci/suites.toml [tui-i18n].
-      - name: Translation completeness (en-US / ja-JP / zh-Hans / ru-RU)
-        run: python3 scripts/ci/run.py tui-i18n
-
   coderabbit-call:
     name: CodeRabbit auto-call (star-limit bypass)
     # Fire on PR opened / synchronize / ready_for_review / labeled(review-ready). Bot posts
@@ -414,6 +409,7 @@ jobs:
     # script below (LABELS_LOWER) and in scripts/ci/plan.py.
     if: github.event_name == 'pull_request' && github.event.pull_request.draft != true && (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'review-ready')) && github.actor != 'coderabbitai[bot]' && github.event.sender.login != 'coderabbitai[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: write
     steps:
@@ -487,6 +483,7 @@ jobs:
     needs: [plan, coderabbit-call]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: read
     steps:
@@ -547,9 +544,10 @@ jobs:
 
   required:
     name: CI / required
-    needs: [plan, rust-linux, typescript, platform-windows, platform-macos, release-policy, workerd-smoke, tui-i18n, coderabbit-gate]
+    needs: [plan, rust-linux, typescript, platform-windows, platform-macos, release-policy, workerd-smoke, coderabbit-gate]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - shell: bash
         run: |
@@ -593,7 +591,6 @@ jobs:
           need("platform-macos", "rust_platform_macos")
           need("release-policy", "release_policy")
           need("workerd-smoke", "workerd_smoke")
-          need("tui-i18n", "rust")
           print("required: all needed jobs succeeded; unneeded skips allowed")
           PY
         env:
@@ -602,13 +599,17 @@ jobs:
 
   security-required:
     name: CI / security-required
-    needs: [plan, security-fast]
+    needs: [plan, security-fast, rust-linux]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - shell: bash
         run: |
           set -euo pipefail
           test "${{ needs.plan.result }}" = "success"
           test "${{ needs.security-fast.result }}" = "success"
-          echo "security-required: fast subset succeeded"
+          if [ "${{ needs.plan.outputs.rust }}" = "true" ] || [ "${{ needs.plan.outputs.full }}" = "true" ]; then
+            test "${{ needs.rust-linux.result }}" = "success"
+          fi
+          echo "security-required: security-fast and affected Rust boundary crates succeeded"

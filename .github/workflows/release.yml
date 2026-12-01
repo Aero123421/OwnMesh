@@ -98,6 +98,82 @@ jobs:
           fi
           echo "release gate integrity: no bypass flags"
 
+  build-linux-x64:
+    name: Release build (ownmesh-linux-x64.tar.gz)
+    needs: [release-eligibility]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.92 toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.92.0"
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: release-x86_64-unknown-linux-musl
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Verify tag, workspace version, and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          test "${GITHUB_REF_NAME}" = "v${version}"
+          test -s "docs/RELEASE_NOTES_${GITHUB_REF_NAME}.md"
+          test -s docs/release-keys/minisign.pub
+      - name: Build release binaries (locked)
+        shell: bash
+        env:
+          TARGET: x86_64-unknown-linux-musl
+        run: |
+          set -euo pipefail
+          cargo build --release --workspace --locked --target "${TARGET}"
+      - name: Package portable archive (unix)
+        shell: bash
+        env:
+          TARGET: x86_64-unknown-linux-musl
+          ASSET: ownmesh-linux-x64.tar.gz
+        run: |
+          set -euo pipefail
+          staging="dist/pkg"
+          mkdir -p "${staging}"
+          for binary in ownmesh ownmesh-tui ownmeshd ownmesh-session-host ownmesh-broker; do
+            source="target/${TARGET}/release/${binary}"
+            test -s "${source}"
+            cp "${source}" "${staging}/"
+            chmod 0755 "${staging}/${binary}"
+          done
+          cp LICENSE NOTICE README.md "${staging}/"
+          cp "docs/RELEASE_NOTES_${GITHUB_REF_NAME}.md" "${staging}/RELEASE_NOTES.md"
+          test -s "${staging}/LICENSE"
+          test -s "${staging}/NOTICE"
+          test -s "${staging}/README.md"
+          test -s "${staging}/RELEASE_NOTES.md"
+          tar -C "${staging}" -czf "dist/${ASSET}" \
+            ownmesh ownmesh-tui ownmeshd ownmesh-session-host ownmesh-broker \
+            LICENSE NOTICE README.md RELEASE_NOTES.md
+          test -s "dist/${ASSET}"
+          (
+            cd dist
+            sha256sum "${ASSET}" > "${ASSET}.sha256"
+          )
+          mkdir -p dist/verify
+          tar -xzf "dist/${ASSET}" -C dist/verify ownmesh
+          ./dist/verify/ownmesh --version
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-linux-x64
+          path: |
+            dist/ownmesh-linux-x64.tar.gz
+            dist/ownmesh-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: Release build (${{ matrix.asset }})
     needs: [release-eligibility]
@@ -119,10 +195,6 @@ jobs:
             asset: ownmesh-macos-x64.tar.gz
             platform: macos-x64
             cross: true
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            asset: ownmesh-linux-x64.tar.gz
-            platform: linux-x64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             asset: ownmesh-linux-arm64.tar.gz
@@ -275,7 +347,7 @@ jobs:
 
   release-candidate-e2e:
     name: Exact packaged Linux artifact against local workerd
-    needs: [release-eligibility, build]
+    needs: [release-eligibility, build-linux-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -338,7 +410,7 @@ jobs:
 
   distribution-metadata:
     name: Installers and Homebrew formula
-    needs: [release-eligibility, build, release-candidate-e2e, sbom-release, release-policy-final]
+    needs: [release-eligibility, build-linux-x64, build, release-candidate-e2e, sbom-release, release-policy-final]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -380,7 +452,7 @@ jobs:
 
   publish:
     name: Publish gated release
-    needs: [release-eligibility, release-gate-integrity, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]
+    needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

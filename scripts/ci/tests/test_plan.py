@@ -335,15 +335,45 @@ class SuitesTests(unittest.TestCase):
             suites = tomllib.load(handle)
         for name in ("hygiene", "rust-linux", "rust-linux-stateful", "typescript",
                      "platform-windows", "platform-macos", "security-fast",
-                     "security-boundary", "release-policy", "tui-i18n",
-                     "scale-filesystem"):
+                     "security-boundary", "release-policy", "workerd-smoke",
+                     "tui-i18n", "scale-filesystem"):
             self.assertIn(name, suites, name)
 
     def test_run_py_dispatches_all_suites(self):
         text = (Path(__file__).parents[1] / "run.py").read_text(encoding="utf-8")
         for name in ("rust-linux-stateful", "platform-windows", "platform-macos",
-                     "security-boundary", "tui-i18n"):
+                     "security-boundary", "workerd-smoke", "tui-i18n"):
             self.assertIn(name, text, name)
+
+    def test_run_py_enforces_timeout_and_expands_nextest(self):
+        import run as ci_run
+
+        nextest_cmds = ci_run.expand_command_argvs(
+            "cargo test --workspace --all-targets --locked --exclude ownmeshd",
+            has_nextest=True,
+        )
+        self.assertEqual(len(nextest_cmds), 2)
+        self.assertEqual(
+            nextest_cmds[0][:6],
+            ["cargo", "nextest", "run", "--profile", "ci", "--workspace"],
+        )
+        self.assertEqual(
+            nextest_cmds[1],
+            ["cargo", "test", "--doc", "--workspace", "--locked", "--exclude", "ownmeshd"],
+        )
+        fallback_cmds = ci_run.expand_command_argvs(
+            "cargo test --workspace --all-targets --locked --exclude ownmeshd",
+            has_nextest=False,
+        )
+        self.assertEqual(len(fallback_cmds), 1)
+        self.assertEqual(fallback_cmds[0][:3], ["cargo", "test", "--workspace"])
+
+        rc = ci_run.run_suite_commands(
+            "timeout-test",
+            ["python3 -c 'import time; time.sleep(5)'"],
+            timeout_seconds=0.3,
+        )
+        self.assertEqual(rc, 124)
 
     def test_ci_invokes_via_canonical_runner(self):
         ci = (Path(__file__).parents[3] / ".github/workflows/ci.yml").read_text(
