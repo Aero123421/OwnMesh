@@ -114,7 +114,7 @@ async function rotateTarget(store: ControlPlaneStore, secret: string, principalI
 }
 
 export function isNotificationTargetPath(path: string): boolean {
-  return path === "/settings/webhooks" || path.startsWith("/settings/webhooks/");
+  return /^\/settings\/webhooks(?:\/(?:delete|enable|rotate))?$/.test(path);
 }
 
 /** Webhook management routes (callers check isNotificationTargetPath first). */

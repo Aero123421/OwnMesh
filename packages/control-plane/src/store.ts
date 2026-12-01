@@ -15,8 +15,6 @@ import {
   randomToken,
   sha256Hex,
   generateUserCode,
-  bytesToBase64Url,
-  base64UrlToBytes,
 } from "./util.ts";
 import {
   applyObservedGeneration,
@@ -35,6 +33,7 @@ import {
 import { classifyD1Error, type D1ErrorCategory } from "./d1-errors.ts";
 import { MemoryOwnerStore, type OwnerAuthStore } from "./owner-store.ts";
 import { SqlOwnerStore } from "./owner-store-sql.ts";
+import { decryptRefreshReceipt, encryptRefreshReceipt } from "./refresh-receipt.ts";
 
 export type { WorkspaceOperableGate } from "./workspace-activation.ts";
 
@@ -299,6 +298,7 @@ export type AuditEvent = {
  * a withdrawal of authority.
  */
 export type PrincipalRevocationReason =
+  | "lockdown"
   | "explicit_revocation"
   | "refresh_reuse";
 
@@ -608,66 +608,6 @@ const MCP_OPS_TERMINAL = new Set([
   "tombstone",
 ]);
 
-/** Encrypted refresh-rotation receipt payload stored in D1. */
-type EncryptedRefreshReceipt = {
-  ciphertext: string;
-  iv: string;
-};
-
-async function deriveRefreshReceiptKey(refreshToken: string): Promise<CryptoKey> {
-  const data = new TextEncoder().encode(refreshToken);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return crypto.subtle.importKey(
-    "raw",
-    digest,
-    { name: "AES-GCM" },
-    false,
-    ["encrypt", "decrypt"],
-  );
-}
-
-async function encryptRefreshReceipt(
-  successor: { access_token: string; refresh_token: string },
-  refreshToken: string,
-): Promise<EncryptedRefreshReceipt> {
-  const key = await deriveRefreshReceiptKey(refreshToken);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plaintext = new TextEncoder().encode(JSON.stringify(successor));
-  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
-  return {
-    ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
-    iv: bytesToBase64Url(iv),
-  };
-}
-
-async function decryptRefreshReceipt(
-  receipt: EncryptedRefreshReceipt,
-  refreshToken: string,
-): Promise<{ access_token: string; refresh_token: string } | null> {
-  const key = await deriveRefreshReceiptKey(refreshToken);
-  const iv = base64UrlToBytes(receipt.iv);
-  const ciphertext = base64UrlToBytes(receipt.ciphertext);
-  if (!iv || !ciphertext) return null;
-  try {
-    const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
-    const decoded = JSON.parse(new TextDecoder().decode(plaintext));
-    if (
-      typeof decoded === "object" &&
-      decoded !== null &&
-      typeof (decoded as Record<string, unknown>).access_token === "string" &&
-      typeof (decoded as Record<string, unknown>).refresh_token === "string"
-    ) {
-      return {
-        access_token: (decoded as Record<string, unknown>).access_token as string,
-        refresh_token: (decoded as Record<string, unknown>).refresh_token as string,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
@@ -914,7 +854,7 @@ export interface ControlPlaneStore {
   getDeviceCode(deviceCode: string): Promise<DeviceCodeRecord | null>;
   getDeviceCodeByUserCode(userCode: string): Promise<DeviceCodeRecord | null>;
   approveDeviceCode(userCode: string, principalId: string): Promise<boolean>;
-  consumeApprovedDeviceCode(deviceCode: string, clientId: string): Promise<DeviceCodeRecord | null>;
+  redeemDeviceCode(deviceCode: string, clientId: string, resource?: string): Promise<TokenRecord | null>;
   /**
    * Record a pending device-code poll. `minIntervalMs` bounds write frequency:
    * polls arriving sooner than that after the previous recorded poll are
@@ -1503,6 +1443,14 @@ export class MemoryStore implements ControlPlaneStore {
     resource?: string,
   ): Promise<TokenRecord> {
     const principalRecord = (await this.getPrincipal(principal)) || await this.ensurePrincipal(principal, principal);
+    return this.publishToken({ clientId, principalRecord, scope, family, ttlMs, refreshTtlMs, resource });
+  }
+
+  private publishToken(input: {
+    clientId: string; principalRecord: PrincipalRecord; scope: string; family?: string;
+    ttlMs: number; refreshTtlMs: number; resource?: string;
+  }): TokenRecord {
+    const { clientId, principalRecord, scope, family, ttlMs, refreshTtlMs, resource } = input;
     const access = randomToken("atk_");
     const refresh = randomToken("rtk_");
     const rec: TokenRecord = {
@@ -1510,7 +1458,7 @@ export class MemoryStore implements ControlPlaneStore {
       refresh_token: refresh,
       client_id: clientId,
       scope,
-      principal,
+      principal: principalRecord.id,
       expires_at: Date.now() + ttlMs,
       refresh_expires_at: Date.now() + refreshTtlMs,
       revoked: family ? this.compromisedRefreshFamilies.has(family) : false,
@@ -1560,8 +1508,10 @@ export class MemoryStore implements ControlPlaneStore {
       return { ok: false, error: "invalid_grant" };
     }
 
-    // Exact duplicate retry or response-loss retransmission within the bounded
-    // grace period converges to the same successor token set.
+    if (expectedResource !== undefined && prior?.resource !== undefined && expectedResource !== prior.resource) {
+      return { ok: false, error: "invalid_grant" };
+    }
+
     const receipt = this.rotationReceipts.get(refreshToken);
     if (receipt && now <= receipt.expiresAt) {
       const successor = this.tokensByAccess.get(receipt.token.access_token);
@@ -1603,11 +1553,6 @@ export class MemoryStore implements ControlPlaneStore {
     const old = this.tokensByAccess.get(access);
     if (!old || old.revoked) return { ok: false, error: "invalid_grant" };
     if (now > old.refresh_expires_at) return { ok: false, error: "invalid_grant" };
-    // Issue #195: refresh cannot switch audience. A bound family preserves its
-    // resource; an explicit different resource fails without consuming.
-    if (expectedResource !== undefined && old.resource !== undefined && expectedResource !== old.resource) {
-      return { ok: false, error: "invalid_grant" };
-    }
     if (old.refresh_used) {
       this.compromisedRefreshFamilies.add(old.refresh_family);
       for (const [k, v] of this.tokensByAccess) {
@@ -1750,12 +1695,25 @@ export class MemoryStore implements ControlPlaneStore {
     this.deviceCodes.set(rec.device_code, rec);
     return true;
   }
-  async consumeApprovedDeviceCode(deviceCode: string, clientId: string): Promise<DeviceCodeRecord | null> {
+  async redeemDeviceCode(deviceCode: string, clientId: string, resource?: string): Promise<TokenRecord | null> {
     const rec = this.deviceCodes.get(deviceCode);
-    if (!rec || rec.status !== "approved" || rec.client_id !== clientId || Date.now() > rec.expires_at) return null;
+    if (!rec || rec.status !== "approved" || rec.client_id !== clientId || Date.now() >= rec.expires_at ||
+        (rec.resource !== undefined && rec.resource !== resource)) return null;
+    const principalRecord = rec.principal_id ? this.principals.get(rec.principal_id) : undefined;
+    const client = this.clients.get(clientId);
+    if (!principalRecord || client?.tenant_id !== principalRecord.tenant_id) return null;
+    // This store is isolate-local. Check and commit without yielding.
+    const event: AuditEvent = {
+      id: randomId("aud_"), tenant_id: principalRecord.tenant_id, principal_id: principalRecord.id,
+      kind: "oauth.device_code_token", summary: "device_code exchanged", created_at: nowIso(),
+    };
+    this.appendAuditEvent(event);
+    const token = this.publishToken({
+      clientId, principalRecord, scope: rec.scope, resource,
+      ttlMs: ACCESS_TOKEN_TTL_MS, refreshTtlMs: REFRESH_TOKEN_IDLE_TTL_MS,
+    });
     rec.status = "consumed";
-    this.deviceCodes.set(deviceCode, rec);
-    return { ...rec };
+    return token;
   }
   async markDeviceCodePolled(deviceCode: string, minIntervalMs = 0): Promise<void> {
     const rec = this.deviceCodes.get(deviceCode);
@@ -1949,6 +1907,10 @@ export class MemoryStore implements ControlPlaneStore {
   }
 
   async appendAudit(event: AuditEvent): Promise<void> {
+    this.appendAuditEvent(event);
+  }
+
+  private appendAuditEvent(event: AuditEvent): void {
     const cutoff = Date.now() - this.auditRetentionMs;
     this.audits = this.audits.filter((entry) => {
       if (entry.tenant_id !== event.tenant_id) return true;
@@ -2828,6 +2790,17 @@ export class MemoryStore implements ControlPlaneStore {
         stats.receiptsCleaned += 1;
       }
     }
+    for (const [key, code] of this.deviceCodes) {
+      if (code.expires_at > now) continue;
+      this.deviceCodes.delete(key);
+      this.deviceByUserCode.delete(code.user_code);
+    }
+    for (const records of [this.authCodes, this.authorizeTransactions, this.verificationTransactions]) {
+      for (const [key, record] of records) {
+        if (record.expires_at <= now) records.delete(key);
+      }
+    }
+    await this.sessionTaint.sweep(now);
     await this.owner.sweep(now);
     return stats;
   }
@@ -3425,58 +3398,16 @@ export class SqlStore implements ControlPlaneStore {
       return { ok: false, error: "invalid_grant" };
     }
 
-    // Exact duplicate retry or response-loss retransmission within the bounded
-    // grace period converges to the same successor token set.
-    const duplicate = await this.#lookupRefreshReceipt(refreshToken, refreshHash, nowMs);
-    if (duplicate) {
-      return { ok: true, token: duplicate };
+    const usedFamily = await this.#usedRefreshFamily(refreshHash);
+    if (usedFamily || row.refresh_used) {
+      // A concurrent winner may commit between reading the old row and the
+      // ledger. Check its receipt after observing the committed claim.
+      const duplicate = !usedFamily || usedFamily === row.refresh_family
+        ? await this.#lookupRefreshReceipt(refreshToken, refreshHash, row) : null;
+      if (duplicate) return { ok: true, token: duplicate };
+      return this.#revokeReusedRefresh(row.refresh_family, row.principal_id);
     }
-
-    const used = await this.prepare("oauth.token.ledger_read",
-        `SELECT refresh_family FROM used_refresh_tokens WHERE refresh_token_hash = ?`,
-      )
-      .bind(refreshHash)
-      .first<{ refresh_family: string }>();
-
-    // Explicitly revoked but never used (e.g. revokeToken on refresh) is invalid_grant,
-    // matching MemoryStore's accessByRefresh deletion path — not reuse, no family side effects.
-    if (row.revoked && !used && !row.refresh_used) {
-      return { ok: false, error: "invalid_grant" };
-    }
-
-    // Real reuse: ledger hit and/or refresh_used=1 within the refresh inactivity window.
-    // A recent valid receipt was already checked above, so this path is only for
-    // replays outside the bounded grace window.
-    if (used || row.refresh_used) {
-      const fam = used?.refresh_family || row.refresh_family;
-      await this.batchStatements("oauth.token.reuse_revoke", [
-        this.db.prepare(
-          `INSERT OR IGNORE INTO revoked_refresh_families (refresh_family, detected_at) VALUES (?, ?)`,
-        ).bind(fam, now),
-        this.db.prepare(
-          `UPDATE oauth_tokens SET revoked = 1 WHERE refresh_family = ?`,
-        ).bind(fam),
-        // #162: reuse is compromise. Advance the revocation epoch so every
-        // operation authorized by this credential family is invalidated.
-        this.db.prepare(
-          `UPDATE principals
-           SET revocation_epoch = revocation_epoch + 1,
-               revocation_reason = 'refresh_reuse',
-               credential_generation = credential_generation + 1
-           WHERE id = ? AND revocation_epoch >= 1 AND credential_generation >= 1`,
-        ).bind(row.principal_id),
-      ]);
-      if (!used) {
-        await this.prepare("oauth.token.ledger_write",
-          `INSERT OR IGNORE INTO used_refresh_tokens (refresh_token_hash, refresh_family, used_at) VALUES (?, ?, ?)`,
-        ).bind(refreshHash, fam, now).run();
-      }
-      return {
-        ok: false,
-        error: "reuse",
-        description: "refresh token reuse detected",
-      };
-    }
+    if (row.revoked) return { ok: false, error: "invalid_grant" };
 
     // Precompute successor material before the batch (same defaults as issueTokens).
     const access = randomToken("atk_");
@@ -3492,18 +3423,13 @@ export class SqlStore implements ControlPlaneStore {
     const encrypted = await encryptRefreshReceipt(
       { access_token: access, refresh_token: refresh },
       refreshToken,
+      { ...row, old_refresh_token_hash: refreshHash },
     );
     const receiptExpiresAtIso = nowIso(nowMs + REFRESH_ROTATION_RECEIPT_TTL_MS);
 
     type BatchResult = { meta?: { changes?: number }; success?: boolean };
-    // Single atomic batch. Each statement is self-gated via WHERE/EXISTS - no SQL changes() cross-statement dependency.
-    // 0) Bounded expired-receipt cleanup (sole per-rotation cleanup; the
-    //    scheduled retention sweep covers response-loss retry paths).
-    // 1) Ledger INSERT OR IGNORE SELECT is the CAS claim (unique PK).
-    // 2) Mark old token used only if ledger claim exists.
-    // 3) Insert successor only if old token claimed and no other live unused token in family.
-    // 4) Advance issuance generation for observability only.
-    // 5) Store a rotation receipt keyed by the old refresh hash for duplicate convergence.
+    // The successor INSERT claims the still-unused token. All subsequent
+    // writes depend on the unique access hash generated by this attempt.
     const batchResults = await this.batchStatements<BatchResult>("oauth.token.rotate_batch", [
       this.db.prepare(
         `DELETE FROM refresh_rotation_receipts
@@ -3515,25 +3441,6 @@ export class SqlStore implements ControlPlaneStore {
          )`,
       ).bind(now, REFRESH_ROTATION_RECEIPT_CLEANUP_BATCH),
       this.db.prepare(
-        `INSERT OR IGNORE INTO used_refresh_tokens (refresh_token_hash, refresh_family, used_at)
-         SELECT refresh_token_hash, refresh_family, ?
-         FROM oauth_tokens
-         WHERE refresh_token_hash = ?
-           AND revoked = 0
-           AND refresh_used = 0
-           AND refresh_expires_at > ?`,
-      ).bind(ts, refreshHash, now),
-      this.db.prepare(
-        `UPDATE oauth_tokens SET revoked = 1, refresh_used = 1
-         WHERE refresh_token_hash = ?
-           AND revoked = 0
-           AND refresh_used = 0
-           AND refresh_expires_at > ?
-           AND EXISTS (
-             SELECT 1 FROM used_refresh_tokens WHERE refresh_token_hash = ?
-           )`,
-      ).bind(refreshHash, now, refreshHash),
-      this.db.prepare(
         `INSERT INTO oauth_tokens
          (access_token_hash, refresh_token_hash, client_id, principal_id, scope, refresh_family, refresh_used, revoked, expires_at, refresh_expires_at, created_at, resource)
          SELECT ?, ?, ot.client_id, ot.principal_id, ot.scope, ot.refresh_family, 0,
@@ -3543,10 +3450,8 @@ export class SqlStore implements ControlPlaneStore {
            ?, ?, ?, ot.resource
          FROM oauth_tokens ot
          WHERE ot.refresh_token_hash = ?
-           AND ot.refresh_used = 1 AND ot.revoked = 1
-           AND EXISTS (
-             SELECT 1 FROM used_refresh_tokens u WHERE u.refresh_token_hash = ot.refresh_token_hash
-           )
+           AND ot.refresh_used = 0 AND ot.revoked = 0 AND ot.refresh_expires_at > ?
+           AND NOT EXISTS (SELECT 1 FROM used_refresh_tokens u WHERE u.refresh_token_hash = ot.refresh_token_hash)
            AND NOT EXISTS (
              SELECT 1 FROM oauth_tokens cur
              WHERE cur.refresh_family = ot.refresh_family
@@ -3554,7 +3459,18 @@ export class SqlStore implements ControlPlaneStore {
                AND cur.refresh_used = 0
                AND cur.revoked = 0
            )`,
-      ).bind(accessHash, newRefreshHash, expiresAtIso, refreshExpiresAtIso, ts, refreshHash),
+      ).bind(accessHash, newRefreshHash, expiresAtIso, refreshExpiresAtIso, ts, refreshHash, now),
+      this.db.prepare(
+        `INSERT INTO used_refresh_tokens (refresh_token_hash, refresh_family, used_at)
+         SELECT refresh_token_hash, refresh_family, ? FROM oauth_tokens
+         WHERE refresh_token_hash = ?
+           AND EXISTS (SELECT 1 FROM oauth_tokens WHERE access_token_hash = ?)`,
+      ).bind(ts, refreshHash, accessHash),
+      this.db.prepare(
+        `UPDATE oauth_tokens SET revoked = 1, refresh_used = 1
+         WHERE refresh_token_hash = ?
+           AND EXISTS (SELECT 1 FROM oauth_tokens WHERE access_token_hash = ?)`,
+      ).bind(refreshHash, accessHash),
       // #162: a healthy rotation advances the *issuance* generation only.
       // The revocation epoch is untouched, so an operation queued under the
       // previous access token stays authorized across the refresh boundary.
@@ -3567,7 +3483,8 @@ export class SqlStore implements ControlPlaneStore {
         `INSERT OR IGNORE INTO refresh_rotation_receipts
          (old_refresh_token_hash, refresh_family, client_id, principal_id, tenant_id, scope,
           successor_access_token_hash, successor_refresh_token_hash, encrypted_successor, iv, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM oauth_tokens WHERE access_token_hash = ? AND revoked = 0)`,
       ).bind(
         refreshHash,
         fam,
@@ -3581,92 +3498,20 @@ export class SqlStore implements ControlPlaneStore {
         encrypted.iv,
         ts,
         receiptExpiresAtIso,
+        accessHash,
       ),
     ]);
 
-    // Result indices skip the cleanup DELETE at position 0.
-    const casWon = Number(batchResults[1]?.meta?.changes ?? 0) > 0;
-    const oldUpdated = Number(batchResults[2]?.meta?.changes ?? 0) > 0;
-    const successorInserted = Number(batchResults[3]?.meta?.changes ?? 0) > 0;
-    const generationAdvanced = Number(batchResults[4]?.meta?.changes ?? 0) > 0;
-    const receiptInserted = Number(batchResults[5]?.meta?.changes ?? 0) > 0;
-    if (!casWon || !oldUpdated || !successorInserted || !generationAdvanced || !receiptInserted) {
-      // A concurrent rotation already claimed the CAS. Return the winner's
-      // successor token set if a receipt was produced, otherwise fail closed.
-      const winner = await this.#lookupRefreshReceipt(refreshToken, refreshHash, nowMs);
-      if (winner) {
-        return { ok: true, token: winner };
-      }
-
-      const raced = await this.prepare("oauth.token.read",
-        `SELECT refresh_family FROM oauth_tokens WHERE refresh_token_hash = ? AND refresh_used = 1`,
-      ).bind(refreshHash).first<{ refresh_family: string }>();
-      if (raced) {
-        await this.batchStatements("oauth.token.reuse_revoke", [
-          this.db.prepare(
-            `INSERT OR IGNORE INTO revoked_refresh_families (refresh_family, detected_at) VALUES (?, ?)`,
-          ).bind(raced.refresh_family, nowIso()),
-          this.db.prepare(`UPDATE oauth_tokens SET revoked = 1 WHERE refresh_family = ?`)
-            .bind(raced.refresh_family),
-          this.db.prepare(
-            `UPDATE principals
-             SET revocation_epoch = revocation_epoch + 1,
-                 revocation_reason = 'refresh_reuse',
-                 credential_generation = credential_generation + 1
-             WHERE id = ? AND revocation_epoch >= 1 AND credential_generation >= 1`,
-          ).bind(row.principal_id),
-        ]);
-        return { ok: false, error: "reuse", description: "refresh token reuse detected" };
-      }
-      const ledger = await this.prepare("oauth.token.ledger_read",
-        `SELECT refresh_family FROM used_refresh_tokens WHERE refresh_token_hash = ?`,
-      ).bind(refreshHash).first<{ refresh_family: string }>();
-      if (ledger) {
-        await this.batchStatements("oauth.token.reuse_revoke", [
-          this.db.prepare(
-            `INSERT OR IGNORE INTO revoked_refresh_families (refresh_family, detected_at) VALUES (?, ?)`,
-          ).bind(ledger.refresh_family, nowIso()),
-          this.db.prepare(`UPDATE oauth_tokens SET revoked = 1 WHERE refresh_family = ?`)
-            .bind(ledger.refresh_family),
-          this.db.prepare(
-            `UPDATE principals
-             SET revocation_epoch = revocation_epoch + 1,
-                 revocation_reason = 'refresh_reuse',
-                 credential_generation = credential_generation + 1
-             WHERE id = ? AND revocation_epoch >= 1 AND credential_generation >= 1`,
-          ).bind(row.principal_id),
-        ]);
-        return { ok: false, error: "reuse", description: "refresh token reuse detected" };
-      }
-      return { ok: false, error: "invalid_grant" };
+    if (batchResults.slice(1).some((result) => Number(result?.meta?.changes ?? 0) !== 1)) {
+      const usedFamily = await this.#usedRefreshFamily(refreshHash);
+      if (!usedFamily) return { ok: false, error: "invalid_grant" };
+      const winner = usedFamily === row.refresh_family ? await this.#lookupRefreshReceipt(refreshToken, refreshHash, row) : null;
+      if (winner) return { ok: true, token: winner };
+      return this.#revokeReusedRefresh(row.refresh_family, row.principal_id);
     }
 
-    // Winner: never return a successor that is already revoked / family-compromised.
-    const successor = await this.prepare("oauth.token.read",
-      `SELECT revoked FROM oauth_tokens WHERE access_token_hash = ?`,
-    ).bind(accessHash).first<{ revoked: number }>();
-    const familyRevoked = await this.prepare("oauth.token.read",
-      `SELECT 1 AS revoked FROM revoked_refresh_families WHERE refresh_family = ?`,
-    ).bind(fam).first("revoked");
-    if (!successor || successor.revoked || familyRevoked) {
-      await this.batchStatements("oauth.token.reuse_revoke", [
-        this.db.prepare(
-          `INSERT OR IGNORE INTO revoked_refresh_families (refresh_family, detected_at) VALUES (?, ?)`,
-        ).bind(fam, nowIso()),
-        this.db.prepare(`UPDATE oauth_tokens SET revoked = 1 WHERE refresh_family = ?`)
-          .bind(fam),
-        // #162: reuse is compromise. Advance the revocation epoch so every
-        // operation authorized by this credential family is invalidated.
-        this.db.prepare(
-          `UPDATE principals
-           SET revocation_epoch = revocation_epoch + 1,
-               revocation_reason = 'refresh_reuse',
-               credential_generation = credential_generation + 1
-           WHERE id = ? AND revocation_epoch >= 1 AND credential_generation >= 1`,
-        ).bind(row.principal_id),
-      ]);
-      return { ok: false, error: "reuse", description: "refresh token reuse detected" };
-    }
+    // A concurrent reuse or explicit revocation may already have revoked the successor.
+    if (!await this.getAccess(access)) return { ok: false, error: "invalid_grant" };
 
     return {
       ok: true,
@@ -3682,14 +3527,36 @@ export class SqlStore implements ControlPlaneStore {
         refresh_family: fam,
         refresh_used: false,
         tenant_id: row.tenant_id,
+        ...(row.resource !== null ? { resource: row.resource } : {}),
       },
     };
+  }
+
+  async #usedRefreshFamily(refreshHash: string): Promise<string | null> {
+    return this.prepare("oauth.token.ledger_read",
+      `SELECT refresh_family FROM used_refresh_tokens WHERE refresh_token_hash = ?`,
+    ).bind(refreshHash).first<string>("refresh_family");
+  }
+
+  async #revokeReusedRefresh(family: string, principalId: string) {
+    await this.batchStatements("oauth.token.reuse_revoke", [
+      this.db.prepare(
+        `INSERT OR IGNORE INTO revoked_refresh_families (refresh_family, detected_at) VALUES (?, ?)`,
+      ).bind(family, nowIso()),
+      this.db.prepare(`UPDATE oauth_tokens SET revoked = 1 WHERE refresh_family = ?`).bind(family),
+      this.db.prepare(
+        `UPDATE principals SET revocation_epoch = revocation_epoch + 1,
+          revocation_reason = 'refresh_reuse', credential_generation = credential_generation + 1
+         WHERE id = ? AND revocation_epoch >= 1 AND credential_generation >= 1`,
+      ).bind(principalId),
+    ]);
+    return { ok: false, error: "reuse", description: "refresh token reuse detected" } as const;
   }
 
   async #lookupRefreshReceipt(
     refreshToken: string,
     refreshHash: string,
-    nowMs: number,
+    prior: { refresh_family: string; client_id: string; principal_id: string; tenant_id: string; scope: string; resource: string | null },
   ): Promise<TokenRecord | null> {
     const receipt = await this.prepare("oauth.refresh.receipt_read",
       `SELECT old_refresh_token_hash, refresh_family, client_id, principal_id, tenant_id, scope,
@@ -3697,6 +3564,7 @@ export class SqlStore implements ControlPlaneStore {
        FROM refresh_rotation_receipts
        WHERE old_refresh_token_hash = ?`,
     ).bind(refreshHash).first<{
+      old_refresh_token_hash: string;
       refresh_family: string;
       client_id: string;
       principal_id: string;
@@ -3711,44 +3579,35 @@ export class SqlStore implements ControlPlaneStore {
     if (!receipt) return null;
 
     const receiptExp = Date.parse(receipt.expires_at);
-    if (!Number.isFinite(receiptExp) || nowMs > receiptExp) return null;
-
-    const successor = await this.prepare("oauth.token.read",
-      `SELECT access_token_hash, revoked, refresh_used, refresh_expires_at, expires_at, resource AS resource
-       FROM oauth_tokens
-       WHERE access_token_hash = ?`,
-    ).bind(receipt.successor_access_token_hash).first<{
-      access_token_hash: string;
-      revoked: number;
-      refresh_used: number;
-      refresh_expires_at: string;
-      expires_at: string;
-      resource: string | null;
-    }>();
-    if (!successor || successor.revoked || successor.refresh_used) return null;
-
-    const refreshExpiresAt = Date.parse(successor.refresh_expires_at);
-    if (!Number.isFinite(refreshExpiresAt) || nowMs > refreshExpiresAt) return null;
-
-    const familyRevoked = await this.prepare("oauth.token.read",
-      `SELECT 1 AS revoked FROM revoked_refresh_families WHERE refresh_family = ?`,
-    ).bind(receipt.refresh_family).first("revoked");
-    if (familyRevoked) return null;
+    if (!Number.isFinite(receiptExp) || Date.now() > receiptExp) return null;
 
     const decrypted = await decryptRefreshReceipt(
       { ciphertext: receipt.encrypted_successor, iv: receipt.iv },
       refreshToken,
+      receipt,
     );
-    if (!decrypted) return null;
+    if (!decrypted || receipt.refresh_family !== prior.refresh_family || receipt.client_id !== prior.client_id
+        || receipt.principal_id !== prior.principal_id || receipt.tenant_id !== prior.tenant_id || receipt.scope !== prior.scope) return null;
 
-    const accessHash = await sha256Hex(decrypted.access_token);
-    const newRefreshHash = await sha256Hex(decrypted.refresh_token);
-    if (
-      accessHash !== receipt.successor_access_token_hash ||
-      newRefreshHash !== receipt.successor_refresh_token_hash
-    ) {
-      return null;
-    }
+    const [accessHash, newRefreshHash] = await Promise.all([decrypted.access_token, decrypted.refresh_token].map(sha256Hex));
+    if (accessHash !== receipt.successor_access_token_hash || newRefreshHash !== receipt.successor_refresh_token_hash) return null;
+
+    // Read successor and family authority together, after decryption. An
+    // advanced family or one revoked while opening the receipt fails closed.
+    const successor = await this.prepare("oauth.token.read",
+      `SELECT t.refresh_expires_at, t.expires_at, t.resource FROM oauth_tokens t
+       WHERE t.access_token_hash = ? AND t.refresh_token_hash = ? AND t.refresh_family = ?
+         AND t.client_id = ? AND t.principal_id = ? AND t.scope = ? AND t.resource IS ?
+         AND t.revoked = 0 AND t.refresh_used = 0
+         AND NOT EXISTS (
+           SELECT 1 FROM revoked_refresh_families f WHERE f.refresh_family = t.refresh_family
+         )`,
+    ).bind(accessHash, newRefreshHash, prior.refresh_family, prior.client_id, prior.principal_id, prior.scope, prior.resource)
+      .first<{ refresh_expires_at: string; expires_at: string; resource: string | null }>();
+    if (!successor) return null;
+    const refreshExpiresAt = Date.parse(successor.refresh_expires_at);
+    const now = Date.now();
+    if (!Number.isFinite(refreshExpiresAt) || now > refreshExpiresAt || now > receiptExp) return null;
 
     return {
       access_token: decrypted.access_token,
@@ -3950,22 +3809,57 @@ export class SqlStore implements ControlPlaneStore {
     return Boolean(row);
   }
 
-  async consumeApprovedDeviceCode(deviceCode: string, clientId: string): Promise<DeviceCodeRecord | null> {
-    const hash = await sha256Hex(deviceCode);
-    const row = await this.db.prepare(
-      `UPDATE device_codes SET status = 'consumed'
-       WHERE device_code_hash = ? AND client_id = ? AND status = 'approved' AND expires_at > ?
-       RETURNING user_code, client_id, scope, verification_uri, interval_sec, expires_at, principal_id, last_polled_at, resource`,
-    ).bind(hash, clientId, nowIso()).first<{
-      user_code: string; client_id: string; scope: string; verification_uri: string;
-      interval_sec: number; expires_at: string; principal_id: string | null; last_polled_at: string | null; resource: string | null;
-    }>();
-    if (!row) return null;
-    return { device_code: deviceCode, user_code: row.user_code, client_id: row.client_id,
-      scope: row.scope, verification_uri: row.verification_uri, interval_sec: row.interval_sec,
-      expires_at: Date.parse(row.expires_at), status: "consumed", principal_id: row.principal_id || undefined,
-      last_polled_at: row.last_polled_at ? Date.parse(row.last_polled_at) : undefined,
-      ...(row.resource ? { resource: row.resource } : {}) };
+  async redeemDeviceCode(deviceCode: string, clientId: string, resource?: string): Promise<TokenRecord | null> {
+    const code = await this.getDeviceCode(deviceCode);
+    if (code?.status !== "approved" || !code.principal_id || code.client_id !== clientId) return null;
+    const principal = await this.getPrincipal(code.principal_id);
+    if (!principal || (code.resource !== undefined && code.resource !== resource)) return null;
+    await this.compactAuditEvents(principal.tenant_id);
+    const access = randomToken("atk_");
+    const refresh = randomToken("rtk_");
+    const family = randomToken("fam_");
+    const [codeHash, accessHash, refreshHash] = await Promise.all([deviceCode, access, refresh].map(sha256Hex));
+    const now = Date.now();
+    const expiresAt = now + ACCESS_TOKEN_TTL_MS;
+    const refreshExpiresAt = now + REFRESH_TOKEN_IDLE_TTL_MS;
+    const [issued, consumed, audited] = await this.batchStatements<Awaited<ReturnType<SqlStatement["run"]>>>("oauth.device.redeem_batch", [
+      this.db.prepare(
+        `INSERT INTO oauth_tokens
+           (access_token_hash, refresh_token_hash, client_id, principal_id, scope, refresh_family,
+            refresh_used, revoked, expires_at, refresh_expires_at, created_at, resource)
+         SELECT ?, ?, d.client_id, d.principal_id, d.scope, ?, 0, 0, ?, ?, ?, ?
+         FROM device_codes d JOIN principals p ON p.id = d.principal_id
+         JOIN oauth_clients c ON c.client_id = d.client_id AND c.tenant_id = p.tenant_id
+         WHERE d.device_code_hash = ? AND d.client_id = ? AND d.status = 'approved' AND d.expires_at > ?
+           AND d.principal_id = ? AND d.scope = ? AND p.tenant_id = ?
+           AND (d.resource IS NULL OR d.resource = ?)
+           AND COALESCE((SELECT event_count FROM audit_event_tenant_counters WHERE tenant_id = p.tenant_id), 0) < ?`,
+      ).bind(accessHash, refreshHash, family, nowIso(expiresAt), nowIso(refreshExpiresAt),
+        nowIso(now), resource ?? null, codeHash, clientId, nowIso(now),
+        principal.id, code.scope, principal.tenant_id, resource ?? null, this.auditLimit),
+      this.db.prepare(
+        `UPDATE device_codes SET status = 'consumed' WHERE device_code_hash = ? AND status = 'approved'
+           AND EXISTS (SELECT 1 FROM oauth_tokens WHERE access_token_hash = ?)`,
+      ).bind(codeHash, accessHash),
+      this.db.prepare(
+        `INSERT INTO audit_events (id, tenant_id, principal_id, kind, summary, created_at)
+         SELECT ?, ?, ?, 'oauth.device_code_token', 'device_code exchanged', ?
+         WHERE EXISTS (SELECT 1 FROM oauth_tokens WHERE access_token_hash = ?)`,
+      ).bind(randomId("aud_"), principal.tenant_id, principal.id, nowIso(now), accessHash),
+    ]);
+    if (!issued || !consumed || !audited || [issued, consumed, audited].some((result) => sqlChanges(result) !== 1)) {
+      const count = await this.db.prepare(
+        `SELECT event_count FROM audit_event_tenant_counters WHERE tenant_id = ?`,
+      ).bind(principal.tenant_id).first<number>("event_count");
+      if (Number(count) >= this.auditLimit) throw new Error("audit_event_quota_exceeded");
+      return null;
+    }
+    return {
+      access_token: access, refresh_token: refresh, client_id: clientId, scope: code.scope,
+      principal: principal.id, tenant_id: principal.tenant_id, refresh_family: family,
+      expires_at: expiresAt, refresh_expires_at: refreshExpiresAt, revoked: false, refresh_used: false,
+      ...(resource !== undefined ? { resource } : {}),
+    };
   }
 
   async markDeviceCodePolled(deviceCode: string, minIntervalMs = 0): Promise<void> {
@@ -5938,6 +5832,17 @@ export class SqlStore implements ControlPlaneStore {
     // Tenant-bounded drain for scheduled workers. Request-path leases are
     // still honored inside the compact calls, so concurrent traffic cannot
     // double-spend a retention pass.
+    const now = nowIso();
+    for (const table of ["device_codes", "oauth_auth_codes", "authorize_transactions", "device_verification_transactions"]) {
+      try {
+        await this.db.prepare(
+          `DELETE FROM ${table} WHERE rowid IN (
+             SELECT rowid FROM ${table} WHERE expires_at <= ? ORDER BY expires_at LIMIT 128)`,
+        ).bind(now).run();
+      } catch {
+        // Retry this table at the next scheduled sweep.
+      }
+    }
     const tenantLimit = Math.max(1, Math.min(256, Math.trunc(opts?.tenantLimit ?? 64)));
     const stats: RetentionSweepStats = {
       tenantsSwept: 0,

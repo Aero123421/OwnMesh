@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { SqlStore, type SqlDatabase, type SqlStatement } from "./store.ts";
+import { handleToken } from "./oauth.ts";
 import { sha256Hex } from "./util.ts";
 
 function openStore(): { store: SqlStore; db: DatabaseSync } {
@@ -181,11 +182,47 @@ test("SQL approved device code CAS permits exactly one concurrent consumer", asy
     principal_id: "prin_dev",
   });
   const results = await Promise.all([
-    s.consumeApprovedDeviceCode("dcode_race", "client_ownmesh_cli"),
-    s.consumeApprovedDeviceCode("dcode_race", "client_ownmesh_cli"),
+    s.redeemDeviceCode("dcode_race", "client_ownmesh_cli"),
+    s.redeemDeviceCode("dcode_race", "client_ownmesh_cli"),
   ]);
   assert.equal(results.filter(Boolean).length, 1);
+  assert.ok(await s.getAccess(results.find((token) => token !== null)!.access_token));
   assert.equal((await s.getDeviceCode("dcode_race"))?.status, "consumed");
+});
+
+test("device-code token issuance rolls back on storage failure and succeeds on retry", async () => {
+  const { store, db } = openStore();
+  await store.ensureBootstrap();
+  await store.putDeviceCode({
+    device_code: "dcode_retry", user_code: "BCDF-JKLM", client_id: "client_ownmesh_cli",
+    scope: "ownmesh.read offline_access", verification_uri: "https://cp.test/oauth/device", interval_sec: 5,
+    expires_at: Date.now() + 60_000, status: "approved", principal_id: "prin_dev",
+    resource: "https://cp.test/mcp",
+  });
+  const exchange = () => handleToken(new Request("https://cp.test/oauth/token", {
+    method: "POST",
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: "dcode_retry",
+      client_id: "client_ownmesh_cli", resource: "https://cp.test/mcp/v2",
+    }),
+  }), store);
+  for (const table of ["oauth_tokens", "audit_events"]) {
+    db.exec(`CREATE TRIGGER device_exchange_failure BEFORE INSERT ON ${table}
+      BEGIN SELECT RAISE(ABORT, 'database is busy'); END;`);
+    const unavailable = await exchange();
+    assert.equal(unavailable.status, 503, table);
+    assert.equal((await store.getDeviceCode("dcode_retry"))?.status, "approved");
+    assert.equal(db.prepare("SELECT count(*) AS count FROM oauth_tokens").get()?.count, 0);
+    db.exec("DROP TRIGGER device_exchange_failure");
+  }
+  const retry = await exchange();
+  assert.equal(retry.status, 200);
+  const { access_token, refresh_token } = await retry.json() as { access_token: string; refresh_token: string };
+  assert.ok(refresh_token);
+  assert.equal((await store.getAccess(access_token))?.resource, "https://cp.test/mcp");
+  assert.equal((await store.getDeviceCode("dcode_retry"))?.status, "consumed");
+  assert.equal((await store.listAudit("ten_default")).filter((event) => event.kind === "oauth.device_code_token").length, 1);
+  assert.equal((await exchange()).status, 400);
 });
 
 test("SQL device verification transaction CAS permits exactly one concurrent consumer", async () => {
@@ -366,4 +403,44 @@ test("SQL refresh rotation batch is atomic: duplicate retries converge and only 
   const reuse = await s.rotateRefresh(initial.refresh_token);
   assert.equal(reuse.ok, false);
   if (!reuse.ok) assert.equal(reuse.error, "reuse");
+});
+
+
+test("scheduled retention removes at most 128 expired rows per OAuth table and preserves live rows", async () => {
+  const { store, db } = openStore();
+  await store.ensureBootstrap();
+  const expired = new Date(Date.now() - 60_000).toISOString();
+  const live = new Date(Date.now() + 60_000).toISOString();
+  const tables = {
+    device_codes: {
+      columns: "device_code_hash, user_code, client_id, scope, verification_uri, expires_at, created_at",
+      values: "i, 'user_' || i, 'client_ownmesh_cli', 'ownmesh.read', 'https://cp.test/oauth/device', expiry, expiry",
+    },
+    oauth_auth_codes: {
+      columns: "code_hash, client_id, principal_id, redirect_uri, scope, code_challenge, expires_at, created_at",
+      values: "i, 'client_ownmesh_cli', 'prin_dev', 'http://localhost/cb', 'ownmesh.read', 'challenge', expiry, expiry",
+    },
+    authorize_transactions: {
+      columns: "id, csrf_hash, principal_id, tenant_id, client_id, redirect_uri, scope, code_challenge, expires_at, created_at",
+      values: "i, 'csrf', 'prin_dev', 'ten_default', 'client_ownmesh_cli', 'http://localhost/cb', 'ownmesh.read', 'challenge', expiry, expiry",
+    },
+    device_verification_transactions: {
+      columns: "id, csrf_hash, user_code, principal_id, client_id, scope, expires_at, created_at",
+      values: "i, 'csrf', 'user_' || i, 'prin_dev', 'client_ownmesh_cli', 'ownmesh.read', expiry, expiry",
+    },
+  };
+  for (const [table, { columns, values }] of Object.entries(tables)) {
+    db.prepare(`WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM rows WHERE i < 131)
+      INSERT INTO ${table} (${columns})
+      SELECT ${values} FROM (SELECT i, CASE WHEN i = 131 THEN ? ELSE ? END AS expiry FROM rows)`).run(live, expired);
+  }
+
+  for (const expected of [2, 0]) {
+    await store.runRetentionSweep();
+    for (const table of Object.keys(tables)) {
+      const count = (expiry: string) => db.prepare(`SELECT count(*) AS count FROM ${table} WHERE expires_at = ?`).get(expiry)?.count;
+      assert.equal(count(expired), expected, table);
+      assert.equal(count(live), 1, table);
+    }
+  }
 });

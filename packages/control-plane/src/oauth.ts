@@ -90,7 +90,7 @@ export function captureAuthorizeRequestReceipt(request: Request): void {
 const SUPPORTED_SCOPES = new Set([ // ownmesh.admin: requestable, never advertised (opt-in, #365)
   "ownmesh.read", "ownmesh.write", "ownmesh.exec", "ownmesh.session", "ownmesh.device", "ownmesh.admin", "offline_access",
 ]);
-const DEFAULT_SCOPE = "ownmesh.read ownmesh.device";
+const DEFAULT_SCOPE = "ownmesh.read";
 /** One consent row per requested scope, described from the locale's catalog. */
 function scopeList(locale: AuthLocale, scope: string) {
   const copy: Record<string, string> = authMessages(locale).scopes;
@@ -176,7 +176,7 @@ export function canonicalMcpResource(issuer: string): string | null {
 /**
  * Validate an RFC 8707 `resource` request parameter against the canonical MCP
  * resource. Returns the canonical value on success, null on missing/malformed/
- * mismatched. Path distinctions remain meaningful: only exactly `/mcp` matches.
+ * mismatched. Both public MCP paths resolve to the /mcp audience.
  */
 export function normalizeOAuthResource(raw: unknown, issuer: string): string | null {
   if (typeof raw !== "string" || !raw) return null;
@@ -188,13 +188,8 @@ export function normalizeOAuthResource(raw: unknown, issuer: string): string | n
   } catch {
     return null;
   }
-  if (parsed.username || parsed.password || parsed.hash) return null;
-  // Exact match against canonical (scheme + host + port + path). No prefix or
-  // trailing-slash tolerance: `/mcp/` or `/mcp/other` are different resources.
-  if (parsed.href === canonical || parsed.toString() === canonical) return canonical;
-  // URL serializes `https://host/mcp` canonically; reject anything else.
-  if (raw !== canonical) return null;
-  return canonical;
+  if (parsed.username || parsed.password) return null;
+  return parsed.href === canonical || parsed.href === `${canonical}/v2` ? canonical : null;
 }
 
 /** Loopback hosts allowed for http:// redirect_uris (RFC 8252 §7.3). */
@@ -1239,29 +1234,8 @@ async function handleTokenWithStore(
     } else if (rec.resource !== undefined) {
       return json({ error: "invalid_target", error_description: "resource must match the device code audience" }, { status: 400 });
     }
-    const consumed = await store.consumeApprovedDeviceCode(deviceCode, requestedClient);
-    if (!consumed) return json({ error: "invalid_grant" }, { status: 400 });
-    const principal = consumed.principal_id!;
-    // Fail closed: unknown client or client/principal tenant mismatch is an
-    // invalid grant (never a 500 with binding detail). Retryable D1 throws
-    // delegate to the centralized isRetryableStorageError predicate (no ad-hoc
-    // timeout/quota substrings); the outer handleToken convergence maps them
-    // to the sanitized 503.
-    let tok;
-    try {
-      tok = await store.issueTokens(consumed.client_id, principal, consumed.scope, undefined, undefined, undefined, deviceExchangeResource ?? consumed.resource);
-    } catch (error) {
-      if (isRetryableStorageError(error)) throw error;
-      return json({ error: "invalid_grant" }, { status: 400 });
-    }
-    await store.appendAudit({
-      id: randomId("aud_"),
-      tenant_id: tok.tenant_id,
-      principal_id: principal,
-      kind: "oauth.device_code_token",
-      summary: "device_code exchanged",
-      created_at: nowIso(),
-    });
+    const tok = await store.redeemDeviceCode(deviceCode, requestedClient, deviceExchangeResource);
+    if (!tok) return json({ error: "invalid_grant" }, { status: 400 });
     return json({
       access_token: tok.access_token,
       ...(requireScope(tok.scope, "offline_access") ? { refresh_token: tok.refresh_token } : {}),

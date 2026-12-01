@@ -9,7 +9,7 @@ import { MemoryStore, SqlStore, type SqlDatabase, type SqlStatement } from "./st
 import { sha256Hex } from "./util.ts";
 import { handleToken } from "./oauth.ts";
 
-function openSql(): { store: SqlStore; db: DatabaseSync } {
+function openSql(beforeRead?: (query: string) => Promise<void> | undefined): { store: SqlStore; db: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
   const dir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
   for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) {
@@ -27,6 +27,7 @@ function openSql(): { store: SqlStore; db: DatabaseSync } {
           return api;
         },
         async first<T>(column?: string) {
+          await beforeRead?.(query);
           const row = statement.get(...values) as Record<string, unknown> | undefined;
           return row ? (column ? (row[column] as T) : (row as T)) : null;
         },
@@ -222,6 +223,41 @@ test("SQL rotateRefresh: duplicate rotations converge to one successor", async (
   const replay = await s.rotateRefresh(initial.refresh_token);
   assert.equal(replay.ok, true);
   if (replay.ok) assert.equal(replay.token.access_token, a.token.access_token);
+});
+
+test("SQL refresh retries observe a receipt when a winner commits between the initial read and the ledger read", async () => {
+  let releaseRead!: () => void;
+  let enteredRead!: () => void;
+  let first = true;
+  const pause = new Promise<void>((resolve) => { releaseRead = resolve; });
+  const entered = new Promise<void>((resolve) => { enteredRead = resolve; });
+  const { store, db } = openSql((query) => {
+    if (!first || !query.includes("SELECT refresh_family FROM used_refresh_tokens")) return;
+    first = false;
+    enteredRead();
+    return pause;
+  });
+  await store.ensureBootstrap();
+  const initial = await store.issueTokens("client_ownmesh_cli", "prin_dev", "ownmesh.read offline_access");
+  const delayed = store.rotateRefresh(initial.refresh_token);
+  await entered;
+  try {
+    const winner = await store.rotateRefresh(initial.refresh_token);
+    assert.ok(winner.ok);
+    releaseRead();
+    const retry = await delayed;
+    assert.ok(retry.ok);
+    assert.equal(retry.token.refresh_token, winner.token.refresh_token);
+    assert.ok(await store.getAccess(winner.token.access_token));
+
+    db.prepare("UPDATE refresh_rotation_receipts SET expires_at = ?").run(new Date(Date.now() - 1_000).toISOString());
+    const replay = await store.rotateRefresh(initial.refresh_token);
+    assert.ok(!replay.ok);
+    assert.equal(replay.error, "reuse");
+    assert.equal(await store.getAccess(winner.token.access_token), null);
+  } finally {
+    releaseRead();
+  }
 });
 
 test("SQL rotateRefresh: expired used refresh is invalid_grant not reuse", async () => {

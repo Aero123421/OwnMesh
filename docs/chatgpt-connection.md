@@ -250,48 +250,29 @@ Every tool result carries a stable envelope (also in `structuredContent`):
 | `OWNMESH_E_AUTHORIZATION_REFRESHED` | The operation was never delivered and its authorization was refreshed while it waited. Resubmit the same request; it is authorized under the current credentials |
 
 ### Tool catalog looks stale
-ChatGPT loads the tool catalog when the connector session is established and
-keeps it. If a deployment adds or removes tools while a session is live, the
-client can keep serving the old set — new tools stay invisible and removed ones
-stay callable.
-
-Compare the two generations before changing anything:
+ChatGPT loads the tool catalog when the connector session is established.
+Refresh the connection after a deployment that changes the catalog.
+Both `/mcp` and `/mcp/v2` publish the same compact tool list.
 
 ```bash
-# What this deployment publishes right now (no bearer needed).
 curl -s https://<worker>/mcp | jq '{tools, catalog_revision, service_version}'
 curl -s https://<worker>/health | jq .mcp_catalog
 ```
 
-`catalog_revision` is a SHA-256 over exactly the default published
-`tools/list` bytes, so it changes whenever a tool name, description,
-annotation, or `inputSchema` changes. `catalog_version`, its 1.x compatibility
-range, selected surface, and digest are returned in discovery metadata.
-`/health` exposes the same pair as `mcp_catalog.version` (= `catalog_version`,
-compat major) and `mcp_catalog.revision` (= `catalog_revision`, deploy digest);
-the names differ by surface but the values are identical.
+The catalog revision is a digest of the public tool names, descriptions,
+annotations, and schemas. Compare it with `mcp_catalog.revision` in the health
+response to verify what the Worker is serving.
 
-First determine which OpenAI lifecycle owns the metadata:
+1. Confirm that `service_version` matches the release you deployed.
+2. For a developer-mode connection, refresh the connection in ChatGPT and
+   start a new conversation.
+3. For a published app, scan the tools again, submit the new metadata for
+   review, and publish the approved version.
 
-1. **Confirm the deployment is current.** If `service_version` is behind the
-   release you installed, the deploy did not take effect. `pnpm run
-   deploy:guided` refuses to report success in that case.
-2. **Developer-mode MCP connection:** open the connection in ChatGPT Plugins,
-   select **Refresh**, confirm the metadata, then start a new conversation.
-3. **Published plugin:** OpenAI uses the reviewed metadata snapshot. In the
-   publisher portal select **Scan Tools**, submit a new plugin version for
-   review, and publish the approved version. A Worker deploy, a new chat, or an
-   MCP 404 cannot rewrite that approved snapshot.
-4. Legacy sessions are still catalog-revision fenced with HTTP 404 so clients
-   that actually rediscover on re-initialize converge. Modern clients use the
-   list TTL and request-local metadata. Neither mechanism substitutes for the
-   published-plugin workflow above.
-
-Catalog v2 intentionally removes coding-agent Profile tools and Profile-specific
-session arguments. Clients must rediscover tools and launch external CLIs with
-exact generic `program`/`args`. CI compares releases to
-`release/mcp-catalog-baseline-v2.json` and blocks further unversioned breaking
-changes; catalog v1 is historical evidence only.
+Discover the current tools with `tools/list`. Use `ownmesh_exec` with
+`action: "run"` and exact `program` and `args` to launch an external CLI.
+The [spec bundle](../spec-bundle/schemas/mcp-tool-catalog.json) lists the
+published tools and their arguments.
 
 ### Recovery contract (transient failure vs reauth vs offline vs unknown)
 

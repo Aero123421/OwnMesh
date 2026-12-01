@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
   "catalog_version": 2,
-  "catalog_revision": "c274721bd52f73e7",
-  "source": "packages/control-plane/src/mcp.ts:PUBLISHED_MCP_TOOLS"
+  "catalog_revision": "0ba5fbc29f12a9f6",
+  "source": "packages/control-plane/src/mcp-v2-catalog.ts:MCP_V2_TOOLS"
 }

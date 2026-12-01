@@ -34,14 +34,15 @@ test("MCP limiter rejects before storage and never exposes the bearer", async ()
   );
   assert.equal(response.status, 429);
   assert.equal(response.headers.get("retry-after"), "60");
-  assert.equal(credentialKeys.length, 1);
+  assert.equal(credentialKeys.length, 2);
+  assert.equal(credentialKeys[0], addressKeys[0], "the strict address budget is charged too");
   assert.equal(addressKeys.length, 1);
   for (const key of [...credentialKeys, ...addressKeys]) {
     assert.equal(key.includes("at_distinctive_secret"), false);
     assert.equal(key.includes("192.0.2.20"), false);
   }
   assert.ok(addressKeys[0]!.includes(":addr:"));
-  assert.ok(credentialKeys[0]!.includes(":cred:"));
+  assert.ok(credentialKeys[1]!.includes(":cred:"));
 });
 
 /**
@@ -143,15 +144,37 @@ test("only the explicit loopback dev bypass skips rate limiting", async () => {
   assert.equal(remoteKeys.length, 1);
 });
 
-test("SRE lockdown and containment mutations share the auth limiter", async () => {
-  for (const path of ["/v2/admin/lockdown", "/v2/admin/lockdown/lift", "/v1/devices/dev_abc/contain", "/v1/devices/dev_abc/wipe-ack"]) {
-    const captured: string[] = [];
+test("lockdown and containment share an emergency bucket independent of ordinary traffic", async () => {
+  const ordinary: string[] = [];
+  const emergency: string[] = [];
+  const env = { AUTH_RATE_LIMITER: limiter(ordinary, false), EMERGENCY_RATE_LIMITER: limiter(emergency, false) };
+  for (const path of ["/v2/admin/lockdown", "/v2/admin/lockdown/lift", "/v1/devices/dev_abc/contain"]) {
     const response = await worker.fetch(
       new Request(`https://cp.test${path}`, { method: "POST", headers: { "cf-connecting-ip": "192.0.2.30" }, body: "{}" }),
-      { AUTH_RATE_LIMITER: limiter(captured, false) },
-      {} as ExecutionContext,
+      env, {} as ExecutionContext,
     );
     assert.equal(response.status, 429, path);
-    assert.equal(captured.length, 1, path);
   }
+  assert.deepEqual(ordinary, []);
+  assert.equal(emergency.length, 3);
+  assert.equal(new Set(emergency).size, 1);
+});
+
+test("public routes charge the same strict address budget regardless of supplied credentials", async () => {
+  const strict: string[] = [];
+  const env = { AUTH_RATE_LIMITER: limiter(strict, false) };
+  for (const [path, method] of [
+    ["/oauth/device_authorization", "POST"], ["/oauth/token", "POST"], ["/auth/passkey/options", "POST"],
+    ["/oauth/authorize", "GET"], ["/not-found", "GET"], ["/.well-known/oauth-protected-resource/mcp/v2", "GET"],
+  ]) {
+    const variants: Record<string, string>[] = [{}, { authorization: "Bearer placeholder" }, { cookie: "session=placeholder" }];
+    for (const headers of variants) {
+      const response = await worker.fetch(new Request(`https://cp.test${path}`, {
+        method, headers: { ...headers, "cf-connecting-ip": "203.0.113.4" },
+      }), env, {} as ExecutionContext);
+      assert.equal(response.status, 429, path);
+    }
+  }
+  assert.equal(strict.length, 18);
+  assert.equal(new Set(strict).size, 1);
 });

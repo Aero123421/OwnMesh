@@ -8,8 +8,8 @@
  *  2. fans out `control.lockdown` + WS close 4008 to every registered
  *     DeviceRoom (plus active D1 devices when D1 answers), 6 rooms at a time;
  *  3. best effort, revokes in one D1 batch every OAuth refresh family that
- *     has a token issued before the trigger, and every owner session opened
- *     before it — if D1 is down, `revocation_pending` stays set and lifting
+ *     has a token issued before the propagation cutoff, and every owner
+ *     session opened before the cutoff — if D1 is down, `revocation_pending` stays set and lifting
  *     is refused until that revocation succeeds;
  *  4. seals the record (HMAC) and appends it to the audit ledger.
  *
@@ -42,6 +42,12 @@ export const EMPTY_LOCKDOWN: LockdownRecord = {
   epoch: 0, active: false, reason: null, triggered_by: null, triggered_at_ms: null,
   expires_at_ms: null, lifted_at_ms: null, revocation_pending: false, seal: null,
 };
+
+export const LOCKDOWN_GATE_CACHE_MS = 1_000;
+
+export function lockdownCutoffMs(triggeredAt: number): number {
+  return triggeredAt + LOCKDOWN_GATE_CACHE_MS + 1_000;
+}
 
 /** A TTL only ends a lockdown whose pre-trigger credentials D1 has already revoked. */
 export function lockdownActive(record: LockdownRecord, nowMs = Date.now()): boolean {
@@ -125,11 +131,18 @@ export async function revokeIssuedBefore(db: SqlDatabase, cutoffMs: number, reco
        AND refresh_family IN (SELECT DISTINCT refresh_family FROM oauth_tokens WHERE created_at < ?)`,
     ).bind(cutoff),
     db.prepare(`UPDATE owner_sessions SET revoked_at = ? WHERE revoked_at IS NULL AND created_at < ?`).bind(now, cutoff),
+    // Lift repeats the token/session sweep for the propagation window. The
+    // principal epoch advances only once per recorded lockdown epoch.
+    db.prepare(
+      `UPDATE principals SET revocation_epoch = revocation_epoch + 1, revocation_reason = 'lockdown'
+       WHERE revocation_epoch >= 1 AND COALESCE((SELECT epoch FROM lockdown_state WHERE id = 1), 0) < ?`,
+    ).bind(record.epoch),
     db.prepare(
       `INSERT INTO lockdown_state (id, epoch, active, reason, triggered_by, triggered_at_ms, expires_at_ms)
        VALUES (1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET epoch = excluded.epoch, active = excluded.active, reason = excluded.reason,
-         triggered_by = excluded.triggered_by, triggered_at_ms = excluded.triggered_at_ms, expires_at_ms = excluded.expires_at_ms`,
+         triggered_by = excluded.triggered_by, triggered_at_ms = excluded.triggered_at_ms, expires_at_ms = excluded.expires_at_ms
+       WHERE excluded.epoch >= lockdown_state.epoch`,
     ).bind(record.epoch, record.active ? 1 : 0, record.reason, record.triggered_by, record.triggered_at_ms, record.expires_at_ms),
   ]);
 }
@@ -168,9 +181,16 @@ async function hmacHex(secret: string, message: string): Promise<string> {
   return [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function deleteChunked(storage: DurableObjectStorage, keys: string[]): Promise<void> {
+  for (let offset = 0; offset < keys.length; offset += 128) {
+    await storage.delete(keys.slice(offset, offset + 128));
+  }
+}
+
 export class LockdownCoordinatorDO {
   private readonly state: DurableObjectState;
   private readonly env: CoordinatorEnv;
+  private chain: Promise<unknown> = Promise.resolve();
 
   constructor(state: DurableObjectState, env: CoordinatorEnv) {
     this.state = state;
@@ -195,7 +215,7 @@ export class LockdownCoordinatorDO {
     const nonceKey = NONCE_PREFIX + (body.break_glass as BreakGlassProof).nonce;
     const seen = await this.state.storage.list<number>({ prefix: NONCE_PREFIX });
     const expired = [...seen].filter(([, exp]) => exp <= now).map(([key]) => key);
-    if (expired.length > 0) await this.state.storage.delete(expired);
+    await deleteChunked(this.state.storage, expired);
     if (seen.has(nonceKey) && (seen.get(nonceKey) as number) > now) return { ok: false, error: "break_glass_replay", status: 409 };
     await this.state.storage.put(nonceKey, now + 2 * BREAK_GLASS_WINDOW_MS);
     return { ok: true };
@@ -217,8 +237,9 @@ export class LockdownCoordinatorDO {
     const now = Date.now();
     const listed = await this.state.storage.list<number>({ prefix: ROOM_PREFIX });
     const stale = [...listed].filter(([, at]) => now - at > ROOM_TTL_MS).map(([key]) => key);
-    if (stale.length > 0) await this.state.storage.delete(stale);
-    const ids = new Set([...listed.keys()].filter((key) => !stale.includes(key)).map((key) => key.slice(ROOM_PREFIX.length)));
+    await deleteChunked(this.state.storage, stale);
+    for (const key of stale) listed.delete(key);
+    const ids = new Set([...listed.keys()].map((key) => key.slice(ROOM_PREFIX.length)));
     const db = this.db();
     if (db) {
       try {
@@ -272,7 +293,12 @@ export class LockdownCoordinatorDO {
     const db = this.db();
     if (!db || record.triggered_at_ms === null) return false;
     try {
-      await revokeIssuedBefore(db, record.triggered_at_ms, record);
+      const cutoff = lockdownCutoffMs(record.triggered_at_ms);
+      // Wait out cached inactive state before sweeping, including when a TTL
+      // can lift lockdown without a later operator request.
+      const remainingMs = cutoff - Date.now();
+      if (remainingMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, remainingMs));
+      await revokeIssuedBefore(db, cutoff, record);
       return true;
     } catch {
       return false;
@@ -304,6 +330,8 @@ export class LockdownCoordinatorDO {
     const fanout = await this.fanOut(record.epoch);
     const revoked = await this.tryRevoke(record);
     record = await this.seal({ ...record, revocation_pending: !revoked });
+    const latest = await this.record();
+    if (latest.epoch !== record.epoch || !latest.active) return json({ error: "lockdown_epoch_changed" }, { status: 409 });
     await this.state.storage.put(RECORD_KEY, record);
     const detail = { epoch: record.epoch, rooms_notified: fanout.notified, rooms_failed: fanout.failed, d1_revoked: revoked };
     await appendAuditLedger(this.env, { kind: "lockdown.triggered", actor: auth.actor, subject: "global", detail });
@@ -315,11 +343,12 @@ export class LockdownCoordinatorDO {
     if (auth instanceof Response) return auth;
     const record = await this.record();
     if (!record.active) return json({ ok: true, lockdown: record, already_lifted: true });
-    // Always re-run the cutoff revocation: it also catches tokens minted in the propagation window.
     if (!(await this.tryRevoke(record))) {
       await this.state.storage.put(RECORD_KEY, { ...record, revocation_pending: true });
       return json({ error: "revocation_pending", detail: "D1 must revoke pre-lockdown credentials before lift" }, { status: 409 });
     }
+    const latest = await this.record();
+    if (latest.epoch !== record.epoch || !latest.active) return json({ error: "lockdown_epoch_changed" }, { status: 409 });
     const lifted = await this.seal({ ...record, active: false, revocation_pending: false, lifted_at_ms: Date.now() });
     await this.state.storage.put(RECORD_KEY, lifted);
     await this.db()?.prepare(`UPDATE lockdown_state SET active = 0 WHERE id = 1 AND epoch = ?`).bind(lifted.epoch).run().catch(() => undefined);
@@ -338,8 +367,12 @@ export class LockdownCoordinatorDO {
       await this.state.storage.put(ROOM_PREFIX + body.device_id, Date.now());
       return json({ ok: true });
     }
-    if (url.pathname === "/trigger") return this.trigger(body);
-    if (url.pathname === "/lift") return this.lift(body);
+    if (url.pathname === "/trigger" || url.pathname === "/lift") {
+      const mutate = () => url.pathname === "/trigger" ? this.trigger(body) : this.lift(body);
+      const result = this.chain.then(mutate);
+      this.chain = result.catch(() => undefined);
+      return result;
+    }
     return json({ error: "not_found" }, { status: 404 });
   }
 }

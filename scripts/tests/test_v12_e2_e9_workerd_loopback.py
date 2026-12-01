@@ -37,7 +37,7 @@ E4_E9_ACCEPTANCE_ROWS: tuple[tuple[str, str], ...] = (
         "E8",
         "networkless elevated broker Full Access mint/custody; Windows SCM dispatcher exists but SYSTEM enrollment migration/install is intentionally OPEN",
     ),
-    ("E9", "authenticated resumable transfer send/get/list/status/cancel"),
+    ("E9", "authenticated resumable transfer runtime and compact MCP approval gates"),
 )
 
 
@@ -79,10 +79,10 @@ def main() -> int:
     if not E9.is_file():
         print(f"missing E9 proof script: {E9}", file=sys.stderr)
         return 1
-    print(f"==> {E9.name} (E9 public two-Agent production path)", flush=True)
+    print(f"==> {E9.name} (E9 compact MCP and two-Agent transfer runtime)", flush=True)
     result = subprocess.run([sys.executable, str(E9)], cwd=ROOT, check=False)
     if result.returncode != 0:
-        print("E9 public two-Agent workerd proof failed; v1.2 E2-E9 gate red", file=sys.stderr)
+        print("E9 two-Agent workerd proof failed; v1.2 E2-E9 gate red", file=sys.stderr)
         return result.returncode
 
     # Proven real-path rows for this entrypoint. Only list rows with an actual
@@ -95,27 +95,28 @@ def main() -> int:
             "public MCP/workerd/Agent/ownmeshd route"
         ),
         "E5": (
-            "persistent sidecar PTY with exact controller leases, raw bounded "
-            "cursor replay for multiple workspace-granted observers, daemon/Agent "
+            "persistent sidecar PTY with exact controller leases, public spotlighted "
+            "replay and internal raw cursor replay, daemon/Agent "
             "restart reattach retaining the same PTY PID and output, handoff/detach/"
             "expiry reclaim, and stale token/nonce mutation denial"
         ),
         "E6": (
             "generic external CLI execution through public MCP/workerd/Agent/"
-            "ownmeshd with exact program/args binding, bounded raw cursor replay, "
+            "ownmeshd with exact program/args binding, internal bounded raw cursor replay, "
             "and exact sidecar cleanup"
         ),
         "E7": (
-            "nested temporary Git repository through public MCP/workerd/Agent/"
-            "ownmeshd: pinned argv-only `git apply` changes two files without ref "
+            "internal review start and public compact Git/receipt queries through "
+            "workerd/Agent/ownmeshd: pinned argv-only `git apply` changes two files without ref "
             "or index mutation; separate pass/fail tests; bounded status/diff and "
             "typed multi-page digest/cursor output; idempotency/conflict, ACL "
             "cross-workspace and invalid-repository rejection, stale-HEAD denial, "
             "and generic exact-bound cancellation reaching process-tree termination"
         ),
         "E9": (
-            "public MCP/workerd/TransferRoom with two distinct real Agent/ownmeshd "
-            "identities: bounded binary and zero-byte send/get/list/status, exact "
+            "public compact transfer plan/status/list/cancel and send/export approval gates; "
+            "internal workerd/TransferRoom send/export with two real Agent/ownmeshd "
+            "identities: bounded binary and zero-byte transfers, exact "
             "artifact paging/hash, 32 MiB destination disconnect/restart from the "
             "durable ACK cursor under a fresh epoch/fence, partial cancellation "
             "cleanup, no-overwrite and owner/tenant/workspace binding denials, plus "

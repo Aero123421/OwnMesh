@@ -6,8 +6,8 @@ import {
   MCP_CATALOG_COMPATIBILITY,
   MCP_CATALOG_VERSION,
   MCP_TOOLS,
-  mcpCatalogRevision,
 } from "./mcp.ts";
+import { MCP_V2_CATALOG_VERSION, mcpV2CatalogRevision } from "./mcp-v2-catalog.ts";
 
 type BaselineTool = {
   name: string;
@@ -43,23 +43,14 @@ async function currentReceipt(): Promise<Pick<CatalogBaseline, "schema_version" 
   >;
 }
 
-/**
- * ChatGPT published plugins invoke a reviewed metadata snapshot until the
- * publisher scans, submits, and publishes a replacement. This gate models a
- * snapshot-A client against server B: every old name stays callable, and its
- * old arguments retain their meaning. Additive optional fields/tools pass;
- * new required fields, removed properties, or changed property semantics do
- * not. A deliberate break requires a new catalog major and baseline, not a
- * test edit that silently blesses the break.
- */
-test("current catalog receipt exactly matches the published registry", async () => {
+test("current catalog receipt exactly matches the public compact registry", async () => {
   const current = await currentReceipt();
   assert.equal(current.schema_version, 1);
-  assert.equal(current.catalog_version, MCP_CATALOG_VERSION);
-  assert.equal(current.catalog_revision, await mcpCatalogRevision());
+  assert.equal(current.catalog_version, MCP_V2_CATALOG_VERSION);
+  assert.equal(current.catalog_revision, await mcpV2CatalogRevision());
 });
 
-test("published catalog remains callable and schema-compatible with the release baseline", async () => {
+test("internal tool implementations retain their baseline schemas and annotations", async () => {
   const previous = await baseline();
   assert.equal(previous.schema_version, 1);
   assert.ok(previous.catalog_version >= MCP_CATALOG_COMPATIBILITY.min_version);

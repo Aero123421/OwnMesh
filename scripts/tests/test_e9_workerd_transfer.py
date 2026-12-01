@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
-"""E9 public-path transfer acceptance (two real ownmeshd Agents).
+"""E9 compact MCP and transfer runtime acceptance (two real ownmeshd Agents).
 
 This deliberately uses no mock Agent, direct runtime IPC, or synthetic DeviceRoom
 message.  Both identities are independently provisioned and connect to local
-Wrangler/workerd.  The only control surface is public ``/mcp``.
-
-The test is intentionally fail-closed: it proves the cases that a production
-client can drive without obtaining an internal bearer.  Fault injection that
-would require a transfer ticket is recorded as a coverage gap rather than
-pretended to be a public-path proof.
+Wrangler/workerd. Public MCP covers plan, status, list, cancel and the send
+and export approval gates. The loopback core fixture drives send and export
+for the byte transfer, durable resume and custody checks.
 """
 
 from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 import os
@@ -26,12 +24,15 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 
 from test_e2_workerd_loopback import (
     CONTROL_PLANE,
+    CORE_WORKER,
     ROOT,
     RetryingTemporaryDirectory,
     executable,
+    fixture_grant_sql,
     free_port,
     mcp_call,
     mcp_expect_rejected,
@@ -79,7 +80,7 @@ def daemon_env(
     keystore = state / "keystore"
     workspace = state / "workspace"
     for path in (config, state, runtime, cache, keystore, workspace):
-        path.mkdir(parents=True, exist_ok=True)
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
     (state / "workspaces.json").write_text(json.dumps({"schema_version": 1, "workspaces": [{
         "id": f"ws_{device_id}", "root": str(workspace.resolve()), "label": device_id,
     }]}), encoding="utf-8")
@@ -120,16 +121,15 @@ def assert_workspace_ready(
     device: str,
     workspace: str,
     path: Path,
-    marker: str,
     rpc: int,
 ) -> None:
     # The ready handshake publishes and activates the pre-seeded device-local
     # registry before exposing the Agent as ready. Re-adding the same id through
     # MCP is therefore a real conflict. Route a list through the live Agent and
     # verify both the authoritative root and Control Plane activation instead.
-    started = public_call(issuer, token, "ownmesh_workspace_list", {
-        "device_id": device, "async": True,
-        "idempotency_key": f"e9-workspace-list-{marker}-{device}",
+    started = public_call(issuer, token, "ownmesh_inspect", {
+        "mode": "workspaces",
+        "device_id": device,
     }, rpc)
     done = wait_operation(issuer, token, op_id(started), want={"completed"}, timeout_s=45)
     data = done.get("data")
@@ -147,21 +147,24 @@ def assert_workspace_ready(
         raise RuntimeError(f"workspace {workspace} was not activated before ready: {done}")
 
 
-def advance_until_terminal(issuer: str, token: str, transfer_id: str, marker: str) -> dict[str, object]:
-    """The public coordinator is deliberately stepwise; drive only its MCP API."""
+CoreCall = Callable[[str, dict[str, object], int], dict[str, object]]
+
+
+def advance_until_terminal(issuer: str, token: str, call_core: CoreCall, transfer_id: str, marker: str) -> dict[str, object]:
+    """Drive the stepwise coordinator while observing through public v2."""
     last: dict[str, object] = {}
     # A deliberately killed Agent can leave the peer waiting for the bounded
     # 30-second Room ACK timeout before both retry receipts are durable. Allow
     # several fresh-fence generations without weakening any product deadline.
     for attempt in range(480):
-        status = public_call(issuer, token, "ownmesh_transfer_status", {"transfer_id": transfer_id}, 3000 + attempt)
+        status = public_call(issuer, token, "ownmesh_artifact", {"action": "status", "transfer_id": transfer_id}, 3000 + attempt)
         transfer = (status.get("data") or {}).get("transfer") if isinstance(status.get("data"), dict) else None
         if isinstance(transfer, dict):
             state = str(transfer.get("state") or "")
             if state in {"completed", "failed", "cancelled"}:
                 return status
         last = status
-        public_call(issuer, token, "ownmesh_transfer_send", {
+        call_core("ownmesh_transfer_send", {
             # A send idempotency key binds the entire state-machine advance;
             # retries must carry the original key rather than creating a new
             # public mutation identity for every polling iteration.
@@ -180,13 +183,13 @@ def transfer_state(status: dict[str, object]) -> tuple[str, dict[str, object]]:
 
 
 def advance_until_state(
-    issuer: str, token: str, transfer_id: str, marker: str, wanted: set[str]
+    issuer: str, token: str, call_core: CoreCall, transfer_id: str, marker: str, wanted: set[str]
 ) -> dict[str, object]:
-    """Advance through public send calls, stopping before the wanted state mutates again."""
+    """Advance through send calls, stopping before the wanted state changes again."""
     last: dict[str, object] = {}
     for attempt in range(80):
         status = public_call(
-            issuer, token, "ownmesh_transfer_status", {"transfer_id": transfer_id}, 6000 + attempt
+            issuer, token, "ownmesh_artifact", {"action": "status", "transfer_id": transfer_id}, 6000 + attempt
         )
         state, _ = transfer_state(status)
         if state in wanted:
@@ -194,9 +197,7 @@ def advance_until_state(
         if state in {"completed", "failed", "cancelled"}:
             raise RuntimeError(f"transfer reached {state} before {sorted(wanted)}: {status}")
         last = status
-        public_call(
-            issuer,
-            token,
+        call_core(
             "ownmesh_transfer_send",
             {"transfer_id": transfer_id, "idempotency_key": f"e9-send-{marker}"},
             7000 + attempt,
@@ -205,13 +206,13 @@ def advance_until_state(
     raise RuntimeError(f"transfer did not reach {sorted(wanted)}: {last}")
 
 
-def artifact_bytes(issuer: str, token: str, transfer_id: str) -> bytes:
+def artifact_bytes(issuer: str, token: str, call_core: CoreCall, transfer_id: str) -> bytes:
     output = bytearray()
     offset = 0
     for page in range(128):
-        requested = public_call(issuer, token, "ownmesh_transfer_get", {
+        requested = structured(call_core("ownmesh_transfer_get", {
             "transfer_id": transfer_id, "offset": offset, "max_bytes": 32768,
-        }, 5000 + page)
+        }, 5000 + page))
         completed = wait_operation(issuer, token, op_id(requested), want={"completed"}, timeout_s=45)
         data = completed.get("data") if isinstance(completed.get("data"), dict) else {}
         encoded = data.get("content_base64") if isinstance(data, dict) else None
@@ -449,6 +450,9 @@ def main() -> int:
     device_source, device_destination = f"dev_e9_source_{marker}", f"dev_e9_destination_{marker}"
     credential_source, credential_destination = f"dcred_{secrets.token_urlsafe(32)}", f"dcred_{secrets.token_urlsafe(32)}"
     access = f"atk_{secrets.token_urlsafe(24)}"
+    reader = f"atk_{secrets.token_urlsafe(24)}"
+    core_key = secrets.token_hex(32)
+    call_core = partial(mcp_call, issuer, access, core_key=core_key)
     member = f"atk_{secrets.token_urlsafe(24)}"
     foreign = f"atk_{secrets.token_urlsafe(24)}"
     session_secret = secrets.token_hex(32)
@@ -499,50 +503,75 @@ def main() -> int:
                 "INSERT INTO tenant_members (tenant_id,principal_id,role,created_at) VALUES ('ten_e9','prin_e9','owner'," + repr(now) + ");",
                 "INSERT INTO tenant_members (tenant_id,principal_id,role,created_at) VALUES ('ten_e9','prin_member','member'," + repr(now) + ");",
                 "INSERT INTO tenant_members (tenant_id,principal_id,role,created_at) VALUES ('ten_foreign','prin_foreign','owner'," + repr(now) + ");",
-                "INSERT INTO oauth_tokens (access_token_hash,client_id,principal_id,scope,refresh_family,refresh_used,revoked,expires_at,created_at) VALUES (" + repr(digest(access)) + ",'client_e9','prin_e9'," + repr(scope) + ",'e9',0,0," + repr(expires) + "," + repr(now) + ");",
-                "INSERT INTO oauth_tokens (access_token_hash,client_id,principal_id,scope,refresh_family,refresh_used,revoked,expires_at,created_at) VALUES (" + repr(digest(member)) + ",'client_member','prin_member'," + repr(scope) + ",'member',0,0," + repr(expires) + "," + repr(now) + ");",
-                "INSERT INTO oauth_tokens (access_token_hash,client_id,principal_id,scope,refresh_family,refresh_used,revoked,expires_at,created_at) VALUES (" + repr(digest(foreign)) + ",'client_foreign','prin_foreign'," + repr(scope) + ",'foreign',0,0," + repr(expires) + "," + repr(now) + ");",
+                fixture_grant_sql(access, "client_e9", "prin_e9", scope, "e9", issuer, now),
+                fixture_grant_sql(reader, "client_e9", "prin_e9", scope, "e9_reader", issuer, now),
+                fixture_grant_sql(member, "client_member", "prin_member", scope, "member", issuer, now),
+                fixture_grant_sql(foreign, "client_foreign", "prin_foreign", scope, "foreign", issuer, now),
                 *["INSERT INTO devices (id,tenant_id,principal_id,name,public_key,revoked,created_at,status) VALUES (" + repr(device) + ",'ten_e9','prin_e9'," + repr(device) + "," + repr(key) + ",0," + repr(now) + ",'active');" for device, key in ((device_source, source_key), (device_destination, destination_key))],
                 *["INSERT INTO device_credentials (credential_hash,device_id,tenant_id,principal_id,role,expires_at,revoked,created_at) VALUES (" + repr(digest(credential)) + "," + repr(device) + ",'ten_e9','prin_e9','agent'," + repr(expires) + ",0," + repr(now) + ");" for device, credential in ((device_source, credential_source), (device_destination, credential_destination))],
             ])
             run_checked(wrangler(corepack, "d1", "execute", "DB", "--local", "--persist-to", str(persist), "--command", sql), cwd=CONTROL_PLANE, env=source_env)
             log = (temp / "wrangler.log").open("wb")
-            wrangler_process = subprocess.Popen(wrangler(corepack, "dev", "--local", "--ip", "127.0.0.1", "--port", str(port), "--persist-to", str(persist), "--var", f"OAUTH_ISSUER:{issuer}", "--var", "OWNMESH_DEV_AUTH_BYPASS:true", "--var", f"SESSION_SECRET:{session_secret}", "--var", f"OWNER_TOKEN_HASH:{owner_token_hash}", "--var", f"OWNMESH_ALLOWED_ORIGINS:{issuer}", "--log-level", "info", "--show-interactive-dev-session", "false"), cwd=CONTROL_PLANE, env=source_env, stdout=log, stderr=subprocess.STDOUT)
+            wrangler_process = subprocess.Popen(
+                wrangler(
+                    corepack, "dev", CORE_WORKER, "--config", str(CONTROL_PLANE / "wrangler.jsonc"),
+                    "--local", "--ip", "127.0.0.1", "--port", str(port), "--persist-to", str(persist),
+                    "--var", f"OAUTH_ISSUER:{issuer}", "--var", f"LOOPBACK_CORE_KEY:{core_key}",
+                    "--var", "OWNMESH_DEV_AUTH_BYPASS:true", "--var", f"SESSION_SECRET:{session_secret}",
+                    "--var", f"OWNER_TOKEN_HASH:{owner_token_hash}", "--var", f"OWNMESH_ALLOWED_ORIGINS:{issuer}",
+                    "--log-level", "info", "--show-interactive-dev-session", "false",
+                ),
+                cwd=CONTROL_PLANE, env=source_env, stdout=log, stderr=subprocess.STDOUT,
+            )
             log.close(); wait_for_health(issuer, wrangler_process)
             binary = artifact_dir / "ownmeshd" if artifact_dir else ROOT / "target" / "debug" / ("ownmeshd.exe" if os.name == "nt" else "ownmeshd")
             source_log, destination_log = temp / "source.log", temp / "destination.log"
             source_process = start_daemon(binary, source_env, source_log); destination_process = start_daemon(binary, destination_env, destination_log)
             wait_agent(source_process, source_log, source_root / "state"); wait_agent(destination_process, destination_log, destination_root / "state")
             source_ws, destination_ws = f"ws_{device_source}", f"ws_{device_destination}"
-            assert_workspace_ready(issuer, access, device_source, source_ws, source_root / "state" / "workspace", marker, 10)
-            assert_workspace_ready(issuer, access, device_destination, destination_ws, destination_root / "state" / "workspace", marker, 11)
+            assert_workspace_ready(issuer, reader, device_source, source_ws, source_root / "state" / "workspace", 10)
+            assert_workspace_ready(issuer, reader, device_destination, destination_ws, destination_root / "state" / "workspace", 11)
             content = hashlib.shake_256((marker + "-primary").encode()).digest(196_864) + b"\x00E9\xff\x00tail"  # 196,873 bytes: >=3 64-KiB chunks
             source_file = source_root / "state" / "workspace" / "input.bin"; source_file.write_bytes(content)
-            planned = public_call(issuer, access, "ownmesh_transfer_plan", {"source_device_id": device_source, "destination_device_id": device_destination, "source_workspace_id": source_ws, "destination_workspace_id": destination_ws, "source_path": "input.bin", "destination_path": "output.bin", "idempotency_key": f"e9-plan-{marker}"}, 20)
+            planned = public_call(issuer, access, "ownmesh_copy", {"action": "plan", "source_device_id": device_source, "destination_device_id": device_destination, "source_workspace_id": source_ws, "destination_workspace_id": destination_ws, "source_path": "input.bin", "destination_path": "output.bin", "idempotency_key": f"e9-plan-{marker}"}, 20)
             transfer_id = op_id(planned)
-            terminal = advance_until_terminal(issuer, access, transfer_id, marker)
+            for name, arguments, rpc in (
+                ("ownmesh_copy", {"action": "send", "transfer_id": transfer_id,
+                                  "idempotency_key": f"e9-send-{marker}"}, 201),
+                ("ownmesh_artifact", {"action": "export", "transfer_id": transfer_id}, 202),
+            ):
+                rejected = mcp_expect_rejected(issuer, access, name, arguments, rpc)
+                if (rejected.get("error") != "fresh_approval_required"
+                        or rejected.get("reason") != "cross_device_or_client_export_requires_fresh_approval"
+                        or rejected.get("next_action") != "approval_hold_not_available"):
+                    raise RuntimeError(f"public {name} did not enforce the fresh approval gate: {rejected}")
+            destination_file = destination_root / "state" / "workspace" / "output.bin"
+            if destination_file.exists():
+                raise RuntimeError("approval-gated public send wrote the destination")
+            terminal = advance_until_terminal(issuer, reader, call_core, transfer_id, marker)
             transfer = ((terminal.get("data") or {}).get("transfer") if isinstance(terminal.get("data"), dict) else None)
             if not isinstance(transfer, dict) or transfer.get("state") != "completed":
                 raise RuntimeError(f"real two-Agent transfer did not complete: {terminal}")
-            received = artifact_bytes(issuer, access, transfer_id)
+            received = artifact_bytes(issuer, reader, call_core, transfer_id)
             if received != content or hashlib.sha256(received).hexdigest() != hashlib.sha256(content).hexdigest():
-                raise RuntimeError("public artifact pages did not reconstruct source bytes exactly")
-            if (destination_root / "state" / "workspace" / "output.bin").read_bytes() != content:
-                raise RuntimeError("destination file differs from public artifact")
+                raise RuntimeError("artifact pages did not reconstruct source bytes exactly")
+            if destination_file.read_bytes() != content:
+                raise RuntimeError("destination file differs from transfer artifact")
             # Empty artifacts still use the authenticated finish/finish_ack
             # protocol; they must not be synthesized as a metadata-only
             # completion by the coordinator.
             (source_root / "state" / "workspace" / "empty.bin").write_bytes(b"")
-            empty_plan = public_call(issuer, access, "ownmesh_transfer_plan", {
+            empty_plan = public_call(issuer, access, "ownmesh_copy", {
+                "action": "plan",
                 "source_device_id": device_source, "destination_device_id": device_destination,
                 "source_workspace_id": source_ws, "destination_workspace_id": destination_ws,
                 "source_path": "empty.bin", "destination_path": "empty-output.bin",
                 "idempotency_key": f"e9-empty-plan-{marker}",
             }, 24)
             empty_transfer_id = op_id(empty_plan)
-            empty_terminal = advance_until_terminal(issuer, access, empty_transfer_id, marker + "-empty")
-            if "completed" not in json.dumps(empty_terminal) or artifact_bytes(issuer, access, empty_transfer_id) != b"":
-                raise RuntimeError(f"zero-byte public transfer failed: {empty_terminal}")
+            empty_terminal = advance_until_terminal(issuer, reader, call_core, empty_transfer_id, marker + "-empty")
+            if "completed" not in json.dumps(empty_terminal) or artifact_bytes(issuer, reader, call_core, empty_transfer_id) != b"":
+                raise RuntimeError(f"zero-byte transfer failed: {empty_terminal}")
             if (destination_root / "state" / "workspace" / "empty-output.bin").read_bytes() != b"":
                 raise RuntimeError("zero-byte destination artifact was not published")
 
@@ -551,7 +580,8 @@ def main() -> int:
             # a fresh epoch/fence to resume, rather than retransferring from 0.
             resume_content = hashlib.shake_256((marker + "-resume").encode()).digest(32 * 1024 * 1024) + b"\x00resume\xff"  # >32 MiB
             (source_root / "state" / "workspace" / "resume.bin").write_bytes(resume_content)
-            resume_plan = public_call(issuer, access, "ownmesh_transfer_plan", {
+            resume_plan = public_call(issuer, access, "ownmesh_copy", {
+                "action": "plan",
                 "source_device_id": device_source, "destination_device_id": device_destination,
                 "source_workspace_id": source_ws, "destination_workspace_id": destination_ws,
                 "source_path": "resume.bin", "destination_path": "resume-output.bin",
@@ -559,13 +589,13 @@ def main() -> int:
             }, 29)
             resume_transfer_id = op_id(resume_plan)
             advance_until_state(
-                issuer, access, resume_transfer_id, marker + "-resume", {"destination_preflight"}
+                issuer, reader, call_core, resume_transfer_id, marker + "-resume", {"destination_preflight"}
             )
-            # A public send may return after dispatching the source-boundary
+            # A send may return after dispatching the source-boundary
             # revalidation while the transfer still reports destination_preflight.
             # Wait on the public state machine instead of assuming runner timing.
             resume_started = advance_until_state(
-                issuer, access, resume_transfer_id, marker + "-resume", {"sending"}
+                issuer, reader, call_core, resume_transfer_id, marker + "-resume", {"sending"}
             )
             started_state, started_meta = transfer_state(resume_started)
             if started_state != "sending" or started_meta.get("epoch") != 1 or started_meta.get("fence") != 1:
@@ -609,7 +639,7 @@ def main() -> int:
                 after_bytes=restart_log_offset,
             )
             resume_terminal = advance_until_terminal(
-                issuer, access, resume_transfer_id, marker + "-resume"
+                issuer, reader, call_core, resume_transfer_id, marker + "-resume"
             )
             resume_state, resume_meta = transfer_state(resume_terminal)
             if resume_state != "completed" or int(resume_meta.get("epoch") or 0) < 2 or int(resume_meta.get("fence") or 0) < 2:
@@ -643,7 +673,8 @@ def main() -> int:
             # must be removed, and only a bounded cancelled replay journal may remain.
             cancel_content = hashlib.shake_256((marker + "-cancel").encode()).digest(32 * 1024 * 1024) + b"\x00cancel\xfe"
             (source_root / "state" / "workspace" / "cancel.bin").write_bytes(cancel_content)
-            cancel_plan = public_call(issuer, access, "ownmesh_transfer_plan", {
+            cancel_plan = public_call(issuer, access, "ownmesh_copy", {
+                "action": "plan",
                 "source_device_id": device_source, "destination_device_id": device_destination,
                 "source_workspace_id": source_ws, "destination_workspace_id": destination_ws,
                 "source_path": "cancel.bin", "destination_path": "cancel-output.bin",
@@ -651,16 +682,16 @@ def main() -> int:
             }, 31)
             cancel_transfer_id = op_id(cancel_plan)
             advance_until_state(
-                issuer, access, cancel_transfer_id, marker + "-cancel", {"destination_preflight"}
+                issuer, reader, call_core, cancel_transfer_id, marker + "-cancel", {"destination_preflight"}
             )
             advance_until_state(
-                issuer, access, cancel_transfer_id, marker + "-cancel", {"sending"}
+                issuer, reader, call_core, cancel_transfer_id, marker + "-cancel", {"sending"}
             )
             cancel_plan_id = local_plan_id_for_destination(
                 destination_root / "state", "cancel-output.bin", required_local_suffix=".json"
             )
             cancel_journal = destination_root / "state" / "transfers" / f".{cancel_plan_id}.json"
-            partial = 0
+            partial_bytes = 0
             cancel_part: Path | None = None
             partial_deadline = time.monotonic() + 8
             while time.monotonic() < partial_deadline:
@@ -675,20 +706,21 @@ def main() -> int:
                         time.sleep(0.01)
                         continue
                     cancel_part = candidate_part
-                    partial = int(journal.get("bytes_received") or 0)
-                    if 0 < partial < len(cancel_content):
+                    partial_bytes = int(journal.get("bytes_received") or 0)
+                    if 0 < partial_bytes < len(cancel_content):
                         break
                 time.sleep(0.01)
-            if cancel_part is None or not 0 < partial < len(cancel_content):
+            if cancel_part is None or not 0 < partial_bytes < len(cancel_content):
                 raise RuntimeError("could not cancel after a durable partial chunk")
-            public_call(issuer, access, "ownmesh_transfer_cancel", {
+            public_call(issuer, access, "ownmesh_copy", {
+                "action": "cancel",
                 "transfer_id": cancel_transfer_id,
                 "idempotency_key": f"e9-cancel-{marker}",
             }, 33)
             cancel_terminal: dict[str, object] = {}
             for attempt in range(120):
                 cancel_terminal = public_call(
-                    issuer, access, "ownmesh_transfer_status", {"transfer_id": cancel_transfer_id},
+                    issuer, reader, "ownmesh_artifact", {"action": "status", "transfer_id": cancel_transfer_id},
                     8000 + attempt,
                 )
                 state, _ = transfer_state(cancel_terminal)
@@ -706,40 +738,44 @@ def main() -> int:
             if str(cancelled_journal.get("state") or "").lower() != "cancelled":
                 raise RuntimeError("partial cancellation did not leave a bounded replay tombstone")
 
-            listed = public_call(issuer, access, "ownmesh_transfer_list", {"limit": 50}, 25)
+            listed = public_call(issuer, reader, "ownmesh_artifact", {"action": "list", "limit": 50}, 25)
             listed_text = json.dumps(listed)
             if any(item not in listed_text for item in (
                 transfer_id, empty_transfer_id, resume_transfer_id, cancel_transfer_id
             )):
                 raise RuntimeError(f"public transfer list omitted completed plans: {listed}")
             # Cross-tenant principal cannot observe or invoke a transfer by opaque ID.
-            mcp_expect_rejected(issuer, foreign, "ownmesh_transfer_status", {"transfer_id": transfer_id}, rpc_id=21)
-            mcp_expect_rejected(issuer, foreign, "ownmesh_transfer_plan", {"source_device_id": device_source, "destination_device_id": device_destination, "source_workspace_id": source_ws, "destination_workspace_id": destination_ws, "source_path": "input.bin", "destination_path": "foreign.bin", "idempotency_key": f"foreign-{marker}"}, rpc_id=22)
+            mcp_expect_rejected(issuer, foreign, "ownmesh_copy", {"action": "plan", "source_device_id": device_source, "destination_device_id": device_destination, "source_workspace_id": source_ws, "destination_workspace_id": destination_ws, "source_path": "input.bin", "destination_path": "foreign.bin", "idempotency_key": f"foreign-{marker}"}, rpc_id=22)
+            mcp_expect_rejected(issuer, foreign, "ownmesh_artifact", {"action": "status", "transfer_id": transfer_id}, rpc_id=21)
             # A member of the correct tenant is still not the device/workspace
             # owner and cannot use or observe the owner's transfer custody.
-            mcp_expect_rejected(issuer, member, "ownmesh_transfer_status", {"transfer_id": transfer_id}, rpc_id=34)
-            mcp_expect_rejected(issuer, member, "ownmesh_transfer_plan", {
+            mcp_expect_rejected(issuer, member, "ownmesh_copy", {
+                "action": "plan",
                 "source_device_id": device_source, "destination_device_id": device_destination,
                 "source_workspace_id": source_ws, "destination_workspace_id": destination_ws,
                 "source_path": "input.bin", "destination_path": "member.bin",
                 "idempotency_key": f"member-{marker}",
             }, rpc_id=35)
+            mcp_expect_rejected(issuer, member, "ownmesh_artifact", {"action": "status", "transfer_id": transfer_id}, rpc_id=34)
             # Device/workspace/role bindings are server-owned.  A source cannot
             # nominate the destination's workspace, use one device for both
             # roles, or escape either registered root.
-            mcp_expect_rejected(issuer, access, "ownmesh_transfer_plan", {
+            mcp_expect_rejected(issuer, access, "ownmesh_copy", {
+                "action": "plan",
                 "source_device_id": device_source, "destination_device_id": device_destination,
                 "source_workspace_id": destination_ws, "destination_workspace_id": destination_ws,
                 "source_path": "input.bin", "destination_path": "binding.bin",
                 "idempotency_key": f"wrong-source-workspace-{marker}",
             }, rpc_id=26)
-            mcp_expect_rejected(issuer, access, "ownmesh_transfer_plan", {
+            mcp_expect_rejected(issuer, access, "ownmesh_copy", {
+                "action": "plan",
                 "source_device_id": device_source, "destination_device_id": device_source,
                 "source_workspace_id": source_ws, "destination_workspace_id": source_ws,
                 "source_path": "input.bin", "destination_path": "same-device.bin",
                 "idempotency_key": f"same-device-{marker}",
             }, rpc_id=27)
-            mcp_expect_rejected(issuer, access, "ownmesh_transfer_plan", {
+            mcp_expect_rejected(issuer, access, "ownmesh_copy", {
+                "action": "plan",
                 "source_device_id": device_source, "destination_device_id": device_destination,
                 "source_workspace_id": source_ws, "destination_workspace_id": destination_ws,
                 "source_path": "../input.bin", "destination_path": "escape.bin",
@@ -747,8 +783,8 @@ def main() -> int:
             }, rpc_id=28)
             # Destination pre-exists: transfer must fail; it must never overwrite.
             protected = destination_root / "state" / "workspace" / "protected.bin"; protected.write_bytes(b"do-not-overwrite")
-            blocked = public_call(issuer, access, "ownmesh_transfer_plan", {"source_device_id": device_source, "destination_device_id": device_destination, "source_workspace_id": source_ws, "destination_workspace_id": destination_ws, "source_path": "input.bin", "destination_path": "protected.bin", "idempotency_key": f"e9-no-overwrite-{marker}"}, 23)
-            blocked_terminal = advance_until_terminal(issuer, access, op_id(blocked), marker + "-blocked")
+            blocked = public_call(issuer, access, "ownmesh_copy", {"action": "plan", "source_device_id": device_source, "destination_device_id": device_destination, "source_workspace_id": source_ws, "destination_workspace_id": destination_ws, "source_path": "input.bin", "destination_path": "protected.bin", "idempotency_key": f"e9-no-overwrite-{marker}"}, 23)
+            blocked_terminal = advance_until_terminal(issuer, reader, call_core, op_id(blocked), marker + "-blocked")
             if protected.read_bytes() != b"do-not-overwrite" or "failed" not in json.dumps(blocked_terminal):
                 raise RuntimeError(f"no-overwrite custody check failed: {blocked_terminal}")
 
@@ -766,7 +802,7 @@ def main() -> int:
                 persist,
                 artifact_hashes={hashlib.sha256(content).hexdigest(), hashlib.sha256(b"").hexdigest()},
                 secrets_forbidden=(
-                    access, member, foreign, credential_source, credential_destination,
+                    access, reader, member, foreign, core_key, credential_source, credential_destination,
                     session_secret, password,
                 ),
                 payload_probes=(
@@ -787,7 +823,7 @@ def main() -> int:
                     # different run or tool.
                     pass
             print(
-                "E9 public two-Agent transfer passed "
+                "E9 compact MCP and two-Agent transfer runtime passed "
                 f"(transfer_id={transfer_id}, bytes={len(content)}, restart_cursor={resume_cursor})"
             )
             succeeded = True
@@ -827,7 +863,7 @@ def main() -> int:
                     json.dumps(operation_diagnostics, indent=2), encoding="utf-8"
                 )
                 (diagnostics / "run.json").write_text(
-                    json.dumps({"phase": "e9_public_transfer",
+                    json.dumps({"phase": "e9_workerd_transfer",
                                 "run_digest": hashlib.sha256(marker.encode()).hexdigest()[:16]}, indent=2),
                     encoding="utf-8",
                 )
@@ -847,5 +883,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as error:
-        print(f"E9 public transfer acceptance failed: {error}", file=sys.stderr)
+        print(f"E9 workerd transfer acceptance failed: {error}", file=sys.stderr)
         raise SystemExit(1)

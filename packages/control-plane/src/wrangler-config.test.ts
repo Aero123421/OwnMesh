@@ -73,8 +73,9 @@ test("wrangler.jsonc has D1 + DeviceRoom and no R2/TURN bindings", () => {
   }[];
   assert.deepEqual(
     rateLimits.map((entry) => entry.name).sort(),
-    ["AUTH_IP_RATE_LIMITER", "AUTH_RATE_LIMITER", "MCP_IP_RATE_LIMITER", "MCP_RATE_LIMITER"],
+    ["AUTH_IP_RATE_LIMITER", "AUTH_RATE_LIMITER", "EMERGENCY_RATE_LIMITER", "MCP_IP_RATE_LIMITER", "MCP_RATE_LIMITER"],
   );
+  assert.equal(new Set(rateLimits.map((entry) => entry.namespace_id)).size, rateLimits.length);
   assert.ok(rateLimits.every((entry) => entry.simple.period === 60));
   assert.equal(rateLimits.find((entry) => entry.name === "AUTH_RATE_LIMITER")?.simple.limit, 60);
   assert.equal(rateLimits.find((entry) => entry.name === "MCP_RATE_LIMITER")?.simple.limit, 120);

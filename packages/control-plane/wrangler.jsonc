@@ -67,6 +67,11 @@
       "name": "MCP_IP_RATE_LIMITER",
       "namespace_id": "120260814",
       "simple": { "limit": 1200, "period": 60 }
+    },
+    {
+      "name": "EMERGENCY_RATE_LIMITER",
+      "namespace_id": "120260815",
+      "simple": { "limit": 60, "period": 60 }
     }
   ],
   "durable_objects": {

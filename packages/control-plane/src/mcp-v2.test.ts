@@ -6,16 +6,18 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFile } from "node:fs/promises";
 import { sqliteStore } from "./__tests__/owner-harness.ts";
 import { applyMcpOperationResult } from "./device-room.ts";
 import worker, { __setTestStore } from "./index.ts";
 import { handleMcp, MCP_TOOLS, type McpHandleOptions, type OperationRouter } from "./mcp.ts";
-import { findV2Tool, MCP_V2_ADMIN_TOOL, MCP_V2_TOOLS, unknownV2Arguments } from "./mcp-v2-catalog.ts";
+import { findV2Tool, MCP_V2_ADMIN_TOOL, MCP_V2_TOOLS, mcpV2ToolList, unknownV2Arguments } from "./mcp-v2-catalog.ts";
 import { handleMcpV2 } from "./mcp-v2-handler.ts";
 import {
   sanitizeOutputText,
   spotlight,
-  taintSessionKey,
+  secureToolResult,
+  taintGrantKey,
   TaintTracker,
   UNTRUSTED_PREAMBLE,
   type SessionTaintStore,
@@ -111,7 +113,7 @@ test("catalog: 11 core tools, opt-in admin, hint separation, flat schemas", () =
   const legacyByName = new Map(MCP_TOOLS.map((t) => [t.name, t]));
   for (const tool of [...MCP_V2_TOOLS, MCP_V2_ADMIN_TOOL]) {
     assert.equal(tool.annotations.readOnlyHint && tool.annotations.destructiveHint, false, tool.name);
-    assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"(oneOf|anyOf|allOf|\$ref|minItems|maxItems)"/, tool.name);
+    assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"(oneOf|anyOf|allOf|\$ref|minItems|maxItems|additionalProperties)"/, tool.name);
     assert.equal(JSON.stringify(tool.inputSchema).includes('"async"'), false, `${tool.name} exposes no async flag`);
     for (const [selector, route] of Object.entries(tool.selector.routes)) {
       const legacy = legacyByName.get(route.legacy);
@@ -122,6 +124,13 @@ test("catalog: 11 core tools, opt-in admin, hint separation, flat schemas", () =
   }
   assert.equal(MCP_V2_ADMIN_TOOL.requiredScope, "ownmesh.admin");
   assert.equal(findV2Tool("ownmesh_fs_list"), undefined, "no legacy aliases on v2");
+});
+
+test("spec bundle describes the live compact tool schemas", async () => {
+  const spec = JSON.parse(await readFile(new URL("../../../spec-bundle/schemas/mcp-tool-catalog.json", import.meta.url), "utf8"));
+  const admin = mcpV2ToolList(true).at(-1);
+  assert.deepEqual(spec.endpoints, ["/mcp", "/mcp/v2"]);
+  assert.deepEqual(spec.tools, [...mcpV2ToolList(false), { ...admin, required_scope: "ownmesh.admin" }]);
 });
 
 test("catalog: tools/list bytes drop by at least 70% versus the legacy published catalog", async () => {
@@ -230,15 +239,15 @@ test("INV-1: device output is sanitized and spotlighted; completion wakes the wa
   assert.equal(read.status, 200, JSON.stringify(read.body));
   assert.deepEqual(waits, [1_000]);
   const result = read.body.result!;
-  assert.equal(structured(read.body).status, "completed");
-  assert.equal(structured(read.body).data_trust, "untrusted");
+  assert.equal(result.structuredContent, undefined);
   assert.equal(result._meta?.ownmesh?.data_trust, "untrusted");
   const text = result.content[0]!.text;
   assert.ok(text.startsWith(UNTRUSTED_PREAMBLE));
   const boundary = /boundary="([^"]+)"/.exec(text)?.[1];
   assert.ok(boundary && text.endsWith(`</untrusted-device-output boundary="${boundary}">`));
   assert.doesNotMatch(text, /[\u{E0000}-\u{E007F}‮​\u0007]/u);
-  assert.match(JSON.stringify(result.structuredContent), /READMEN? ok/);
+  assert.match(text, /READMEN? ok/);
+  assert.match(text, /"status":"completed"/);
   assert.match(text, /日本 ✓/);
 });
 
@@ -253,28 +262,45 @@ test("#359: a wake that settles after the deadline still returns the committed r
     },
   };
   const read = await call(store, token, "ownmesh_fs_read", { device_id: DEVICE, workspace_id: null, path: "/late" }, { router, session: "mcp2_late", options: { waitForDeviceMs: 20 } });
-  assert.equal(structured(read.body).status, "completed", JSON.stringify(read.body));
+  assert.match(read.body.result?.content[0]?.text ?? "", /"status":"completed"/);
 });
 
-test("INV-3: after an untrusted read, side effects in that session fail closed; other sessions are unaffected", async () => {
+test("INV-3: transport sessions and refreshed tokens share taint within a grant", async () => {
   const { store, token } = await setup();
   const { router, routed } = completingRouter(store, () => ({ content: "data" }));
-  const session = "mcp2_tainted_session";
+  const initialize = () => handleMcpV2(v2("initialize", { protocolVersion: "2025-11-25" }, token), store, new URL("https://cp.test/mcp/v2"), undefined);
+  const session = (await initialize()).headers.get("mcp-session-id");
+  assert.ok(session);
   await call(store, token, "ownmesh_fs_read", { device_id: DEVICE, workspace_id: null, path: "/notes.txt" }, { router, session });
   const before = routed.length;
   for (const [name, args] of [
     ["ownmesh_fs_write", { device_id: DEVICE, workspace_id: null, path: "/x", content: "y", idempotency_key: "w1" }],
     ["ownmesh_exec", { device_id: DEVICE, workspace_id: null, program: "/bin/true", cwd: "/", idempotency_key: "e1" }],
+    ["ownmesh_exec", { action: "cancel", device_id: DEVICE, operation_id: "op_example", idempotency_key: "c1" }],
     ["ownmesh_fs_delete", { device_id: DEVICE, workspace_id: null, path: "/x", idempotency_key: "d1" }],
   ] as const) {
     const blocked = await call(store, token, name, args, { router, session });
     assert.equal(blocked.body.result?.isError, true, name);
     assert.equal(structured(blocked.body).error, "fresh_approval_required", name);
-    assert.equal(structured(blocked.body).reason, "session_read_untrusted_device_output", name);
+    assert.equal(structured(blocked.body).reason, "grant_read_untrusted_device_output", name);
   }
   assert.equal(routed.length, before, "no gated side effect reached the device");
-  const fresh = await call(store, token, "ownmesh_fs_write", { device_id: DEVICE, workspace_id: null, path: "/x", content: "y", idempotency_key: "w2" }, { router, session: "mcp2_clean_session" });
-  assert.notEqual(structured(fresh.body).error, "fresh_approval_required");
+  const writeArgs = { device_id: DEVICE, workspace_id: null, path: "/x", content: "y", idempotency_key: "w2" };
+  const newSession = (await initialize()).headers.get("mcp-session-id");
+  assert.ok(newSession && newSession !== session);
+  for (const header of [undefined, "mcp2_unrecognized_session", newSession]) {
+    const blocked = await call(store, token, "ownmesh_fs_write", writeArgs, { router, session: header });
+    assert.equal(structured(blocked.body).error, "fresh_approval_required");
+  }
+  const grant = await store.getAccess(token);
+  assert.ok(grant);
+  const rotated = await store.rotateRefresh(grant.refresh_token);
+  assert.ok(rotated.ok);
+  assert.equal(structured((await call(store, rotated.token.access_token, "ownmesh_fs_write", writeArgs, { router })).body).error,
+    "fresh_approval_required");
+  const fresh = await store.issueTokens(grant.client_id, grant.principal, grant.scope);
+  assert.notEqual(structured((await call(store, fresh.access_token, "ownmesh_fs_write", writeArgs, { router })).body).error,
+    "fresh_approval_required");
   assert.equal(routed.length, before + 1);
 });
 
@@ -295,7 +321,7 @@ test("INV-3: every mutating session_control and copy route is refused once the s
     const blocked = await call(store, token, name, args, { router, session });
     const label = `${name}.${String(args.action)}`;
     assert.equal(structured(blocked.body).error, "fresh_approval_required", label);
-    assert.equal(structured(blocked.body).reason, "session_read_untrusted_device_output", label);
+    assert.equal(structured(blocked.body).reason, "grant_read_untrusted_device_output", label);
   }
   assert.equal(routed.length, before, "no gated session or copy action reached the device");
   for (const action of ["list", "show"]) {
@@ -351,7 +377,7 @@ test("INV-3: sessionless clients are scoped to their OAuth grant; taint survives
   const blocked = await call(store, token, "ownmesh_exec", { device_id: DEVICE, workspace_id: null, program: "/bin/ls", cwd: "/", idempotency_key: "e2" }, { router });
   assert.equal(structured(blocked.body).error, "fresh_approval_required");
   const access = (await store.getAccess(token))!;
-  const key = await taintSessionKey(access.principal, null, access.refresh_family);
+  const key = await taintGrantKey(access.principal, access.refresh_family);
   assert.equal(await new TaintTracker(store.sessionTaint).isTainted(key), true, "a fresh isolate reads the durable row");
   // Expired rows are removed by the bounded retention sweep, not kept forever.
   assert.equal(await store.sessionTaint.sweep(Date.now()), 0);
@@ -398,20 +424,120 @@ test("sanitizer: strips TAG, BiDi, zero-width, and control characters; keeps tex
   assert.equal(framed.split(`</untrusted-device-output boundary="${boundary}">`).length, 2, "only the real closing marker");
 });
 
-test("worker routes /mcp/v2 through the same entry (rate-limit class, origin check)", async () => {
-  const store = new MemoryStore();
+test("untrusted results spotlight a structured-only payload and discard malformed content", () => {
+  const secured = secureToolResult({ content: { text: "not a content array" }, structuredContent: { value: "device data" } }, true) as NonNullable<ToolBody["result"]>;
+  assert.equal(secured.structuredContent, undefined);
+  assert.equal(secured.content.length, 1);
+  assert.match(secured.content[0]!.text, /<untrusted-device-output[\s\S]*device data/);
+});
+
+test("public MCP aliases share catalog, protocol negotiation, taint gates, and CORS", async () => {
+  const { store, token } = await setup();
   __setTestStore(store);
   try {
     const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
-    const env = { SESSION_SECRET: "v2-worker-session-secret-0123456789" };
-    const get = await worker.fetch(new Request("https://cp.test/mcp/v2"), env, ctx);
-    assert.equal(((await get.json()) as { catalog: string }).catalog, "v2");
-    const foreign = await worker.fetch(new Request("https://cp.test/mcp/v2", { method: "POST", headers: { origin: "https://evil.example", "content-type": "application/json" }, body: "{}" }), env, ctx);
-    assert.equal(foreign.status, 403);
-    const nullBody = await worker.fetch(new Request("https://cp.test/mcp/v2", { method: "POST", headers: { "content-type": "application/json" }, body: "null" }), env, ctx);
-    assert.equal(nullBody.status, 400);
-    assert.equal(((await nullBody.json()) as { error: { code: number } }).error.code, -32600);
+    const origin = "https://allowed.example";
+    const env = { OWNMESH_ALLOWED_ORIGINS: origin };
+    for (const path of ["/mcp", "/mcp/v2"]) {
+      const fetch = (method: string, init?: RequestInit) => worker.fetch(new Request(`https://cp.test${path}`, { method, ...init }), env, ctx);
+      const post = (method: string, params: Record<string, unknown> = {}, headers?: Record<string, string>, id: number | null | undefined = 1) =>
+        fetch("POST", { headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
+      const get = await fetch("GET");
+      assert.equal(((await get.json()) as { catalog: string }).catalog, "v2");
+      const preflight = await fetch("OPTIONS", { headers: { origin, "access-control-request-method": "POST" } });
+      assert.equal(preflight.status, 204);
+      assert.equal(await preflight.text(), "");
+      assert.equal(preflight.headers.get("access-control-allow-origin"), origin);
+      assert.equal(preflight.headers.get("access-control-expose-headers"), "Mcp-Session-Id, WWW-Authenticate");
+      assert.equal(preflight.headers.get("access-control-allow-headers"), "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version");
+      assert.match(preflight.headers.get("access-control-allow-methods") ?? "", /POST/);
+      assert.match(preflight.headers.get("vary") ?? "", /Origin/i);
+      const refused = await fetch("OPTIONS", { headers: { origin: "https://outside.example" } });
+      assert.equal(refused.headers.get("access-control-allow-origin"), null);
+      const foreign = await post("tools/list", {}, { origin: "https://outside.example" });
+      assert.equal(foreign.status, 403);
+      assert.equal(foreign.headers.get("access-control-allow-origin"), null);
+      const list = await post("tools/list", {}, { origin });
+      assert.equal(list.headers.get("access-control-allow-origin"), origin);
+      const { result } = await list.json() as { result: { tools: { name: string }[] } };
+      assert.deepEqual(result.tools.map(({ name }) => name), MCP_V2_TOOLS.map(({ name }) => name));
+      const legacy = await post("tools/call", { name: "ownmesh_command_run" }, { authorization: `Bearer ${token}` });
+      assert.equal((await legacy.json() as ToolBody).error?.code, -32602);
+      const challenge = await post("tools/call", { name: "ownmesh_fs_read" }, { origin });
+      assert.equal(challenge.status, 401);
+      assert.match(challenge.headers.get("www-authenticate") ?? "", /resource_metadata/);
+      assert.equal(challenge.headers.get("access-control-allow-origin"), origin);
+      assert.equal((await post("tools/list", {}, { "mcp-protocol-version": "2099-08-01" })).status, 400);
+      assert.equal((await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18" })).status, 200);
+      for (const version of ["2025-11-25", "2025-06-18", "2025-03-26", "2026-07-28"]) {
+        const initialized = await post("initialize", { protocolVersion: version }, { origin });
+        assert.equal((await initialized.json() as { result: { protocolVersion: string } }).result.protocolVersion, version);
+      }
+      const modern = await post("tools/list", { _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
+      } }, { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" });
+      assert.equal(modern.status, 200);
+      assert.equal((await modern.json() as { result: { tools: unknown[] } }).result.tools.length, MCP_V2_TOOLS.length);
+      const nullId = await post("notifications/initialized", {}, {}, null);
+      assert.equal(nullId.status, 200);
+      assert.equal((await nullId.json() as { id: unknown }).id, null);
+      const notification = await fetch("POST", { body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
+      assert.equal(notification.status, 202);
+      const unsupportedMethod = await fetch("PUT");
+      assert.equal(unsupportedMethod.status, 405);
+      assert.match(unsupportedMethod.headers.get("allow") ?? "", /POST/);
+      const nullBody = await fetch("POST", { body: "null" });
+      assert.equal(nullBody.status, 400);
+      assert.equal(((await nullBody.json()) as { error: { code: number } }).error.code, -32600);
+    }
   } finally {
     __setTestStore(null);
   }
+});
+
+test("omitted workspace_id translates to unbound Full Access / diagnose while staying fail-closed", async () => {
+  const { store, token } = await setup();
+  const { router } = completingRouter(store, () => ({ ok: true, content: "ok" }));
+
+  // Absolute path with omitted workspace_id succeeds on an unenforced (Full Access) device.
+  const absOk = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    path: "/tmp/example.txt",
+  }, { router });
+  assert.equal(absOk.status, 200);
+  assert.equal(absOk.body.error, undefined);
+  assert.equal(absOk.body.result?.isError, undefined);
+
+  // Unbound diagnose with omitted workspace_id succeeds.
+  const diagOk = await call(store, token, "ownmesh_inspect", {
+    mode: "diagnose",
+    device_id: DEVICE,
+  }, { router });
+  assert.equal(diagOk.status, 200);
+  assert.equal(diagOk.body.error, undefined);
+
+  // Relative path with omitted workspace_id still fails closed.
+  const relFail = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    path: "relative/file.txt",
+  }, { router });
+  assert.equal(relFail.status, 200);
+  assert.equal(relFail.body.result?.isError, true);
+  assert.equal(structured(relFail.body).code, -32602);
+  assert.match(String(structured(relFail.body).reason ?? ""), /absolute Full Access path/);
+
+  // Enforced-workspace device still rejects unbound absolute paths fail-closed.
+  await store.putDevice({
+    id: DEVICE, tenant_id: "ten_default", principal_id: "prin_dev", name: "laptop", hostname: "laptop", os: "test",
+    arch: "test", agent_version: "test", protocol_version: "ownmesh.device/1.0", public_key: "ab".repeat(32),
+    revoked: false, created_at: new Date().toISOString(), status: "active", enforce_workspace: true,
+  });
+  const enforcedFail = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    path: "/tmp/example.txt",
+  }, { router });
+  assert.equal(enforcedFail.status, 200);
+  assert.equal(enforcedFail.body.result?.isError, true);
+  assert.equal(structured(enforcedFail.body).code, -32004);
+  assert.match(String(structured(enforcedFail.body).reason ?? ""), /registered workspace/);
 });

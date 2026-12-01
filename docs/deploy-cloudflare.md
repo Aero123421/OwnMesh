@@ -193,10 +193,11 @@ hosting service:
   uses about 81,920 64-KiB data frames plus acknowledgements (roughly 8,200 DO
   billable requests at Cloudflare's current 20:1 message ratio, before retries).
   Repeated multi-gigabyte transfers should use Workers Paid and be monitored.
-- `AUTH_RATE_LIMITER` (60/minute) and `MCP_RATE_LIMITER` (120/minute) protect D1
-  and operator budgets from coarse abuse. Cloudflare counters are intentionally
-  approximate, so OAuth, local device policy, exact action binding, and replay
-  fencing remain the security boundary.
+- The Worker applies per-IP budgets through `AUTH_RATE_LIMITER` (60/minute)
+  and `MCP_RATE_LIMITER` (120/minute). Lockdown and device containment use
+  `EMERGENCY_RATE_LIMITER` (60/minute). Verified break-glass requests reach
+  the coordinator even when rate limits are saturated. The coordinator
+  verifies the signature and checks the nonce before acting.
 
 Monitor Worker errors/CPU, Durable Object requests/duration, and D1 row reads
 and writes in the Cloudflare dashboard. A `429` from OwnMesh means the caller

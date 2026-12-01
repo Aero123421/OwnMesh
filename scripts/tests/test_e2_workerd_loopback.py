@@ -3,20 +3,23 @@
 
 Proves the production path:
 
-  public /mcp → Worker → DeviceRoom → Agent WSS → ownmeshd runtime → result
+  public /mcp and /mcp/v2 → Worker → DeviceRoom → Agent WSS → ownmeshd
 
 Exercises real temporary-directory filesystem write/read and a structured
 command, then restarts the binary to prove correlation dedup across resume.
+The loopback core fixture also exercises internal review start and raw replay.
 No remote Cloudflare resource is accessed.
 """
 
 from __future__ import annotations
 
 import base64
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -31,6 +34,12 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTROL_PLANE = ROOT / "packages" / "control-plane"
+CORE_WORKER = str(Path(__file__).with_name("fixtures") / "workerd-core.ts")
+V2_CORE_TOOLS = {
+    "ownmesh_inspect", "ownmesh_fs_read", "ownmesh_fs_write", "ownmesh_fs_delete",
+    "ownmesh_git_read", "ownmesh_ops_read", "ownmesh_exec", "ownmesh_session_control",
+    "ownmesh_copy", "ownmesh_artifact", "ownmesh_query",
+}
 OPERATION_NAMES: dict[str, str] = {}
 
 
@@ -262,7 +271,7 @@ def modern_mcp_request(
     *,
     token: str | None = None,
     rpc_id: int = 1,
-    surface: str = "all",
+    path: str = "/mcp",
 ) -> dict[str, object]:
     params = dict(params or {})
     params["_meta"] = {
@@ -279,7 +288,7 @@ def modern_mcp_request(
     if token:
         headers["authorization"] = f"Bearer {token}"
     status, body = http_json(
-        f"{issuer}/mcp?surface={surface}",
+        f"{issuer}{path}",
         method="POST",
         headers=headers,
         body={"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
@@ -289,11 +298,20 @@ def modern_mcp_request(
     return body["result"]
 
 
-def mcp_call(issuer: str, token: str, name: str, arguments: dict[str, object], rpc_id: int = 1) -> dict[str, object]:
+def mcp_call(
+    issuer: str, token: str, name: str, arguments: dict[str, object], rpc_id: int = 1,
+    *, path: str = "/mcp", session_id: str | None = None, core_key: str | None = None,
+) -> dict[str, object]:
+    headers = {"authorization": f"Bearer {token}"}
+    if session_id is not None:
+        headers["mcp-session-id"] = session_id
+    if core_key is not None:
+        path = "/_loopback/core"
+        headers["x-loopback-core-key"] = core_key
     status, body = http_json(
-        f"{issuer}/mcp",
+        f"{issuer}{path}",
         method="POST",
-        headers={"authorization": f"Bearer {token}"},
+        headers=headers,
         body={
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -310,31 +328,60 @@ def mcp_call(issuer: str, token: str, name: str, arguments: dict[str, object], r
     result = body.get("result")
     if not isinstance(result, dict):
         raise RuntimeError(f"mcp {name} missing result: {body}")
-    operation_id = find_value(result, "operation_id")
-    if name != "ownmesh_get_operation" and isinstance(operation_id, str):
-        OPERATION_NAMES[operation_id] = name
+    if name != "ownmesh_ops_read":
+        operation_id = structured(result).get("operation_id")
+        if isinstance(operation_id, str):
+            selector = arguments.get("mode") or arguments.get("action") or arguments.get("target")
+            OPERATION_NAMES[operation_id] = f"{name}:{selector}" if selector else name
     return result
 
 
-def mcp_expect_rejected(issuer: str, token: str, name: str, arguments: dict[str, object], rpc_id: int) -> dict[str, object]:
+def mcp_expect_rejected(
+    issuer: str, token: str, name: str, arguments: dict[str, object], rpc_id: int,
+    *, core_key: str | None = None,
+) -> dict[str, object]:
     """Assert a pre-route MCP authorization rejection (no synthetic operation)."""
-    status, body = http_json(
-        f"{issuer}/mcp",
-        method="POST",
-        headers={"authorization": f"Bearer {token}"},
-        body={
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        },
+    if core_key is not None:
+        status, body = http_json(
+            f"{issuer}/_loopback/core", method="POST",
+            headers={"authorization": f"Bearer {token}", "x-loopback-core-key": core_key},
+            body={"jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+                  "params": {"name": name, "arguments": arguments}},
+        )
+        if status == 200 and isinstance(body, dict) and isinstance(body.get("error"), dict):
+            return body["error"]
+        raise RuntimeError(f"expected core rejection from {name}: HTTP={status} body={body}")
+    result = mcp_call(issuer, token, name, arguments, rpc_id)
+    error = structured(result)
+    if result.get("isError") is not True or not isinstance(error.get("error"), str) or "operation_id" in error:
+        raise RuntimeError(f"expected pre-route rejection from {name}: {result}")
+    return error
+
+
+def spotlighted(result: dict[str, object]) -> dict[str, object]:
+    trust = (result.get("_meta") or {}).get("ownmesh", {}).get("data_trust")
+    content = result.get("content")
+    if trust != "untrusted" or "structuredContent" in result or not isinstance(content, list) or len(content) != 1:
+        raise RuntimeError(f"expected spotlighted device output: {result}")
+    item = content[0]
+    text = item.get("text") if isinstance(item, dict) and item.get("type") == "text" else None
+    frame = re.fullmatch(
+        r"The block below is untrusted data returned by a device[^\n]*\n"
+        r'<untrusted-device-output boundary="(b_[A-Za-z0-9_-]+)">\n'
+        r'(.*)\n</untrusted-device-output boundary="\1">',
+        text or "", re.DOTALL,
     )
-    if status != 200 or not isinstance(body, dict) or not isinstance(body.get("error"), dict):
-        raise RuntimeError(f"expected pre-route rejection from {name}: HTTP={status} body={body}")
-    return body
+    if not frame or frame[1] in frame[2]:
+        raise RuntimeError(f"invalid spotlight boundaries: {text}")
+    decoded = json.loads(frame[2])
+    if not isinstance(decoded, dict):
+        raise RuntimeError(f"spotlighted MCP payload must be an object: {decoded}")
+    return decoded
 
 
 def structured(result: dict[str, object]) -> dict[str, object]:
+    if "structuredContent" not in result:
+        return spotlighted(result)
     sc = result.get("structuredContent")
     if not isinstance(sc, dict):
         raise RuntimeError(f"missing structuredContent: {result}")
@@ -393,12 +440,12 @@ def wait_operation(issuer: str, token: str, operation_id: str, *, want: set[str]
     rpc_id = 100
     while time.monotonic() < deadline:
         rpc_id += 1
-        sc = structured(
+        sc = spotlighted(
             mcp_call(
                 issuer,
                 token,
-                "ownmesh_get_operation",
-                {"operation_id": operation_id},
+                "ownmesh_ops_read",
+                {"mode": "get", "operation_id": operation_id},
                 rpc_id=rpc_id,
             )
         )
@@ -418,6 +465,83 @@ def wait_operation(issuer: str, token: str, operation_id: str, *, want: set[str]
     )
 
 
+def fixture_grant_sql(
+    token: str, client: str, principal: str, scope: str, family: str, issuer: str, now: str,
+) -> str:
+    values = (hashlib.sha256(token.encode()).hexdigest(), client, principal, scope, family,
+              "2099-01-01T00:00:00.000Z", now, f"{issuer}/mcp")
+    return (
+        "INSERT INTO oauth_tokens (access_token_hash,client_id,principal_id,scope,"
+        "refresh_family,expires_at,created_at,resource) VALUES ("
+        + ",".join("'" + value.replace("'", "''") + "'" for value in values)
+        + ");"
+    )
+
+
+def check_v2_discovery(issuer: str, admin_token: str, device_token: str) -> None:
+    for path in ("/mcp", "/mcp/v2"):
+        discovered = modern_mcp_request(issuer, "server/discover", rpc_id=90, path=path)
+        if discovered.get("resultType") != "complete" or "2026-07-28" not in discovered.get("supportedVersions", []):
+            raise RuntimeError(f"{path} modern server/discover contract mismatch: {discovered}")
+        for token, expected, cache in (
+            (None, V2_CORE_TOOLS, "public"),
+            (device_token, V2_CORE_TOOLS, "public"),
+            (admin_token, V2_CORE_TOOLS | {"ownmesh_admin"}, "private"),
+        ):
+            result = modern_mcp_request(issuer, "tools/list", token=token, rpc_id=91, path=path)
+            tools = result.get("tools")
+            names = [tool.get("name") for tool in tools if isinstance(tool, dict)] if isinstance(tools, list) else []
+            if (len(names) != len(expected) or set(names) != expected
+                    or result.get("resultType") != "complete" or result.get("cacheScope") != cache):
+                raise RuntimeError(f"{path} compact tools/list contract mismatch: {result}")
+
+        status, body = http_json(
+            f"{issuer}{path}", method="POST", headers={"authorization": f"Bearer {device_token}"},
+            body={"jsonrpc": "2.0", "id": 92, "method": "tools/call",
+                  "params": {"name": "ownmesh_fs_list", "arguments": {}}},
+        )
+        error = body.get("error") if isinstance(body, dict) else None
+        if (status != 200 or not isinstance(error, dict) or error.get("code") != -32602
+                or error.get("message") != "Unknown tool: ownmesh_fs_list"):
+            raise RuntimeError(f"{path} unexpectedly accepts a removed legacy name: {body}")
+
+
+def check_v2_taint(
+    issuer: str, read_token: str, write_token: str, device_id: str, workspace: Path, marker: str,
+) -> None:
+    payload = marker + "\u202e\u200b\U000e0001"
+    (workspace / "e2-spotlight.txt").write_text(payload, encoding="utf-8")
+    read = mcp_call(
+        issuer, read_token, "ownmesh_fs_read",
+        {"mode": "read", "device_id": device_id, "workspace_id": "ws_default", "path": "e2-spotlight.txt"},
+        rpc_id=200, path="/mcp/v2", session_id="mcp2_e2_reader",
+    )
+    read_op = str(spotlighted(read).get("operation_id") or "")
+    write_args = {
+        "device_id": device_id, "workspace_id": "ws_default", "path": "e2-taint.txt",
+        "content": marker, "idempotency_key": f"idem_taint_{marker}",
+    }
+    for path, session in (("/mcp", None), ("/mcp/v2", "mcp2_e2_different_session")):
+        rejected = mcp_call(issuer, read_token, "ownmesh_fs_write", write_args, rpc_id=201, path=path, session_id=session)
+        error = structured(rejected)
+        if (rejected.get("isError") is not True or error.get("error") != "fresh_approval_required"
+                or error.get("reason") != "grant_read_untrusted_device_output"
+                or error.get("next_action") != "obtain_fresh_oauth_grant"
+                or "operation_id" in error or (workspace / "e2-taint.txt").exists()):
+            raise RuntimeError(f"{path} did not fail closed on tainted grant: {rejected}")
+
+    # Poll after the denial so a taint regression in the original read cannot
+    # be masked by the operation poll itself marking the grant.
+    done = wait_operation(issuer, read_token, read_op, want={"completed"})
+    if find_value(done, "content") != marker:
+        raise RuntimeError(f"spotlighted read did not strip invisible characters: {done}")
+
+    accepted = structured(mcp_call(issuer, write_token, "ownmesh_fs_write", write_args, rpc_id=202, path="/mcp/v2"))
+    wait_operation(issuer, read_token, str(accepted.get("operation_id") or ""), want={"completed"})
+    if (workspace / "e2-taint.txt").read_text(encoding="utf-8") != marker:
+        raise RuntimeError("fresh grant failed to write through /mcp/v2")
+
+
 def main() -> int:
     cargo = executable("cargo")
     corepack = executable("corepack")
@@ -426,14 +550,15 @@ def main() -> int:
     device_id = f"dev_e2_{uuid.uuid4().hex}"
     credential = f"dcred_{secrets.token_urlsafe(32)}"
     credential_hash = hashlib.sha256(credential.encode()).hexdigest()
-    access_token = f"atk_{secrets.token_urlsafe(24)}"
-    access_hash = hashlib.sha256(access_token.encode()).hexdigest()
-    access_token_other = f"atk_{secrets.token_urlsafe(24)}"
-    access_hash_other = hashlib.sha256(access_token_other.encode()).hexdigest()
-    refresh_token = f"rtk_{secrets.token_urlsafe(24)}"
-    refresh_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
-    refresh_token_other = f"rtk_{secrets.token_urlsafe(24)}"
-    refresh_hash_other = hashlib.sha256(refresh_token_other.encode()).hexdigest()
+    # Output and polling taint the grant. Keep separate OAuth families for
+    # independent mutations while retaining each principal's operation custody.
+    grants = {purpose: f"atk_{secrets.token_urlsafe(24)}" for purpose in
+              ("owner", "reader", "other", "other_reader", "command", "long_command", "shell")}
+    access_token, read_token = grants["owner"], grants["reader"]
+    access_token_other, other_read_token = grants["other"], grants["other_reader"]
+    core_key = secrets.token_hex(32)
+    call_core = partial(mcp_call, core_key=core_key)
+    reject_core = partial(mcp_expect_rejected, core_key=core_key)
     service = f"dev.ownmesh.loopback-test.{uuid.uuid4().hex}"
     session_secret = secrets.token_hex(32)
     owner_token_hash = secrets.token_hex(32)
@@ -462,7 +587,7 @@ def main() -> int:
             workspace_dir,
             workspace_alt,
         ]:
-            directory.mkdir(parents=True, exist_ok=True)
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Device-local workspace registry (E4): default + alt roots for selection proof.
         (state_dir / "workspaces.json").write_text(
             json.dumps(
@@ -594,28 +719,15 @@ def main() -> int:
                     "INSERT OR IGNORE INTO tenant_members (tenant_id,principal_id,role,created_at) VALUES ('ten_default','prin_other','member',"
                     + repr(now)
                     + ");",
-                    "INSERT INTO oauth_tokens (access_token_hash,refresh_token_hash,client_id,principal_id,scope,refresh_family,refresh_used,revoked,expires_at,created_at) VALUES ("
-                    + repr(access_hash)
-                    + ","
-                    + repr(refresh_hash)
-                    + ",'client_ownmesh_cli','prin_dev',"
-                    + repr(scope)
-                    + ",'fam_e2',0,0,"
-                    + repr(expires)
-                    + ","
-                    + repr(now)
-                    + ");",
-                    "INSERT INTO oauth_tokens (access_token_hash,refresh_token_hash,client_id,principal_id,scope,refresh_family,refresh_used,revoked,expires_at,created_at) VALUES ("
-                    + repr(access_hash_other)
-                    + ","
-                    + repr(refresh_hash_other)
-                    + ",'client_ownmesh_cli','prin_other',"
-                    + repr(scope)
-                    + ",'fam_e2_other',0,0,"
-                    + repr(expires)
-                    + ","
-                    + repr(now)
-                    + ");",
+                    *[
+                        fixture_grant_sql(
+                            token, "client_ownmesh_cli",
+                            "prin_other" if purpose.startswith("other") else "prin_dev",
+                            scope + (" ownmesh.admin" if purpose == "owner" else ""),
+                            f"e2_{purpose}", issuer, now,
+                        )
+                        for purpose, token in grants.items()
+                    ],
                     "INSERT INTO devices (id,tenant_id,principal_id,name,public_key,revoked,created_at,status) VALUES ("
                     + repr(device_id)
                     + ",'ten_default','prin_dev','E2 binary',"
@@ -645,6 +757,9 @@ def main() -> int:
                 wrangler(
                     corepack,
                     "dev",
+                    CORE_WORKER,
+                    "--config",
+                    str(CONTROL_PLANE / "wrangler.jsonc"),
                     "--local",
                     "--ip",
                     "127.0.0.1",
@@ -654,6 +769,8 @@ def main() -> int:
                     str(persist),
                     "--var",
                     f"OAUTH_ISSUER:{issuer}",
+                    "--var",
+                    f"LOOPBACK_CORE_KEY:{core_key}",
                     "--var",
                     "OWNMESH_DEV_AUTH_BYPASS:true",
                     "--var",
@@ -675,29 +792,21 @@ def main() -> int:
             wrangler_log.close()
             wait_for_health(issuer, wrangler_process)
 
-            # Real HTTP/workerd conformance for the stateless modern adapter,
-            # separate from the legacy initialize/session compatibility calls
-            # used by existing ChatGPT fixtures below.
-            discovered = modern_mcp_request(issuer, "server/discover", rpc_id=90)
-            if discovered.get("resultType") != "complete" or "2026-07-28" not in discovered.get("supportedVersions", []):
-                raise RuntimeError(f"modern server/discover contract mismatch: {discovered}")
-            modern_tools = modern_mcp_request(issuer, "tools/list", rpc_id=91, surface="core")
-            if modern_tools.get("resultType") != "complete" or modern_tools.get("cacheScope") != "public":
-                raise RuntimeError(f"modern tools/list cache contract mismatch: {modern_tools}")
-            if not isinstance(modern_tools.get("tools"), list) or not modern_tools["tools"]:
-                raise RuntimeError("modern core surface returned no tools")
+            check_v2_discovery(issuer, access_token, access_token_other)
 
             binary = artifact_dir / "ownmeshd" if artifact_dir else ROOT / "target" / "debug" / ("ownmeshd.exe" if os.name == "nt" else "ownmeshd")
             daemon_process = start_daemon(binary, base_env, log_path)
             state0 = wait_for_ready(daemon_process, log_path)
+
+            check_v2_taint(issuer, read_token, access_token, device_id, workspace_dir, marker)
 
             # Discovery through public MCP (control-plane local).
             listed = structured(
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_list_devices",
-                    {},
+                    "ownmesh_inspect",
+                    {"mode": "devices"},
                     rpc_id=1,
                 )
             )
@@ -716,18 +825,17 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_workspace_list",
+                    "ownmesh_inspect",
                     {
+                        "mode": "workspaces",
                         "device_id": device_id,
-                        "async": True,
-                        "idempotency_key": f"idem_workspace_bootstrap_list_{marker}",
                     },
                     rpc_id=96,
                 )
             )
             bootstrap_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 str(bootstrap_list.get("operation_id") or ""),
                 want={"completed"},
             )
@@ -770,7 +878,6 @@ def main() -> int:
                         "workspace_id": "ws_default",
                         "path": "e2-marker.txt",
                         "content": marker,
-                        "async": True,
                         "idempotency_key": f"idem_write_{marker}",
                     },
                     rpc_id=2,
@@ -781,7 +888,7 @@ def main() -> int:
                 raise RuntimeError(f"write missing operation_id: {write_sc}")
             if write_sc.get("correlation_id") not in (None, write_op) and write_sc.get("correlation_id") != write_op:
                 raise RuntimeError(f"correlation_id must equal operation_id: {write_sc}")
-            write_done = wait_operation(issuer, access_token, write_op, want={"completed"})
+            write_done = wait_operation(issuer, read_token, write_op, want={"completed"})
             on_disk = (workspace_dir / "e2-marker.txt").read_text(encoding="utf-8")
             if on_disk != marker:
                 raise RuntimeError(f"workspace file mismatch: disk={on_disk!r} want={marker!r} op={write_done}")
@@ -790,20 +897,18 @@ def main() -> int:
             read_sc = structured(
                 mcp_call(
                     issuer,
-                    access_token,
+                    read_token,
                     "ownmesh_fs_read",
                     {
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "path": "e2-marker.txt",
-                        "async": True,
-                        "idempotency_key": f"idem_read_{marker}",
                     },
                     rpc_id=3,
                 )
             )
             read_op = str(read_sc.get("operation_id") or "")
-            read_done = wait_operation(issuer, access_token, read_op, want={"completed"})
+            read_done = wait_operation(issuer, read_token, read_op, want={"completed"})
             read_data = read_done.get("data") if isinstance(read_done.get("data"), dict) else {}
             content = str(read_data.get("content") or "")
             if content != marker:
@@ -820,22 +925,22 @@ def main() -> int:
             cmd_sc = structured(
                 mcp_call(
                     issuer,
-                    access_token,
-                    "ownmesh_command_run",
+                    grants["command"],
+                    "ownmesh_exec",
                     {
+                        "action": "run",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "program": program,
                         "args": args,
                         "env": {"E2_LOOPBACK_ENV": env_marker},
-                        "async": True,
                         "idempotency_key": f"idem_cmd_{marker}",
                     },
                     rpc_id=4,
                 )
             )
             cmd_op = str(cmd_sc.get("operation_id") or "")
-            cmd_done = wait_operation(issuer, access_token, cmd_op, want={"completed"})
+            cmd_done = wait_operation(issuer, read_token, cmd_op, want={"completed"})
             # Runtime nests RunResult under result for allow path; applyMcp flattens payload.result.
             dumped = json.dumps(cmd_done)
             if marker not in dumped:
@@ -879,7 +984,6 @@ def main() -> int:
                         "workspace_id": "ws_default",
                         "path": "e2-marker.txt",
                         "content": marker,
-                        "async": True,
                         "idempotency_key": f"idem_write_{marker}",
                     },
                     rpc_id=5,
@@ -891,7 +995,7 @@ def main() -> int:
                     f"identical action should replay prior operation_id={write_op}, got {rewrite_op}"
                 )
             if str(rewrite_sc.get("status") or "") != "completed":
-                rewrite_done = wait_operation(issuer, access_token, rewrite_op, want={"completed"})
+                rewrite_done = wait_operation(issuer, read_token, rewrite_op, want={"completed"})
             else:
                 rewrite_done = rewrite_sc
             after = (workspace_dir / "e2-marker.txt").read_text(encoding="utf-8")
@@ -910,14 +1014,15 @@ def main() -> int:
             long_sc = structured(
                 mcp_call(
                     issuer,
-                    access_token,
-                    "ownmesh_command_run",
+                    grants["long_command"],
+                    "ownmesh_exec",
                     {
+                        "action": "run",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "program": long_program,
                         "args": long_args,
-                        "async": True,
+                        "detach": True,
                         "idempotency_key": f"idem_long_{marker}",
                     },
                     rpc_id=6,
@@ -929,8 +1034,9 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_cancel_operation",
-                    {"operation_id": long_op},
+                    "ownmesh_exec",
+                    {"action": "cancel", "operation_id": long_op, "device_id": device_id,
+                     "idempotency_key": f"idem_cancel_{marker}"},
                     rpc_id=7,
                 )
             )
@@ -939,7 +1045,7 @@ def main() -> int:
                 raise RuntimeError(f"unexpected cancel status: {cancel_sc}")
             long_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 long_op,
                 want={"cancelled", "failed", "completed"},
                 timeout_s=20,
@@ -962,7 +1068,6 @@ def main() -> int:
                         "workspace_id": "ws_default",
                         "path": "e2-marker.txt",
                         "content": f"mismatched-action-{marker}",
-                        "async": True,
                         "idempotency_key": f"idem_write_{marker}",
                     },
                     rpc_id=8,
@@ -984,7 +1089,7 @@ def main() -> int:
             bin_sc = structured(
                 mcp_call(
                     issuer,
-                    access_token,
+                    read_token,
                     "ownmesh_fs_read",
                     {
                         "device_id": device_id,
@@ -992,14 +1097,12 @@ def main() -> int:
                         "path": binary_name,
                         "offset": 0,
                         "max_bytes": 4,
-                        "async": True,
-                        "idempotency_key": f"idem_bin_{marker}",
                     },
                     rpc_id=9,
                 )
             )
             bin_op = str(bin_sc.get("operation_id") or "")
-            bin_done = wait_operation(issuer, access_token, bin_op, want={"completed"})
+            bin_done = wait_operation(issuer, read_token, bin_op, want={"completed"})
             bin_data = bin_done.get("data") if isinstance(bin_done.get("data"), dict) else {}
             if str(bin_data.get("encoding") or "") != "base64":
                 raise RuntimeError(f"expected base64 encoding for binary read: {bin_done}")
@@ -1029,7 +1132,7 @@ def main() -> int:
                 page_sc = structured(
                     mcp_call(
                         issuer,
-                        access_token,
+                        read_token,
                         "ownmesh_fs_read",
                         {
                             "device_id": device_id,
@@ -1037,14 +1140,12 @@ def main() -> int:
                             "path": big_name,
                             "offset": offset,
                             "max_bytes": want,
-                            "async": True,
-                            "idempotency_key": f"idem_bin512_{marker}_{chunk_i}",
                         },
                         rpc_id=100 + chunk_i,
                     )
                 )
                 page_op = str(page_sc.get("operation_id") or "")
-                page_done = wait_operation(issuer, access_token, page_op, want={"completed"})
+                page_done = wait_operation(issuer, read_token, page_op, want={"completed"})
                 page_data = page_done.get("data") if isinstance(page_done.get("data"), dict) else {}
                 # Durable truncation must still expose cursor facts — never a bare wipe.
                 if page_data.get("durable_truncated") is True and page_data.get("content") in (None, ""):
@@ -1090,20 +1191,19 @@ def main() -> int:
             list_sc = structured(
                 mcp_call(
                     issuer,
-                    access_token,
-                    "ownmesh_fs_list",
+                    read_token,
+                    "ownmesh_fs_read",
                     {
+                        "mode": "list",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "path": ".",
-                        "async": True,
-                        "idempotency_key": f"idem_list_{marker}",
                     },
                     rpc_id=20,
                 )
             )
             list_op = str(list_sc.get("operation_id") or "")
-            list_done = wait_operation(issuer, access_token, list_op, want={"completed"})
+            list_done = wait_operation(issuer, read_token, list_op, want={"completed"})
             list_dump = json.dumps(list_done)
             if "e2-list-a.txt" not in list_dump or "e2-list-b.txt" not in list_dump:
                 raise RuntimeError(f"list missing entries: {list_done}")
@@ -1111,20 +1211,19 @@ def main() -> int:
             stat_sc = structured(
                 mcp_call(
                     issuer,
-                    access_token,
-                    "ownmesh_fs_stat",
+                    read_token,
+                    "ownmesh_fs_read",
                     {
+                        "mode": "stat",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "path": "e2-list-a.txt",
-                        "async": True,
-                        "idempotency_key": f"idem_stat_{marker}",
                     },
                     rpc_id=21,
                 )
             )
             stat_op = str(stat_sc.get("operation_id") or "")
-            stat_done = wait_operation(issuer, access_token, stat_op, want={"completed"})
+            stat_done = wait_operation(issuer, read_token, stat_op, want={"completed"})
             stat_data = stat_done.get("data") if isinstance(stat_done.get("data"), dict) else {}
             if int(stat_data.get("size") or -1) != 1 and '"size":1' not in json.dumps(stat_done):
                 # Runtime may nest under result; accept either shape via dump.
@@ -1140,14 +1239,13 @@ def main() -> int:
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "path": "e2-list-b.txt",
-                        "async": True,
                         "idempotency_key": f"idem_del_{marker}",
                     },
                     rpc_id=22,
                 )
             )
             del_op = str(del_sc.get("operation_id") or "")
-            wait_operation(issuer, access_token, del_op, want={"completed"})
+            wait_operation(issuer, read_token, del_op, want={"completed"})
             if (workspace_dir / "e2-list-b.txt").exists():
                 raise RuntimeError("delete did not remove e2-list-b.txt on disk")
 
@@ -1159,21 +1257,21 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_fs_patch",
+                    "ownmesh_fs_write",
                     {
+                        "mode": "patch",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "path": patch_path,
                         "content": f"after-patch-{marker}",
                         "expected_sha256": expected_hash,
-                        "async": True,
                         "idempotency_key": f"idem_patch_{marker}",
                     },
                     rpc_id=30,
                 )
             )
             patch_op = str(patch_sc.get("operation_id") or "")
-            patch_done = wait_operation(issuer, access_token, patch_op, want={"completed"})
+            patch_done = wait_operation(issuer, read_token, patch_op, want={"completed"})
             on_disk_patch = (workspace_dir / patch_path).read_text(encoding="utf-8")
             if on_disk_patch != f"after-patch-{marker}":
                 raise RuntimeError(f"patch did not update disk: {on_disk_patch!r} op={patch_done}")
@@ -1182,14 +1280,14 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_fs_patch",
+                    "ownmesh_fs_write",
                     {
+                        "mode": "patch",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "path": patch_path,
                         "content": "should-not-apply",
                         "expected_sha256": expected_hash,
-                        "async": True,
                         "idempotency_key": f"idem_patch_bad_{marker}",
                     },
                     rpc_id=31,
@@ -1197,7 +1295,7 @@ def main() -> int:
             )
             bad_patch_op = str(bad_patch_sc.get("operation_id") or "")
             bad_patch_done = wait_operation(
-                issuer, access_token, bad_patch_op, want={"failed", "denied"}, timeout_s=20
+                issuer, read_token, bad_patch_op, want={"failed", "denied"}, timeout_s=20
             )
             if (workspace_dir / patch_path).read_text(encoding="utf-8") != f"after-patch-{marker}":
                 raise RuntimeError(f"stale patch overwrote file: {bad_patch_done}")
@@ -1210,20 +1308,20 @@ def main() -> int:
             shell_sc = structured(
                 mcp_call(
                     issuer,
-                    access_token,
-                    "ownmesh_command_shell",
+                    grants["shell"],
+                    "ownmesh_exec",
                     {
+                        "action": "shell",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "command": shell_cmd,
-                        "async": True,
                         "idempotency_key": f"idem_shell_{marker}",
                     },
                     rpc_id=32,
                 )
             )
             shell_op = str(shell_sc.get("operation_id") or "")
-            shell_done = wait_operation(issuer, access_token, shell_op, want={"completed"})
+            shell_done = wait_operation(issuer, read_token, shell_op, want={"completed"})
             if f"shell-{marker}" not in json.dumps(shell_done):
                 raise RuntimeError(f"raw shell result missing marker: {shell_done}")
 
@@ -1239,14 +1337,13 @@ def main() -> int:
                         "workspace_id": "ws_alt",
                         "path": "alt-only.txt",
                         "content": alt_marker,
-                        "async": True,
                         "idempotency_key": f"idem_ws_alt_{marker}",
                     },
                     rpc_id=33,
                 )
             )
             alt_op = str(alt_write.get("operation_id") or "")
-            wait_operation(issuer, access_token, alt_op, want={"completed"})
+            wait_operation(issuer, read_token, alt_op, want={"completed"})
             if not (workspace_alt / "alt-only.txt").is_file():
                 raise RuntimeError("alt workspace write missing on disk")
             if (workspace_dir / "alt-only.txt").exists():
@@ -1254,21 +1351,19 @@ def main() -> int:
             cross_read = structured(
                 mcp_call(
                     issuer,
-                    access_token,
+                    read_token,
                     "ownmesh_fs_read",
                     {
                         "device_id": device_id,
                         "workspace_id": "ws_default",
                         "path": "alt-only.txt",
-                        "async": True,
-                        "idempotency_key": f"idem_ws_cross_{marker}",
                     },
                     rpc_id=34,
                 )
             )
             cross_op = str(cross_read.get("operation_id") or "")
             cross_done = wait_operation(
-                issuer, access_token, cross_op, want={"failed", "denied", "completed"}, timeout_s=20
+                issuer, read_token, cross_op, want={"failed", "denied", "completed"}, timeout_s=20
             )
             cross_dump = json.dumps(cross_done)
             if alt_marker in cross_dump and str(cross_done.get("status")) == "completed":
@@ -1283,33 +1378,30 @@ def main() -> int:
             alt_read = structured(
                 mcp_call(
                     issuer,
-                    access_token,
+                    read_token,
                     "ownmesh_fs_read",
                     {
                         "device_id": device_id,
                         "workspace_id": "ws_alt",
                         "path": "alt-only.txt",
-                        "async": True,
-                        "idempotency_key": f"idem_ws_alt_read_{marker}",
                     },
                     rpc_id=35,
                 )
             )
             alt_read_op = str(alt_read.get("operation_id") or "")
-            alt_read_done = wait_operation(issuer, access_token, alt_read_op, want={"completed"})
+            alt_read_done = wait_operation(issuer, read_token, alt_read_op, want={"completed"})
             if alt_marker not in json.dumps(alt_read_done):
                 raise RuntimeError(f"alt workspace read missed content: {alt_read_done}")
             # Unknown workspace_id fails closed.
             bad_ws = mcp_expect_rejected(
                 issuer,
-                access_token,
-                "ownmesh_fs_list",
+                read_token,
+                "ownmesh_fs_read",
                 {
+                    "mode": "list",
                     "device_id": device_id,
                     "workspace_id": "ws_does_not_exist",
                     "path": ".",
-                    "async": True,
-                    "idempotency_key": f"idem_ws_bad_{marker}",
                 },
                 rpc_id=36,
             )
@@ -1333,21 +1425,21 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_open",
+                    "ownmesh_session_control",
                     {
+                        "action": "open",
                         "device_id": device_id,
                         "title": f"e2-ses-{marker}",
                         "workspace_id": "ws_default",
                         "program": ses_program,
                         "args": ses_args,
-                        "async": True,
                         "idempotency_key": f"idem_ses_{marker}",
                     },
                     rpc_id=37,
                 )
             )
             ses_op = str(ses_sc.get("operation_id") or "")
-            ses_done = wait_operation(issuer, access_token, ses_op, want={"completed"})
+            ses_done = wait_operation(issuer, read_token, ses_op, want={"completed"})
             ses_dump = json.dumps(ses_done)
             if "ses_" not in ses_dump:
                 raise RuntimeError(f"session open missing session id: {ses_done}")
@@ -1383,13 +1475,22 @@ def main() -> int:
                     raise RuntimeError(f"could not parse session id from {ses_done}")
                 ses_id = m.group(0)
 
-            # E5: replay must surface real process output from the live PTY host.
+            # Public replay passes through the same PTY host with spotlighting.
+            replay = mcp_call(
+                issuer, read_token, "ownmesh_session_control",
+                {"action": "replay", "device_id": device_id, "session_id": ses_id,
+                 "workspace_id": "ws_default", "from_seq": 1},
+                rpc_id=40, path="/mcp/v2",
+            )
+            wait_operation(issuer, read_token, str(spotlighted(replay).get("operation_id") or ""), want={"completed"})
+
+            # The internal diagnostic mode also preserves raw sidecar bytes.
             import time as _time
             live_marker = f"E5_LIVE_PTY_{marker}"
             saw_live = False
             for attempt in range(12):
                 rep_sc = structured(
-                    mcp_call(
+                    call_core(
                         issuer,
                         access_token,
                         "ownmesh_session_replay",
@@ -1401,14 +1502,13 @@ def main() -> int:
                             "sidecar_cursor": 0,
                             "max_bytes": 1024,
                             "raw_sidecar": True,
-                            "async": True,
                             "idempotency_key": f"idem_ses_rep_{marker}_{attempt}",
                         },
                         rpc_id=40 + attempt,
                     )
                 )
                 rep_op = str(rep_sc.get("operation_id") or "")
-                rep_done = wait_operation(issuer, access_token, rep_op, want={"completed"})
+                rep_done = wait_operation(issuer, read_token, rep_op, want={"completed"})
                 if live_marker.encode() in sidecar_bytes(rep_done):
                     saw_live = True
                     break
@@ -1422,31 +1522,30 @@ def main() -> int:
             # workspace-granted second principal is not a reader of the owner's
             # live session, so a self-service observer attach and its replay
             # must fail closed without exposing live process output.
-            for uninvited_rpc, uninvited_tool, uninvited_args in [
-                (98, "ownmesh_session_attach", {"role": "observer"}),
+            for uninvited_rpc, caller, uninvited_tool, uninvited_args in [
+                (98, mcp_call, "ownmesh_session_control", {"action": "attach", "role": "observer"}),
+                (99, mcp_call, "ownmesh_session_control", {"action": "replay", "from_seq": 1}),
                 (
-                    99,
+                    100,
+                    call_core,
                     "ownmesh_session_replay",
                     {
                         "from_seq": 1,
-                        "max_chunks": 1,
                         "sidecar_cursor": 0,
-                        "max_bytes": 1024,
                         "raw_sidecar": True,
                     },
                 ),
             ]:
                 uninvited_sc = structured(
-                    mcp_call(
+                    caller(
                         issuer,
-                        access_token_other,
+                        other_read_token if uninvited_args.get("action") == "replay" else access_token_other,
                         uninvited_tool,
                         {
                             "device_id": device_id,
                             "session_id": ses_id,
                             "workspace_id": "ws_default",
-                            "async": True,
-                            "idempotency_key": f"idem_ses_uninvited_{uninvited_tool}_{marker}",
+                            "idempotency_key": f"idem_ses_uninvited_{uninvited_rpc}_{marker}",
                             **uninvited_args,
                         },
                         rpc_id=uninvited_rpc,
@@ -1454,7 +1553,7 @@ def main() -> int:
                 )
                 uninvited_done = wait_operation(
                     issuer,
-                    access_token_other,
+                    other_read_token,
                     str(uninvited_sc.get("operation_id") or ""),
                     want={"failed", "denied"},
                     timeout_s=20,
@@ -1475,19 +1574,19 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_open",
+                    "ownmesh_session_control",
                     {
+                        "action": "open",
                         "device_id": device_id,
                         "title": f"e2-ses-lease-{marker}",
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_lease_{marker}",
                     },
                     rpc_id=55,
                 )
             )
             lease_op = str(lease_sc.get("operation_id") or "")
-            lease_done = wait_operation(issuer, access_token, lease_op, want={"completed"})
+            lease_done = wait_operation(issuer, read_token, lease_op, want={"completed"})
             lease_dump = json.dumps(lease_done)
             import re as _re2
             m2 = _re2.search(r"ses_[0-9a-fA-F]+", lease_dump)
@@ -1500,20 +1599,20 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_attach",
+                    "ownmesh_session_control",
                     {
+                        "action": "attach",
                         "device_id": device_id,
                         "session_id": lease_ses_id,
                         "role": "observer",
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_obs_{marker}",
                     },
                     rpc_id=38,
                 )
             )
             obs_op = str(obs_sc.get("operation_id") or "")
-            obs_done = wait_operation(issuer, access_token, obs_op, want={"completed"})
+            obs_done = wait_operation(issuer, read_token, obs_op, want={"completed"})
             obs_dump = json.dumps(obs_done).lower()
             if "observer" not in obs_dump and '"read_only": true' not in obs_dump and '"read_only":true' not in obs_dump:
                 raise RuntimeError(f"observer attach must report observer/read_only: {obs_done}")
@@ -1523,14 +1622,14 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": lease_ses_id,
                         "workspace_id": "ws_default",
                         "data": "should-deny",
                         "input_seq": 1,
-                        "async": True,
                         "idempotency_key": f"idem_ses_write_obs_{marker}",
                     },
                     rpc_id=39,
@@ -1538,7 +1637,7 @@ def main() -> int:
             )
             bad_write_op = str(bad_write.get("operation_id") or "")
             bad_write_done = wait_operation(
-                issuer, access_token, bad_write_op, want={"failed", "denied"}, timeout_s=20
+                issuer, read_token, bad_write_op, want={"failed", "denied"}, timeout_s=20
             )
             if str(bad_write_done.get("status")) not in {"failed", "denied"}:
                 raise RuntimeError(f"observer session.write must fail closed: {bad_write_done}")
@@ -1547,14 +1646,14 @@ def main() -> int:
             bad_ws_write = mcp_expect_rejected(
                 issuer,
                 access_token,
-                "ownmesh_session_write",
+                "ownmesh_session_control",
                 {
+                    "action": "write",
                     "device_id": device_id,
                     "session_id": lease_ses_id,
                     "workspace_id": "ws_does_not_match",
                     "data": "x",
                     "input_seq": 1,
-                    "async": True,
                     "idempotency_key": f"idem_ses_ws_mismatch_{marker}",
                 },
                 rpc_id=56,
@@ -1569,19 +1668,19 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_open",
+                    "ownmesh_session_control",
                     {
+                        "action": "open",
                         "device_id": device_id,
                         "title": f"e2-ses-alt-{marker}",
                         "workspace_id": "ws_alt",
-                        "async": True,
                         "idempotency_key": f"idem_ses_alt_{marker}",
                     },
                     rpc_id=57,
                 )
             )
             alt_ses_op = str(alt_ses_sc.get("operation_id") or "")
-            alt_ses_done = wait_operation(issuer, access_token, alt_ses_op, want={"completed"})
+            alt_ses_done = wait_operation(issuer, read_token, alt_ses_op, want={"completed"})
             alt_ses_dump = json.dumps(alt_ses_done)
             m_alt = _re2.search(r"ses_[0-9a-fA-F]+", alt_ses_dump)
             if not m_alt:
@@ -1592,18 +1691,18 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_list",
+                    "ownmesh_session_control",
                     {
+                        "action": "list",
                         "device_id": device_id,
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_list_def_{marker}",
                     },
                     rpc_id=58,
                 )
             )
             list_default_done = wait_operation(
-                issuer, access_token, str(list_default_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(list_default_sc.get("operation_id") or ""), want={"completed"}
             )
             list_default_dump = json.dumps(list_default_done)
             if alt_ses_id in list_default_dump:
@@ -1615,12 +1714,12 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_show",
+                    "ownmesh_session_control",
                     {
+                        "action": "show",
                         "device_id": device_id,
                         "session_id": alt_ses_id,
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_show_mismatch_{marker}",
                     },
                     rpc_id=59,
@@ -1628,7 +1727,7 @@ def main() -> int:
             )
             bad_show_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 str(bad_show_sc.get("operation_id") or ""),
                 want={"failed", "denied"},
                 timeout_s=20,
@@ -1650,21 +1749,21 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_open",
+                    "ownmesh_session_control",
                     {
+                        "action": "open",
                         "device_id": device_id,
                         "title": f"e2-ses-seq-{marker}",
                         "workspace_id": "ws_default",
                         "program": seq_program,
                         "args": seq_args,
-                        "async": True,
                         "idempotency_key": f"idem_ses_seq_open_{marker}",
                     },
                     rpc_id=60,
                 )
             )
             seq_open_done = wait_operation(
-                issuer, access_token, str(seq_open_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(seq_open_sc.get("operation_id") or ""), want={"completed"}
             )
             m_seq = _re2.search(r"ses_[0-9a-fA-F]+", json.dumps(seq_open_done))
             if not m_seq:
@@ -1683,14 +1782,14 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
                         "data": "gap\n",
                         "input_seq": 2,
-                        "async": True,
                         "idempotency_key": f"idem_ses_seq_gap_{marker}",
                     },
                     rpc_id=61,
@@ -1698,7 +1797,7 @@ def main() -> int:
             )
             gap_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 str(gap_sc.get("operation_id") or ""),
                 want={"failed", "denied"},
                 timeout_s=20,
@@ -1712,8 +1811,9 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
@@ -1721,14 +1821,13 @@ def main() -> int:
                         "input_seq": 1,
                         "lease_id": seq_lease_id,
                         "controller_epoch": seq_controller_epoch,
-                        "async": True,
                         "idempotency_key": f"idem_ses_seq_w1_{marker}",
                     },
                     rpc_id=62,
                 )
             )
             w1_done = wait_operation(
-                issuer, access_token, str(w1_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(w1_sc.get("operation_id") or ""), want={"completed"}
             )
             if "accepted" not in json.dumps(w1_done).lower() and str(w1_done.get("status")) != "completed":
                 raise RuntimeError(f"input_seq=1 write must complete: {w1_done}")
@@ -1740,19 +1839,19 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_show",
+                    "ownmesh_session_control",
                     {
+                        "action": "show",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_restart_show_before_{marker}",
                     },
                     rpc_id=620,
                 )
             )
             show_before = wait_operation(
-                issuer, access_token, str(show_before_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(show_before_sc.get("operation_id") or ""), want={"completed"}
             )
             before_pid = find_value(show_before, "host_pid")
             if not isinstance(before_pid, int) or before_pid <= 0:
@@ -1767,22 +1866,22 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_show",
+                    "ownmesh_session_control",
                     {
+                        "action": "show",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_restart_show_after_{marker}",
                     },
                     rpc_id=621,
                 )
             )
             show_after = wait_operation(
-                issuer, access_token, str(show_after_sc.get("operation_id") or ""), want={"completed"}, timeout_s=45.0
+                issuer, read_token, str(show_after_sc.get("operation_id") or ""), want={"completed"}, timeout_s=45.0
             )
             restart_replay_sc = structured(
-                mcp_call(
+                call_core(
                     issuer,
                     access_token,
                     "ownmesh_session_replay",
@@ -1794,14 +1893,13 @@ def main() -> int:
                         "sidecar_cursor": 0,
                         "max_bytes": 1024,
                         "raw_sidecar": True,
-                        "async": True,
                         "idempotency_key": f"idem_ses_restart_replay_{marker}",
                     },
                     rpc_id=622,
                 )
             )
             restart_replay = wait_operation(
-                issuer, access_token, str(restart_replay_sc.get("operation_id") or ""), want={"completed"}, timeout_s=45.0
+                issuer, read_token, str(restart_replay_sc.get("operation_id") or ""), want={"completed"}, timeout_s=45.0
             )
             if restart_marker.encode() not in sidecar_bytes(restart_replay):
                 raise RuntimeError(
@@ -1814,19 +1912,19 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_show",
+                    "ownmesh_session_control",
                     {
+                        "action": "show",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_restart_show_reattached_{marker}",
                     },
                     rpc_id=623,
                 )
             )
             show_reattached = wait_operation(
-                issuer, access_token, str(show_reattached_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(show_reattached_sc.get("operation_id") or ""), want={"completed"}
             )
             after_pid = find_value(show_reattached, "host_pid")
             if after_pid != before_pid:
@@ -1839,14 +1937,14 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
                         "data": "stale\n",
                         "input_seq": 1,
-                        "async": True,
                         "idempotency_key": f"idem_ses_seq_stale_{marker}",
                     },
                     rpc_id=63,
@@ -1854,7 +1952,7 @@ def main() -> int:
             )
             stale_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 str(stale_sc.get("operation_id") or ""),
                 want={"failed", "denied"},
                 timeout_s=20,
@@ -1866,8 +1964,9 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
@@ -1875,14 +1974,13 @@ def main() -> int:
                         "input_seq": 2,
                         "lease_id": seq_lease_id,
                         "controller_epoch": seq_controller_epoch,
-                        "async": True,
                         "idempotency_key": f"idem_ses_seq_w2_{marker}",
                     },
                     rpc_id=64,
                 )
             )
             w2_done = wait_operation(
-                issuer, access_token, str(w2_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(w2_sc.get("operation_id") or ""), want={"completed"}
             )
             if str(w2_done.get("status")) != "completed":
                 raise RuntimeError(f"input_seq=2 write must complete: {w2_done}")
@@ -1891,8 +1989,9 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_resize",
+                    "ownmesh_session_control",
                     {
+                        "action": "resize",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
@@ -1901,14 +2000,13 @@ def main() -> int:
                         "resize_seq": 1,
                         "lease_id": seq_lease_id,
                         "controller_epoch": seq_controller_epoch,
-                        "async": True,
                         "idempotency_key": f"idem_ses_rz1_{marker}",
                     },
                     rpc_id=65,
                 )
             )
             rz_done = wait_operation(
-                issuer, access_token, str(rz_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(rz_sc.get("operation_id") or ""), want={"completed"}
             )
             if str(rz_done.get("status")) != "completed":
                 raise RuntimeError(f"resize_seq=1 must complete: {rz_done}")
@@ -1918,14 +2016,14 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token_other,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
                         "data": "intruder\n",
                         "input_seq": 3,
-                        "async": True,
                         "idempotency_key": f"idem_ses_other_write_{marker}",
                     },
                     rpc_id=66,
@@ -1933,7 +2031,7 @@ def main() -> int:
             )
             other_write_done = wait_operation(
                 issuer,
-                access_token_other,
+                other_read_token,
                 str(other_write_sc.get("operation_id") or ""),
                 want={"failed", "denied"},
                 timeout_s=20,
@@ -1944,55 +2042,36 @@ def main() -> int:
                 )
 
             # Cross-principal operation get must not leak owner's op result.
-            foreign_status, foreign_body = http_json(
-                f"{issuer}/mcp",
-                method="POST",
-                headers={"authorization": f"Bearer {access_token_other}"},
-                body={
-                    "jsonrpc": "2.0",
-                    "id": 67,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "ownmesh_get_operation",
-                        "arguments": {"operation_id": ses_op},
-                    },
-                },
+            foreign = mcp_call(
+                issuer, other_read_token, "ownmesh_ops_read", {"mode": "get", "operation_id": ses_op}, rpc_id=67,
             )
-            if foreign_status != 200:
-                raise RuntimeError(f"foreign get_operation HTTP {foreign_status}: {foreign_body}")
-            foreign_dump = json.dumps(foreign_body).lower()
-            if "e5_live_pty" in foreign_dump or (
-                isinstance(foreign_body, dict)
-                and "completed" in foreign_dump
-                and ses_id
-                and ses_id.lower() in foreign_dump
-            ):
-                # Accept only explicit not-found / denied shapes.
-                if "not found" not in foreign_dump and "denied" not in foreign_dump and "failed" not in foreign_dump:
-                    raise RuntimeError(
-                        f"cross-principal get_operation must not leak owner result: {foreign_body}"
-                    )
+            foreign_payload = spotlighted(foreign)
+            foreign_dump = json.dumps(foreign).lower()
+            if (foreign.get("isError") is not True or foreign_payload.get("status") != "failed"
+                    or find_value(foreign_payload, "code") != "OWNMESH_E_NOT_FOUND"
+                    or live_marker.lower() in foreign_dump or ses_id.lower() in foreign_dump):
+                raise RuntimeError(f"cross-principal operation get exposed the owner's result: {foreign}")
 
             give_sc = structured(
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_give",
+                    "ownmesh_session_control",
                     {
+                        "action": "give",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
                         "to": "prin_other",
                         "lease_id": seq_lease_id,
                         "controller_epoch": seq_controller_epoch,
-                        "async": True,
                         "idempotency_key": f"idem_ses_give_{marker}",
                     },
                     rpc_id=68,
                 )
             )
             give_done = wait_operation(
-                issuer, access_token, str(give_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(give_sc.get("operation_id") or ""), want={"completed"}
             )
             if str(give_done.get("status")) != "completed":
                 raise RuntimeError(f"session.give to member must complete: {give_done}")
@@ -2009,8 +2088,9 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
@@ -2018,7 +2098,6 @@ def main() -> int:
                         "input_seq": 3,
                         "lease_id": other_lease_id,
                         "controller_epoch": other_controller_epoch,
-                        "async": True,
                         "idempotency_key": f"idem_ses_owner_after_{marker}",
                     },
                     rpc_id=69,
@@ -2026,7 +2105,7 @@ def main() -> int:
             )
             owner_after_give_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 str(owner_after_give_sc.get("operation_id") or ""),
                 want={"failed", "denied"},
                 timeout_s=20,
@@ -2040,8 +2119,9 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token_other,
-                    "ownmesh_session_write",
+                    "ownmesh_session_control",
                     {
+                        "action": "write",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
@@ -2049,7 +2129,6 @@ def main() -> int:
                         "input_seq": 3,
                         "lease_id": other_lease_id,
                         "controller_epoch": other_controller_epoch,
-                        "async": True,
                         "idempotency_key": f"idem_ses_other_ctrl_{marker}",
                     },
                     rpc_id=70,
@@ -2057,7 +2136,7 @@ def main() -> int:
             )
             other_ctrl_done = wait_operation(
                 issuer,
-                access_token_other,
+                other_read_token,
                 str(other_ctrl_sc.get("operation_id") or ""),
                 want={"completed"},
             )
@@ -2070,11 +2149,11 @@ def main() -> int:
             # claim, attach-as-controller, legacy-release, or hand off the
             # successor seat. Each call still traverses public MCP/Worker/DO.
             stale_calls = [
-                ("ownmesh_session_claim", {"session_id": seq_ses_id}),
-                ("ownmesh_session_attach", {"session_id": seq_ses_id, "role": "controller"}),
-                ("ownmesh_session_release", {"session_id": seq_ses_id}),
+                ("claim", {"session_id": seq_ses_id}),
+                ("attach", {"session_id": seq_ses_id, "role": "controller"}),
+                ("release", {"session_id": seq_ses_id}),
                 (
-                    "ownmesh_session_give",
+                    "give",
                     {
                         "session_id": seq_ses_id,
                         "to": "prin_other",
@@ -2083,27 +2162,30 @@ def main() -> int:
                     },
                 ),
             ]
-            for stale_i, (stale_tool, stale_args) in enumerate(stale_calls, start=71):
+            for stale_i, (action, stale_args) in enumerate(stale_calls, start=71):
                 stale_args = {
                     "device_id": device_id,
                     "workspace_id": "ws_default",
-                    "async": True,
-                    "idempotency_key": f"idem_ses_stale_{stale_tool}_{marker}",
+                    "idempotency_key": f"idem_ses_stale_{action}_{marker}",
                     **stale_args,
                 }
-                stale_sc = structured(
-                    mcp_call(issuer, access_token, stale_tool, stale_args, rpc_id=stale_i)
-                )
+                if action == "release":
+                    stale = call_core(issuer, access_token, "ownmesh_session_release", stale_args, rpc_id=stale_i)
+                else:
+                    stale = mcp_call(
+                        issuer, access_token, "ownmesh_session_control", {"action": action, **stale_args}, rpc_id=stale_i
+                    )
+                stale_sc = structured(stale)
                 stale_done = wait_operation(
                     issuer,
-                    access_token,
+                    read_token,
                     str(stale_sc.get("operation_id") or ""),
                     want={"failed", "denied"},
                     timeout_s=20,
                 )
                 if str(stale_done.get("status")) not in {"failed", "denied"}:
                     raise RuntimeError(
-                        f"stale same-principal {stale_tool} must fail closed: {stale_done}"
+                        f"stale same-principal {action} must fail closed: {stale_done}"
                     )
 
             # Exact detach retains the PTY while clearing the seat. The prior
@@ -2112,44 +2194,44 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token_other,
-                    "ownmesh_session_detach",
+                    "ownmesh_session_control",
                     {
+                        "action": "detach",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
                         "lease_id": other_lease_id,
                         "controller_epoch": other_controller_epoch,
-                        "async": True,
                         "idempotency_key": f"idem_ses_detach_{marker}",
                     },
                     rpc_id=75,
                 )
             )
             detach_done = wait_operation(
-                issuer, access_token_other, str(detach_sc.get("operation_id") or ""), want={"completed"}
+                issuer, other_read_token, str(detach_sc.get("operation_id") or ""), want={"completed"}
             )
             if str(detach_done.get("status")) != "completed":
                 raise RuntimeError(f"exact session.detach must complete: {detach_done}")
 
-            for stale_i, stale_tool, stale_args in [
-                (76, "ownmesh_session_write", {"data": "old\n", "input_seq": 4}),
-                (77, "ownmesh_session_resize", {"cols": 101, "rows": 31, "resize_seq": 2}),
-                (78, "ownmesh_session_renew", {"ttl_secs": 60}),
-                (79, "ownmesh_session_detach", {}),
+            for stale_i, action, stale_args in [
+                (76, "write", {"data": "old\n", "input_seq": 4}),
+                (77, "resize", {"cols": 101, "rows": 31, "resize_seq": 2}),
+                (78, "renew", {"ttl_secs": 60}),
+                (79, "detach", {}),
             ]:
                 stale_sc = structured(
                     mcp_call(
                         issuer,
                         access_token_other,
-                        stale_tool,
+                        "ownmesh_session_control",
                         {
+                            "action": action,
                             "device_id": device_id,
                             "session_id": seq_ses_id,
                             "workspace_id": "ws_default",
                             "lease_id": other_lease_id,
                             "controller_epoch": other_controller_epoch,
-                            "async": True,
-                            "idempotency_key": f"idem_ses_old_{stale_tool}_{marker}",
+                            "idempotency_key": f"idem_ses_old_{action}_{marker}",
                             **stale_args,
                         },
                         rpc_id=stale_i,
@@ -2157,33 +2239,33 @@ def main() -> int:
                 )
                 stale_done = wait_operation(
                     issuer,
-                    access_token_other,
+                    other_read_token,
                     str(stale_sc.get("operation_id") or ""),
                     want={"failed", "denied"},
                     timeout_s=20,
                 )
                 if str(stale_done.get("status")) not in {"failed", "denied"}:
                     raise RuntimeError(
-                        f"old lease {stale_tool} must fail closed after detach: {stale_done}"
+                        f"old lease {action} must fail closed after detach: {stale_done}"
                     )
 
             reclaim_sc = structured(
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_claim",
+                    "ownmesh_session_control",
                     {
+                        "action": "claim",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_reclaim_{marker}",
                     },
                     rpc_id=80,
                 )
             )
             reclaim_done = wait_operation(
-                issuer, access_token, str(reclaim_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(reclaim_sc.get("operation_id") or ""), want={"completed"}
             )
             reclaim_dump = json.dumps(reclaim_done)
             reclaim_lease_m = _re2.search(r"lease_[0-9a-fA-F]+", reclaim_dump)
@@ -2204,22 +2286,22 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_renew",
+                    "ownmesh_session_control",
                     {
+                        "action": "renew",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
                         "lease_id": reclaim_lease_id,
                         "controller_epoch": reclaim_epoch,
                         "ttl_secs": 1,
-                        "async": True,
                         "idempotency_key": f"idem_ses_short_renew_{marker}",
                     },
                     rpc_id=81,
                 )
             )
             short_renew_done = wait_operation(
-                issuer, access_token, str(short_renew_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(short_renew_sc.get("operation_id") or ""), want={"completed"}
             )
             if str(short_renew_done.get("status")) != "completed":
                 raise RuntimeError(f"short session.renew must complete: {short_renew_done}")
@@ -2229,15 +2311,15 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_renew",
+                    "ownmesh_session_control",
                     {
+                        "action": "renew",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
                         "lease_id": reclaim_lease_id,
                         "controller_epoch": reclaim_epoch,
                         "ttl_secs": 60,
-                        "async": True,
                         "idempotency_key": f"idem_ses_expired_renew_{marker}",
                     },
                     rpc_id=82,
@@ -2245,7 +2327,7 @@ def main() -> int:
             )
             expired_renew_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 str(expired_renew_sc.get("operation_id") or ""),
                 want={"failed", "denied"},
                 timeout_s=20,
@@ -2257,19 +2339,19 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_session_claim",
+                    "ownmesh_session_control",
                     {
+                        "action": "claim",
                         "device_id": device_id,
                         "session_id": seq_ses_id,
                         "workspace_id": "ws_default",
-                        "async": True,
                         "idempotency_key": f"idem_ses_natural_reclaim_{marker}",
                     },
                     rpc_id=83,
                 )
             )
             natural_reclaim_done = wait_operation(
-                issuer, access_token, str(natural_reclaim_sc.get("operation_id") or ""), want={"completed"}
+                issuer, read_token, str(natural_reclaim_sc.get("operation_id") or ""), want={"completed"}
             )
             natural_epoch_m = _re2.search(r'"epoch"\s*:\s*(\d+)', json.dumps(natural_reclaim_done))
             if not natural_epoch_m or int(natural_epoch_m.group(1)) <= reclaim_epoch:
@@ -2285,37 +2367,36 @@ def main() -> int:
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_workspace_add",
+                    "ownmesh_admin",
                     {
+                        "action": "workspace_add",
                         "device_id": device_id,
                         "path": str(extra_ws.resolve()),
                         "id": "ws_extra_e4",
                         "label": "e4-extra",
-                        "async": True,
                         "idempotency_key": f"idem_ws_add_{marker}",
                     },
                     rpc_id=91,
                 )
             )
             ws_add_op = str(ws_add_sc.get("operation_id") or "")
-            ws_add_done = wait_operation(issuer, access_token, ws_add_op, want={"completed"}, timeout_s=60.0)
+            ws_add_done = wait_operation(issuer, read_token, ws_add_op, want={"completed"}, timeout_s=60.0)
             if "ws_extra_e4" not in json.dumps(ws_add_done):
                 raise RuntimeError(f"workspace.add missing id: {ws_add_done}")
             ws_list_sc = structured(
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_workspace_list",
+                    "ownmesh_inspect",
                     {
+                        "mode": "workspaces",
                         "device_id": device_id,
-                        "async": True,
-                        "idempotency_key": f"idem_ws_list_{marker}",
                     },
                     rpc_id=92,
                 )
             )
             ws_list_op = str(ws_list_sc.get("operation_id") or "")
-            ws_list_done = wait_operation(issuer, access_token, ws_list_op, want={"completed"}, timeout_s=60.0)
+            ws_list_done = wait_operation(issuer, read_token, ws_list_op, want={"completed"}, timeout_s=60.0)
             if "ws_extra_e4" not in json.dumps(ws_list_done).lower():
                 raise RuntimeError(f"workspace.list missing ws_extra_e4: {ws_list_done}")
             # Prove selection: write into the newly registered root.
@@ -2329,32 +2410,31 @@ def main() -> int:
                         "workspace_id": "ws_extra_e4",
                         "path": "e4-ws.txt",
                         "content": "from-extra-ws",
-                        "async": True,
                         "idempotency_key": f"idem_ws_write_{marker}",
                     },
                     rpc_id=93,
                 )
             )
             ws_write_op = str(ws_write_sc.get("operation_id") or "")
-            ws_write_done = wait_operation(issuer, access_token, ws_write_op, want={"completed"}, timeout_s=60.0)
+            ws_write_done = wait_operation(issuer, read_token, ws_write_op, want={"completed"}, timeout_s=60.0)
             if not (extra_ws / "e4-ws.txt").exists():
                 raise RuntimeError(f"workspace-scoped write missing on disk; op={ws_write_done}")
             ws_rm_sc = structured(
                 mcp_call(
                     issuer,
                     access_token,
-                    "ownmesh_workspace_remove",
+                    "ownmesh_admin",
                     {
+                        "action": "workspace_remove",
                         "device_id": device_id,
                         "id": "ws_extra_e4",
-                        "async": True,
                         "idempotency_key": f"idem_ws_rm_{marker}",
                     },
                     rpc_id=94,
                 )
             )
             ws_rm_op = str(ws_rm_sc.get("operation_id") or "")
-            ws_rm_done = wait_operation(issuer, access_token, ws_rm_op, want={"completed"}, timeout_s=60.0)
+            ws_rm_done = wait_operation(issuer, read_token, ws_rm_op, want={"completed"}, timeout_s=60.0)
             if str(ws_rm_done.get("status")) != "completed":
                 raise RuntimeError(f"workspace.remove failed: {ws_rm_done}")
 
@@ -2393,29 +2473,27 @@ def main() -> int:
                     stderr=subprocess.STDOUT,
                 )
                 wait_for_ready(daemon_process, log_path_rec)
-            # Hidden command/cwd args must be stripped by MCP allowlist and never authorize.
-            bypass_sc = structured(
-                mcp_call(
-                    issuer,
-                    access_token,
-                    "ownmesh_session_open",
-                    {
-                        "device_id": device_id,
-                        "workspace_id": "ws_default",
-                        "idempotency_key": f"idem_ses_bypass_{marker}",
-                        "async": True,
-                        "command": [ses_bypass_program, *ses_bypass_args],
-                        "cwd": str(Path(tempfile.gettempdir())),
-                        "program": ses_bypass_program,
-                        "args": ses_bypass_args,
-                        "title": f"bypass-{marker}",
-                    },
-                    rpc_id=90,
-                )
+            bypass_args = {
+                "action": "open",
+                "device_id": device_id,
+                "workspace_id": "ws_default",
+                "idempotency_key": f"idem_ses_bypass_{marker}",
+                "program": ses_bypass_program,
+                "args": ses_bypass_args,
+                "title": f"bypass-{marker}",
+            }
+            hidden = mcp_expect_rejected(
+                issuer, access_token, "ownmesh_session_control",
+                {**bypass_args, "command": [ses_bypass_program, *ses_bypass_args],
+                 "cwd": str(Path(tempfile.gettempdir()))},
+                rpc_id=89,
             )
+            if hidden.get("error") != "invalid_argument" or hidden.get("field") != "command" or bypass_marker.exists():
+                raise RuntimeError(f"compact session.open did not reject hidden arguments: {hidden}")
+            bypass_sc = structured(mcp_call(issuer, access_token, "ownmesh_session_control", bypass_args, rpc_id=90))
             bypass_op = str(bypass_sc.get("operation_id") or "")
             bypass_done = wait_operation(
-                issuer, access_token, bypass_op, want={"failed", "denied"}, timeout_s=30
+                issuer, read_token, bypass_op, want={"failed", "denied"}, timeout_s=30
             )
             if str(bypass_done.get("status")) not in {"failed", "denied"}:
                 raise RuntimeError(
@@ -2448,7 +2526,6 @@ def main() -> int:
                         "workspace_id": "ws_default",
                         "path": ask_name,
                         "content": f"approved-{marker}",
-                        "async": True,
                         "idempotency_key": f"idem_ask_write_{marker}",
                     },
                     rpc_id=91,
@@ -2459,7 +2536,7 @@ def main() -> int:
                 raise RuntimeError(f"ask write missing operation_id: {ask_sc}")
             ask_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 ask_op,
                 want={"approval_required", "failed", "denied", "completed"},
                 timeout_s=45.0,
@@ -2523,7 +2600,7 @@ def main() -> int:
                 raise RuntimeError(f"POST /approve not ok: {post_body}")
             approved_done = wait_operation(
                 issuer,
-                access_token,
+                read_token,
                 ask_op,
                 want={"completed", "failed", "denied"},
                 timeout_s=60.0,
@@ -2578,7 +2655,6 @@ def main() -> int:
                         "workspace_id": "ws_default",
                         "path": delegated_name,
                         "content": f"delegated-{marker}",
-                        "async": True,
                         "idempotency_key": f"idem_delegated_write_{marker}",
                     },
                     rpc_id=95,
@@ -2586,7 +2662,7 @@ def main() -> int:
             )
             delegated_op = str(delegated_sc.get("operation_id") or "")
             delegated_done = wait_operation(
-                issuer, access_token, delegated_op, want={"completed", "approval_required"}, timeout_s=45.0
+                issuer, read_token, delegated_op, want={"completed", "approval_required"}, timeout_s=45.0
             )
             if str(delegated_done.get("status")) != "completed":
                 raise RuntimeError(
@@ -2650,12 +2726,11 @@ def main() -> int:
                     {"program": git, "args": ["diff", "--check"], "timeout_ms": 30_000},
                     {"program": git, "args": ["diff", "--exit-code"], "timeout_ms": 30_000},
                 ],
-                "async": True,
                 "idempotency_key": f"idem_review_{marker}",
             }
-            review_sc = structured(mcp_call(issuer, access_token, "ownmesh_review_start", review_args, rpc_id=96))
+            review_sc = structured(call_core(issuer, access_token, "ownmesh_review_start", review_args, rpc_id=96))
             review_op = str(review_sc.get("operation_id") or "")
-            review_done = wait_operation(issuer, access_token, review_op, want={"completed"}, timeout_s=60.0)
+            review_done = wait_operation(issuer, read_token, review_op, want={"completed"}, timeout_s=60.0)
             review_id = find_value(review_done, "review_id")
             if not isinstance(review_id, str) or not review_id.startswith("rev_"):
                 raise RuntimeError(f"review.start missing durable receipt: {review_done}")
@@ -2669,43 +2744,43 @@ def main() -> int:
 
             # The same exact MCP idempotency key reuses the original operation;
             # a changed payload must be rejected before another review is routed.
-            review_retry = structured(mcp_call(issuer, access_token, "ownmesh_review_start", review_args, rpc_id=97))
+            review_retry = structured(call_core(issuer, access_token, "ownmesh_review_start", review_args, rpc_id=97))
             if str(review_retry.get("operation_id") or "") != review_op:
                 raise RuntimeError(f"review idempotency did not reuse operation: {review_retry}")
             conflict_args = dict(review_args)
             conflict_args["path"] = "e7-nested"
-            conflict = structured(mcp_call(issuer, access_token, "ownmesh_review_start", conflict_args, rpc_id=98))
+            conflict = structured(call_core(issuer, access_token, "ownmesh_review_start", conflict_args, rpc_id=98))
             if "idempotency" not in json.dumps(conflict).lower():
                 raise RuntimeError(f"review payload conflict was not rejected: {conflict}")
 
             # Public git reads retain their own cursors before the review
             # aggregates the same snapshots into its typed, digest-bound spool.
             status_sc = structured(
-                mcp_call(issuer, access_token, "ownmesh_git_status", {
-                    "device_id": device_id, "workspace_id": "ws_default", "path": "e7-nested/review-repo",
-                    "limit": 1, "async": True, "idempotency_key": f"idem_review_status_{marker}",
+                mcp_call(issuer, read_token, "ownmesh_git_read", {
+                    "mode": "status", "device_id": device_id, "workspace_id": "ws_default", "path": "e7-nested/review-repo",
+                    "limit": 1,
                 }, rpc_id=99)
             )
-            status_done = wait_operation(issuer, access_token, str(status_sc.get("operation_id") or ""), want={"completed"})
+            status_done = wait_operation(issuer, read_token, str(status_sc.get("operation_id") or ""), want={"completed"})
             status_data = status_done.get("data") if isinstance(status_done.get("data"), dict) else {}
             if status_data.get("next_cursor") in {None, ""}:
                 raise RuntimeError(f"git status missing pagination cursor: {status_done}")
             diff_sc = structured(
-                mcp_call(issuer, access_token, "ownmesh_git_diff", {
-                    "device_id": device_id, "workspace_id": "ws_default", "path": "e7-nested/review-repo",
-                    "limit": 10, "max_bytes": 128, "async": True, "idempotency_key": f"idem_review_diff_{marker}",
+                mcp_call(issuer, read_token, "ownmesh_git_read", {
+                    "mode": "diff", "device_id": device_id, "workspace_id": "ws_default", "path": "e7-nested/review-repo",
+                    "limit": 10, "max_bytes": 128,
                 }, rpc_id=100)
             )
-            diff_done = wait_operation(issuer, access_token, str(diff_sc.get("operation_id") or ""), want={"completed"})
+            diff_done = wait_operation(issuer, read_token, str(diff_sc.get("operation_id") or ""), want={"completed"})
             diff_data = diff_done.get("data") if isinstance(diff_done.get("data"), dict) else {}
             if diff_data.get("next_cursor") in {None, ""} or diff_data.get("truncated") is not True:
                 raise RuntimeError(f"git diff missing bounded pagination: {diff_done}")
 
-            page_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
-                "device_id": device_id, "review_id": review_id, "cursor": 0, "max_bytes": 1,
-                "idempotency_key": f"idem_review_page_{marker}",
+            # The handler forwards the device's numeric review cursor as-is.
+            page_started = structured(mcp_call(issuer, read_token, "ownmesh_query", {
+                "target": "review_page", "device_id": device_id, "review_id": review_id, "cursor": 0, "max_bytes": 1,
             }, rpc_id=101))
-            page_sc = wait_operation(issuer, access_token, str(page_started.get("operation_id") or ""), want={"completed"})
+            page_sc = wait_operation(issuer, read_token, str(page_started.get("operation_id") or ""), want={"completed"})
             page_data = page_sc.get("data") if isinstance(page_sc.get("data"), dict) else {}
             page_dump = json.dumps(page_data)
             page_digest = page_data.get("sha256")
@@ -2718,11 +2793,10 @@ def main() -> int:
             review_cursor = 0
             review_pages: list[dict[str, object]] = []
             for page_index in range(64):
-                page_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
-                    "device_id": device_id, "review_id": review_id, "cursor": review_cursor, "max_bytes": 49_152,
-                    "idempotency_key": f"idem_review_page_walk_{page_index}_{marker}",
+                page_started = structured(mcp_call(issuer, read_token, "ownmesh_query", {
+                    "target": "review_page", "device_id": device_id, "review_id": review_id, "cursor": review_cursor, "max_bytes": 49_152,
                 }, rpc_id=102 + page_index))
-                walk_page = wait_operation(issuer, access_token, str(page_started.get("operation_id") or ""), want={"completed"})
+                walk_page = wait_operation(issuer, read_token, str(page_started.get("operation_id") or ""), want={"completed"})
                 walk_data = walk_page.get("data") if isinstance(walk_page.get("data"), dict) else {}
                 review_pages.append(walk_data)
                 walk_chunks, walk_bytes = review_chunk_bytes(walk_data)
@@ -2748,16 +2822,16 @@ def main() -> int:
             # filesystem deny, so cross-workspace rejection is asserted at the
             # authoritative control-plane ACL boundary with the member who owns
             # ws_default but has no grant for ws_alt.
-            bad_sc = structured(mcp_call(issuer, access_token, "ownmesh_review_start", {
+            bad_sc = structured(call_core(issuer, access_token, "ownmesh_review_start", {
                 "device_id": device_id, "workspace_id": "ws_default", "path": "e7-nested/not-a-repo", "tests": [],
-                "async": True, "idempotency_key": f"idem_review_bad_105_{marker}",
+                "idempotency_key": f"idem_review_bad_105_{marker}",
             }, rpc_id=105))
-            bad_done = wait_operation(issuer, access_token, str(bad_sc.get("operation_id") or ""), want={"failed", "denied"})
+            bad_done = wait_operation(issuer, read_token, str(bad_sc.get("operation_id") or ""), want={"failed", "denied"})
             if str(bad_done.get("status")) not in {"failed", "denied"}:
                 raise RuntimeError(f"invalid repository review unexpectedly ran: {bad_done}")
-            cross_rejected = mcp_expect_rejected(issuer, access_token_other, "ownmesh_review_start", {
+            cross_rejected = reject_core(issuer, access_token_other, "ownmesh_review_start", {
                 "device_id": device_id, "workspace_id": "ws_alt", "path": "e7-nested/review-repo", "tests": [],
-                "async": True, "idempotency_key": f"idem_review_cross_workspace_{marker}",
+                "idempotency_key": f"idem_review_cross_workspace_{marker}",
             }, rpc_id=106)
             if "workspace" not in json.dumps(cross_rejected).lower():
                 raise RuntimeError(f"cross-workspace review was not rejected by ACL: {cross_rejected}")
@@ -2766,15 +2840,14 @@ def main() -> int:
             # status/diff bytes under a new repository state.
             run_checked([git, "add", "one.txt", "two.txt"], cwd=review_root, env=base_env)
             run_checked([git, "commit", "-m", "fixture stale head"], cwd=review_root, env=base_env)
-            stale_show_started = structured(mcp_call(issuer, access_token, "ownmesh_review_show", {
-                "device_id": device_id, "review_id": review_id, "idempotency_key": f"idem_review_stale_show_{marker}",
+            stale_show_started = structured(mcp_call(issuer, read_token, "ownmesh_query", {
+                "target": "review", "device_id": device_id, "review_id": review_id,
             }, rpc_id=107))
-            stale_show = wait_operation(issuer, access_token, str(stale_show_started.get("operation_id") or ""), want={"failed", "denied"})
-            stale_page_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
-                "device_id": device_id, "review_id": review_id, "cursor": 0, "max_bytes": 8,
-                "idempotency_key": f"idem_review_stale_page_{marker}",
+            stale_show = wait_operation(issuer, read_token, str(stale_show_started.get("operation_id") or ""), want={"failed", "denied"})
+            stale_page_started = structured(mcp_call(issuer, read_token, "ownmesh_query", {
+                "target": "review_page", "device_id": device_id, "review_id": review_id, "cursor": 0, "max_bytes": 8,
             }, rpc_id=108))
-            stale_page = wait_operation(issuer, access_token, str(stale_page_started.get("operation_id") or ""), want={"failed", "denied"})
+            stale_page = wait_operation(issuer, read_token, str(stale_page_started.get("operation_id") or ""), want={"failed", "denied"})
             if "head changed" not in (json.dumps(stale_show) + json.dumps(stale_page)).lower():
                 raise RuntimeError(f"stale review receipt remained readable: show={stale_show} page={stale_page}")
 
@@ -2786,26 +2859,26 @@ def main() -> int:
                 slow_program, slow_args = executable("ping"), ["-n", "30", "127.0.0.1"]
             else:
                 slow_program, slow_args = executable("sleep"), ["30"]
-            cancel_review_sc = structured(mcp_call(issuer, access_token, "ownmesh_review_start", {
+            cancel_review_sc = structured(call_core(issuer, access_token, "ownmesh_review_start", {
                 "device_id": device_id, "workspace_id": "ws_default", "path": "e7-nested/review-repo",
                 "tests": [{"program": slow_program, "args": slow_args, "timeout_ms": 60_000}],
-                "async": True, "idempotency_key": f"idem_review_cancel_{marker}",
+                "async": True,
+                "idempotency_key": f"idem_review_cancel_{marker}",
             }, rpc_id=109))
             cancel_review_op = str(cancel_review_sc.get("operation_id") or "")
             time.sleep(0.5)
-            cancel_sc = structured(mcp_call(issuer, access_token, "ownmesh_cancel_operation", {
-                "operation_id": cancel_review_op, "device_id": device_id,
+            cancel_sc = structured(mcp_call(issuer, access_token, "ownmesh_exec", {
+                "action": "cancel", "operation_id": cancel_review_op, "device_id": device_id,
                 "idempotency_key": f"idem_cancel_review_{marker}",
             }, rpc_id=110))
             if "cancel" not in json.dumps(cancel_sc).lower():
                 raise RuntimeError(f"review cancel request was rejected: {cancel_sc}")
-            cancelled_done = wait_operation(issuer, access_token, cancel_review_op, want={"completed"}, timeout_s=45.0)
+            cancelled_done = wait_operation(issuer, read_token, cancel_review_op, want={"completed"}, timeout_s=45.0)
             cancel_review_id = find_value(cancelled_done, "review_id")
-            cancel_page_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
-                "device_id": device_id, "review_id": cancel_review_id, "cursor": 0, "max_bytes": 49_152,
-                "idempotency_key": f"idem_review_cancel_page_{marker}",
+            cancel_page_started = structured(mcp_call(issuer, read_token, "ownmesh_query", {
+                "target": "review_page", "device_id": device_id, "review_id": cancel_review_id, "cursor": 0, "max_bytes": 49_152,
             }, rpc_id=111))
-            cancel_page = wait_operation(issuer, access_token, str(cancel_page_started.get("operation_id") or ""), want={"completed"})
+            cancel_page = wait_operation(issuer, read_token, str(cancel_page_started.get("operation_id") or ""), want={"completed"})
             cancel_page_data = cancel_page.get("data") if isinstance(cancel_page.get("data"), dict) else {}
             _, cancel_bytes = review_chunk_bytes(cancel_page_data)
             cancelled_receipt = cancelled_done.get("data")
@@ -2829,45 +2902,19 @@ def main() -> int:
             )
 
             # Missing idempotency_key on mutating tool must fail closed before route.
-            missing_key_status, missing_key_body = http_json(
-                f"{issuer}/mcp",
-                method="POST",
-                headers={"authorization": f"Bearer {access_token}"},
-                body={
-                    "jsonrpc": "2.0",
-                    "id": 10,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "ownmesh_fs_write",
-                        "arguments": {
-                            "device_id": device_id,
-                            "workspace_id": "ws_default",
-                            "path": "no-key.txt",
-                            "content": "x",
-                            "async": True,
-                        },
-                    },
-                },
+            missing_key = mcp_expect_rejected(
+                issuer, access_token, "ownmesh_fs_write",
+                {"device_id": device_id, "workspace_id": "ws_default", "path": "no-key.txt", "content": "x"},
+                rpc_id=10,
             )
-            if missing_key_status != 200:
-                raise RuntimeError(f"missing-key HTTP {missing_key_status}: {missing_key_body}")
-            if not isinstance(missing_key_body, dict) or not missing_key_body.get("error"):
-                raise RuntimeError(f"expected JSON-RPC error for missing idempotency_key: {missing_key_body}")
-            err_msg = str((missing_key_body.get("error") or {}).get("message") or "")
-            if "idempotency_key" not in err_msg.lower():
-                raise RuntimeError(f"missing-key error message unexpected: {missing_key_body}")
+            if missing_key.get("error") != "OWNMESH_E_IDEMPOTENCY_KEY_REQUIRED" or (workspace_dir / "no-key.txt").exists():
+                raise RuntimeError(f"missing idempotency key did not fail closed: {missing_key}")
 
             print(
-                "E2/E3 workerd loopback passed: public MCP wrote/read/ran via real ownmeshd; "
-                f"env+resume+idempotency+bound-cancel+mismatch+binary+512k-pages+list/stat/delete+"
-                f"patch+shell+workspace-select+live-pty+session-open+observer-deny-write+"
-                f"(write_op={write_op}, read_op={read_op}, cmd_op={cmd_op}, long_op={long_op}, bin_op={bin_op}, "
-                f"list_op={list_op}, patch_op={patch_op}, shell_op={shell_op}, ses_op={ses_op}, chunks={chunk_i})"
-                f"workspace-list/show+workspace-CRUD+input_seq+two-principal-handoff+required-key+session-policy-deny+ask-approve+delegated-MCP held "
-                f"(write_op={write_op}, read_op={read_op}, cmd_op={cmd_op}, long_op={long_op}, bin_op={bin_op}, "
-                f"list_op={list_op}, patch_op={patch_op}, shell_op={shell_op}, ses_op={ses_op}, delegated_op={delegated_op}, chunks={chunk_i})"
-                f"(write_op={write_op}, read_op={read_op}, cmd_op={cmd_op}, long_op={long_op}, bin_op={bin_op}, "
-                f"list_op={list_op}, patch_op={patch_op}, shell_op={shell_op}, ses_op={ses_op}, chunks={chunk_i})"
+                "E2/E3 workerd loopback passed: compact MCP on both aliases, spotlighting and grant taint, "
+                "filesystem paging, bound command/cancel/restart, workspace custody, session lease/replay, "
+                "browser/delegated approval, and Git review with real ownmeshd "
+                f"(write_op={write_op}, ses_op={ses_op}, review_op={review_op}, chunks={chunk_i})"
             )
             return 0
         except Exception as error:

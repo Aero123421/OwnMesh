@@ -192,7 +192,7 @@ test("MCP rejects foreign, pending, and revoked devices before routing", async (
   }
   __setTestStore(store);
   const workerResponse = await worker.fetch(rpc("ownmesh_fs_read", { device_id: "dev_pending", path: "/x" }, token.access_token), {}, ctx);
-  assert.equal((await workerResponse.json() as { error: { message: string } }).error.message, "device_not_available");
+  assert.equal((await workerResponse.json() as { result: { isError: boolean; structuredContent: { reason: string } } }).result.structuredContent.reason, "device_not_available");
   __setTestStore(null);
 });
 

@@ -1969,6 +1969,8 @@ export const MCP_MODERN_PROTOCOL_VERSION = "2026-07-28";
 export const MCP_PROTOCOL_VERSION = MCP_LEGACY_PROTOCOL_VERSION;
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
   MCP_MODERN_PROTOCOL_VERSION,
+  "2025-11-25",
+  "2025-06-18",
   MCP_LEGACY_PROTOCOL_VERSION,
 ] as const;
 
@@ -5647,13 +5649,17 @@ function decodeMcpHeaderValue(value: string): string | null {
   }
 }
 
-function validateModernRequest(req: Request, body: JsonRpc): Response | null {
+export function supportsMcpProtocolVersion(version: unknown): version is typeof MCP_SUPPORTED_PROTOCOL_VERSIONS[number] {
+  return MCP_SUPPORTED_PROTOCOL_VERSIONS.some((supported) => supported === version);
+}
+
+export function validateModernRequest(req: Request, body: JsonRpc): Response | null {
   const id = body.id ?? null;
   const meta = modernRequestMeta(body);
   const headerVersion = req.headers.get("mcp-protocol-version");
   const bodyVersion = meta?.["io.modelcontextprotocol/protocolVersion"];
   const requested = typeof bodyVersion === "string" ? bodyVersion : headerVersion;
-  if (requested && !MCP_SUPPORTED_PROTOCOL_VERSIONS.includes(requested as typeof MCP_SUPPORTED_PROTOCOL_VERSIONS[number])) {
+  if (requested && !supportsMcpProtocolVersion(requested)) {
     return mcpHttpError(id, 400, -32022, "Unsupported protocol version", {
       supported: [...MCP_SUPPORTED_PROTOCOL_VERSIONS],
       requested,
@@ -5696,7 +5702,7 @@ function validateModernRequest(req: Request, body: JsonRpc): Response | null {
   return null;
 }
 
-async function modernizeMcpResponse(response: Response, method: string): Promise<Response> {
+export async function modernizeMcpResponse(response: Response, method: string): Promise<Response> {
   if (!(response.headers.get("content-type") || "").includes("application/json")) return response;
   let payload: Record<string, unknown>;
   try {
@@ -5744,7 +5750,7 @@ export async function handleMcp(
     if (headerVersion === MCP_MODERN_PROTOCOL_VERSION) {
       return new Response(null, { status: 405, headers: { allow: "POST" } });
     }
-    if (headerVersion !== null && headerVersion !== MCP_LEGACY_PROTOCOL_VERSION) {
+    if (headerVersion !== null && !supportsMcpProtocolVersion(headerVersion)) {
       return mcpHttpError(null, 400, -32022, "Unsupported protocol version", {
         supported: [...MCP_SUPPORTED_PROTOCOL_VERSIONS],
         requested: headerVersion,
@@ -5769,13 +5775,15 @@ export async function handleMcp(
       const [code, message] = error instanceof JsonShapeError ? [-32600, "invalid request"] as const : [-32700, "parse error"] as const;
       return modernHint ? mcpHttpError(null, 400, code, message) : mcpError(null, code, message);
     }
-    const metaVersion = modernRequestMeta(body)?.["io.modelcontextprotocol/protocolVersion"];
     const headerVersion = req.headers.get("mcp-protocol-version");
-    const modern = body.method === "server/discover"
-      || typeof metaVersion === "string"
-      || req.headers.has("mcp-method")
-      || req.headers.has("mcp-name")
-      || (headerVersion !== null && headerVersion !== MCP_LEGACY_PROTOCOL_VERSION);
+    const declared = headerVersion ?? modernRequestMeta(body)?.["io.modelcontextprotocol/protocolVersion"];
+    if (declared != null && !supportsMcpProtocolVersion(declared)) {
+      return mcpHttpError(body.id, 400, -32022, "Unsupported protocol version", { supported: MCP_SUPPORTED_PROTOCOL_VERSIONS, requested: declared });
+    }
+    const modern = declared === MCP_MODERN_PROTOCOL_VERSION;
+    if (!modern && headerVersion === null && (req.headers.has("mcp-method") || req.headers.has("mcp-name"))) {
+      return mcpHttpError(body.id, 400, -32020, "Header mismatch", { header: "MCP-Protocol-Version" });
+    }
     context = { era: modern ? "modern" : "legacy", body };
     if (modern) {
       const invalid = validateModernRequest(req, body);
@@ -5869,7 +5877,7 @@ async function handleMcpCore(
   if (presentedAccess instanceof Response) return presentedAccess;
 
   // Notifications (no response body required by streamable HTTP → 202)
-  if (id === null || id === undefined) {
+  if (!Object.hasOwn(body, "id")) {
     if (
       method === "notifications/initialized" ||
       method === "notifications/cancelled" ||
@@ -5927,14 +5935,12 @@ async function handleMcpCore(
   }
 
   if (method === "initialize") {
-    // Preserve the legacy negotiation rule: answer with the supported legacy
-    // version even when an older initialization client proposed another one.
-    // Typed unsupported-version errors belong to the modern stateless adapter.
+    const requested = body.params?.protocolVersion;
     const sessionId = mcpSessionId(catalogRevision);
     return mcpResult(
       id,
       {
-        protocolVersion: MCP_PROTOCOL_VERSION,
+        protocolVersion: supportsMcpProtocolVersion(requested) && requested !== MCP_MODERN_PROTOCOL_VERSION ? requested : MCP_PROTOCOL_VERSION,
         capabilities: {
           // Deliberately false: this Streamable HTTP deployment has no
           // server-initiated stream, so it cannot deliver
