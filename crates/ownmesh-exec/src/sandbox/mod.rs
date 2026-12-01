@@ -290,6 +290,26 @@ impl Drop for PrivateTmp {
     }
 }
 
+/// Git configuration forced on every sandboxed launch, with the precedence of
+/// `git -c` (above repository config). Vetted auto-run `git` must not execute
+/// a workspace-planted fsmonitor, hook, pager, or external diff, nor reach the
+/// `ext::` transport. The caller overlay can never set `GIT_CONFIG_*`.
+#[cfg(target_os = "linux")]
+pub(crate) const SANDBOX_GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_COUNT", "5"),
+    ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+    ("GIT_CONFIG_VALUE_0", "false"),
+    ("GIT_CONFIG_KEY_1", "core.hooksPath"),
+    ("GIT_CONFIG_VALUE_1", "/dev/null"),
+    ("GIT_CONFIG_KEY_2", "core.pager"),
+    ("GIT_CONFIG_VALUE_2", "cat"),
+    ("GIT_CONFIG_KEY_3", "diff.external"),
+    ("GIT_CONFIG_VALUE_3", ""),
+    ("GIT_CONFIG_KEY_4", "protocol.ext.allow"),
+    ("GIT_CONFIG_VALUE_4", "never"),
+];
+
 /// Build the parent-side sandbox state (ruleset fd, BPF program, `TMPDIR`)
 /// before `fork()`. Fails closed when the host cannot enforce `profile`.
 #[cfg(target_os = "linux")]
@@ -325,6 +345,7 @@ pub(crate) fn attach_ordinary(
     };
     let (child, tmp) = prepare_linux(profile)?;
     command.env("TMPDIR", tmp.path());
+    command.envs(SANDBOX_GIT_ENV.iter().copied());
     // SAFETY: `apply_in_child` performs only raw syscalls on data preallocated
     // in the parent (no allocation, locking, or unwinding after fork).
     unsafe {

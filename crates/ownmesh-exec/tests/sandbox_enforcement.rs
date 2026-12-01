@@ -47,6 +47,53 @@ fn sandbox_probe_child() {
         "tcp_socket",
         std::net::TcpListener::bind("127.0.0.1:0").map(drop),
     );
+    report(
+        "thread_spawn",
+        std::thread::spawn(|| ())
+            .join()
+            .map_err(|_| std::io::Error::other("thread panicked")),
+    );
+    report(
+        "process_spawn",
+        std::process::Command::new("/bin/true")
+            .status()
+            .and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(status.to_string()))
+                }
+            }),
+    );
+    #[cfg(target_os = "linux")]
+    report("clone_newuser", clone_into_new_user_namespace());
+    println!(
+        "probe:git_config_count={}",
+        std::env::var("GIT_CONFIG_COUNT").unwrap_or_default()
+    );
+}
+
+/// Raw `clone(CLONE_NEWUSER | SIGCHLD)`: the namespace escape the seccomp
+/// filter must refuse even though ordinary forks and threads still work.
+#[cfg(target_os = "linux")]
+fn clone_into_new_user_namespace() -> std::io::Result<()> {
+    use nix::libc;
+    let flags = libc::c_ulong::from((libc::CLONE_NEWUSER | libc::SIGCHLD).cast_unsigned());
+    // SAFETY: fork-like clone with no new stack; the child only calls the
+    // async-signal-safe `_exit`, and the parent reaps it.
+    let pid = unsafe { libc::syscall(libc::SYS_clone, flags, 0_usize, 0_usize, 0_usize, 0_usize) };
+    match pid {
+        -1 => Err(std::io::Error::last_os_error()),
+        // SAFETY: in the cloned child; `_exit` never returns.
+        0 => unsafe { libc::_exit(0) },
+        child => {
+            let child = libc::pid_t::try_from(child).map_err(std::io::Error::other)?;
+            let mut status = 0;
+            // SAFETY: reaps the child created above.
+            unsafe { libc::waitpid(child, &raw mut status, 0) };
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -62,6 +109,8 @@ mod live {
 
     /// Linux `EACCES`.
     const EACCES: &str = "13";
+    /// Linux `EPERM`.
+    const EPERM: &str = "1";
 
     struct Fixture {
         _base: tempfile::TempDir,
@@ -146,6 +195,16 @@ mod live {
         );
         assert_eq!(probes["udp_socket"], eacces, "seccomp must deny AF_INET");
         assert_eq!(probes["tcp_socket"], eacces, "seccomp must deny AF_INET");
+        assert_eq!(probes["thread_spawn"], "ok", "threads must still spawn");
+        assert_eq!(
+            probes["process_spawn"], "ok",
+            "fork/posix_spawn must fall back from clone3 to clone"
+        );
+        assert_eq!(
+            probes["clone_newuser"], EPERM,
+            "seccomp must refuse clone(CLONE_NEWUSER)"
+        );
+        assert_eq!(probes["git_config_count"], "5", "git hardening env");
         let tmpdir = Path::new(&probes["tmpdir"]);
         assert!(tmpdir
             .file_name()

@@ -653,6 +653,7 @@ fn developer_auto_run_excludes_content_dumpers_and_workspace_code_runners() {
         ("rg", &["TODO"][..]),
         ("grep", &["-r", "TODO", "."]),
         ("diff", &["a", "b"]),
+        ("cat", &["README.md"]),
         ("git", &["diff"]),
         ("git", &["show"]),
         ("git", &["blame", "src/lib.rs"]),
@@ -670,7 +671,6 @@ fn developer_auto_run_excludes_content_dumpers_and_workspace_code_runners() {
         ("git", &["log", "--oneline", "-n", "5"]),
         ("ls", &["-la"]),
         ("stat", &["Cargo.toml"]),
-        ("cat", &["README.md"]),
     ] {
         assert!(safe(program, args), "{program} {args:?} stays vetted");
     }

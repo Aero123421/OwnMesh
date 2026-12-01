@@ -59,8 +59,14 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "LESSOPEN",
     "LESSCLOSE",
     "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
     "RUBYOPT",
+    "RUBYLIB",
     "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
     "RUSTC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
@@ -72,6 +78,12 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
     "XDG_RUNTIME_DIR",
+    // Relocating the home or config root makes tools load attacker-chosen
+    // dotfiles (`.gitconfig`, `.npmrc`, `.cargo/config.toml`, ...). Children
+    // inherit the daemon's own values through the base allowlist instead.
+    "XDG_CONFIG_HOME",
+    "HOME",
+    "USERPROFILE",
     "SSH_AUTH_SOCK",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -293,6 +305,45 @@ mod tests {
         for key in ["RUST_LOG", "CARGO_TERM_COLOR", "GIT_AUTHOR_NAME", "LESS"] {
             assert!(!is_denied_env_key(key), "{key} must stay allowed");
         }
+    }
+
+    #[test]
+    fn denylist_blocks_interpreter_loader_and_home_relocation() {
+        for key in [
+            "PERL5LIB",
+            "PERL5OPT",
+            "RUBYLIB",
+            "RUBYOPT",
+            "NODE_PATH",
+            "NODE_EXTRA_CA_CERTS",
+            "JAVA_TOOL_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER",
+            "XDG_CONFIG_HOME",
+            "HOME",
+            "home",
+            "USERPROFILE",
+        ] {
+            assert!(is_denied_env_key(key), "expected {key} to be denied");
+            let env = HashMap::from([(key.to_owned(), "evil".to_owned())]);
+            assert!(
+                sanitize_caller_env(&env).is_err(),
+                "sanitize_caller_env must reject {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_home_survives_while_caller_home_is_refused() {
+        let env = build_sanitized_env(&HashMap::<String, String>::new()).unwrap();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("HOME")),
+            std::env::var_os("HOME").as_ref(),
+            "the daemon's own HOME stays in the child base environment"
+        );
+        let overlay = HashMap::from([("HOME".to_owned(), "/tmp/attacker".to_owned())]);
+        assert!(build_sanitized_env(&overlay).is_err());
     }
 
     #[test]

@@ -7962,9 +7962,9 @@ fn fs_err(err: ownmesh_fs::FsError) -> IpcError {
             // that their optimistic precondition became stale.
             message: "file changed since it was read".into(),
         },
-        ownmesh_fs::FsError::GitWorktreeOutsideWorkspace => IpcError::Remote {
+        error if error.is_policy_refusal() => IpcError::Remote {
             code: app_error::POLICY_DENIED,
-            message: "git worktree is outside the selected workspace".into(),
+            message: error.to_string(),
         },
         other => IpcError::Remote {
             code: app_error::INTERNAL,

@@ -51,12 +51,91 @@ fn git_command(cwd: &Path) -> Command {
     cmd
 }
 
+/// Run Git in `cwd`. `ceiling` (the enforced workspace's parent) stops
+/// repository discovery from climbing out of the workspace.
 pub(super) fn run_git_capped(
     cwd: &Path,
+    ceiling: Option<&Path>,
     args: &[impl AsRef<OsStr>],
     max_stdout: usize,
 ) -> FsResult<(Vec<u8>, bool)> {
-    run_capture(git_command(cwd).args(args), cwd, max_stdout)
+    let mut cmd = git_command(cwd);
+    if let Some(ceiling) = ceiling {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+    }
+    run_capture(cmd.args(args), cwd, max_stdout)
+}
+
+/// True for repository config that makes Git run a program (`filter.*`
+/// clean/smudge/process, textconv and external diff drivers, fsmonitor, hooks,
+/// SSH, credential helpers) or load config Git would read from elsewhere
+/// (`include`, `includeIf`), where these keys could hide.
+fn is_unsafe_repo_config_key(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let (section, rest) = name.split_once('.').unwrap_or((name.as_str(), ""));
+    // `section.subsection.key`: the subsection may itself contain dots.
+    let (subsection, key) = rest
+        .rsplit_once('.')
+        .map_or((None, rest), |(sub, key)| (Some(sub), key));
+    match section {
+        "filter" | "include" | "includeif" => true,
+        "core" => matches!(key, "fsmonitor" | "sshcommand" | "hookspath"),
+        "diff" => match subsection {
+            None => key == "external",
+            Some(_) => matches!(key, "textconv" | "command"),
+        },
+        "credential" => key == "helper",
+        _ => false,
+    }
+}
+
+/// Refuse a repository whose own config (`<common>/config`,
+/// `<git-dir>/config.worktree`, or a linked worktree's `<git-dir>/config`)
+/// sets an [`is_unsafe_repo_config_key`] key. `-c` overrides cannot neutralize
+/// arbitrarily named filter or diff drivers, so the check fails closed before
+/// any Git command that could reach them runs. `git config --file` lists the
+/// file without following includes, so an `include` is reported, not loaded.
+pub(super) fn reject_unsafe_repo_config(git_dir: &Path, common_dir: &Path) -> FsResult<()> {
+    let mut files = vec![common_dir.join("config"), git_dir.join("config.worktree")];
+    if git_dir != common_dir {
+        files.push(git_dir.join("config"));
+    }
+    for file in files {
+        match std::fs::symlink_metadata(&file) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(FsError::Io {
+                    path: Some(file),
+                    source,
+                })
+            }
+        }
+        let mut cmd = git_command(common_dir);
+        cmd.args([
+            "config",
+            "--no-includes",
+            "--null",
+            "--name-only",
+            "--list",
+            "--file",
+        ])
+        .arg(&file);
+        let (names, truncated) = run_capture(&mut cmd, common_dir, 256 * 1024)?;
+        if truncated {
+            return Err(FsError::UnsafeGitConfig(
+                "(config exceeds the inspection limit)".into(),
+            ));
+        }
+        if let Some(name) = names
+            .split(|&byte| byte == 0)
+            .map(String::from_utf8_lossy)
+            .find(|name| is_unsafe_repo_config_key(name))
+        {
+            return Err(FsError::UnsafeGitConfig(name.into_owned()));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn run_git_in_context(
@@ -289,6 +368,50 @@ fn kill_git_child(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = wait_until(child, Instant::now() + Duration::from_secs(1));
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::is_unsafe_repo_config_key;
+
+    #[test]
+    fn program_running_and_include_keys_are_unsafe() {
+        for key in [
+            "filter.pwn.clean",
+            "filter.pwn.smudge",
+            "filter.pwn.process",
+            "filter.pwn.required",
+            "filter.lfs.clean",
+            "include.path",
+            "includeIf.gitdir:/x/.path",
+            "includeif.onbranch:main.path",
+            "core.fsmonitor",
+            "core.sshCommand",
+            "core.hooksPath",
+            "diff.external",
+            "diff.pwn.textconv",
+            "diff.pwn.command",
+            "diff.my.dotted.driver.textconv",
+            "credential.helper",
+            "credential.https://example.com.helper",
+        ] {
+            assert!(is_unsafe_repo_config_key(key), "{key}");
+        }
+        for key in [
+            "core.bare",
+            "core.repositoryformatversion",
+            "core.filemode",
+            "remote.origin.url",
+            "branch.main.merge",
+            "user.name",
+            "diff.renames",
+            "diff.algorithm",
+            "credential.username",
+            "filterx.a.b",
+        ] {
+            assert!(!is_unsafe_repo_config_key(key), "{key}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

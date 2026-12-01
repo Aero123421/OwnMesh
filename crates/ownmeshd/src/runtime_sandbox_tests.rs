@@ -75,17 +75,21 @@ async fn developer_auto_runs_vetted_commands_confined_to_the_workspace() {
     let overlaid = exec_with_env(&mut runtime, "ls", &["-1"], &json!({"LC_ALL": "C"})).await;
     assert_eq!(overlaid["approval_required"], true, "{overlaid}");
 
-    // Recursive/bulk content dumpers never auto-run.
-    for (program, args) in [("grep", &["-r", "TOKEN", "."][..]), ("diff", &["a", "b"])] {
+    // Content readers and recursive/bulk dumpers never auto-run.
+    for (program, args) in [
+        ("cat", &["visible.txt"][..]),
+        ("grep", &["-r", "TOKEN", "."]),
+        ("diff", &["a", "b"]),
+    ] {
         let dumped = exec(&mut runtime, program, args).await;
         assert_eq!(dumped["approval_required"], true, "{program}: {dumped}");
     }
 
     std::fs::write(workspace.join(".env"), b"TOKEN=x").unwrap();
-    let credential = exec(&mut runtime, "cat", &[".env"]).await;
+    let credential = exec(&mut runtime, "wc", &["-l", ".env"]).await;
     assert_eq!(credential["approval_required"], true, "{credential}");
 
-    let escaped = exec(&mut runtime, "cat", &[secret.to_str().unwrap()]).await;
+    let escaped = exec(&mut runtime, "wc", &["-l", secret.to_str().unwrap()]).await;
     assert_eq!(escaped["approval_required"], false, "{escaped}");
     assert_ne!(escaped["result"]["exit_code"], 0, "{escaped}");
     assert!(

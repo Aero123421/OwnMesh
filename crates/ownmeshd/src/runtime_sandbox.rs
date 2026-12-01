@@ -121,7 +121,7 @@ impl ProtectedTrees {
     }
 
     /// True when granting `root` could expose credentials or daemon state.
-    fn rejects(&self, root: &Path) -> bool {
+    pub(super) fn rejects(&self, root: &Path) -> bool {
         let roots = path_forms(root);
         let inside = |trees: &[PathBuf]| {
             roots
@@ -369,7 +369,7 @@ mod tests {
         let dev = AccessPreset::Developer;
         let tier = EnforcementTier::Full;
         for args in [&[".env"][..], &["--", "id_rsa"], &["--file=.env"]] {
-            let admission = admit(dev, "cat", args, "/usr/bin/cat", tier);
+            let admission = admit(dev, "wc", args, "/usr/bin/wc", tier);
             assert_eq!(admission.sandbox_root, None, "{args:?}");
         }
         let protected = protected();

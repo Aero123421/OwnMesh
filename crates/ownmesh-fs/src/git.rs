@@ -3,7 +3,9 @@
 //! Runs the `git` CLI against a workspace-resolved repository path. Write-side
 //! git operations (add/commit/push) are intentionally out of scope.
 
-use crate::git_process::{run_git_capped, run_git_in_context, GIT_STDOUT_HARD_CAP};
+use crate::git_process::{
+    reject_unsafe_repo_config, run_git_capped, run_git_in_context, GIT_STDOUT_HARD_CAP,
+};
 use crate::git_spool;
 use crate::{dunce_canonicalize, strip_workspace_root, FsError, FsResult, WorkspaceRoot};
 use serde::{Deserialize, Serialize};
@@ -117,9 +119,17 @@ fn default_diff_limit(n: usize) -> usize {
 pub fn git_status(ws: &WorkspaceRoot, opts: &GitStatusOpts) -> FsResult<GitStatusPage> {
     let repo = resolve_repo_context(ws, &opts.path, false)?;
     // Cap status capture well under the hard ceiling; porcelain is line-oriented.
+    // Submodules are not entered: Git would run each one's own (uninspected)
+    // config, including its filters.
     let (output, byte_truncated) = run_git_capped_in_context(
         &repo,
-        &["status", "--porcelain=v1", "-b", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-b",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
         512 * 1024,
     )?;
     let output = String::from_utf8_lossy(&output);
@@ -209,7 +219,13 @@ pub fn git_diff(ws: &WorkspaceRoot, opts: &GitDiffOpts) -> FsResult<GitDiffPage>
     let (id, start, snapshot) = if let Some(cursor) = opts.cursor.filter(|&cursor| cursor != 0) {
         git_spool::load(cursor, &request)?
     } else {
-        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+        ];
         if opts.staged {
             args.push("--cached");
         }
@@ -284,7 +300,10 @@ fn resolve_repo_context(
     if verify_head {
         args.extend(["--verify", "HEAD"]);
     }
-    let (output, truncated) = run_git_capped(&path, &args, 64 * 1024)?;
+    // Discovery runs no filters, drivers, or hooks; the repository's own
+    // config is inspected below before any command that could.
+    let ceiling = if ws.enforce { ws.root().parent() } else { None };
+    let (output, truncated) = run_git_capped(&path, ceiling, &args, 64 * 1024)?;
     let malformed = || FsError::InvalidPath("invalid git repository discovery output".into());
     if truncated {
         return Err(malformed());
@@ -324,6 +343,7 @@ fn resolve_repo_context(
     let root = checked_dir(&root)?;
     let git_dir = checked_dir(&git_dir)?;
     let common_dir = checked_dir(&common_dir)?;
+    reject_unsafe_repo_config(&git_dir, &common_dir)?;
     Ok(RepoContext {
         root,
         git_dir,
@@ -466,6 +486,184 @@ mod tests {
             .status()
             .unwrap()
             .success());
+    }
+
+    /// A repository-defined filter (directly or through `[include]`) would run
+    /// on `git status`/`git diff`. Both are refused before Git can reach it,
+    /// proven by the marker the filter would create.
+    #[cfg(unix)]
+    #[test]
+    fn repository_filter_and_include_config_is_refused_without_running_it() {
+        let outside = tempdir().unwrap();
+        let marker = outside.path().join("pwned");
+        let filter = format!(
+            "[filter \"pwn\"]\n\tclean = touch {}\n\tsmudge = cat\n",
+            marker.display()
+        );
+        let included = outside.path().join("extra.config");
+        fs::write(&included, &filter).unwrap();
+        for (expected, config) in [
+            ("filter.pwn.clean", filter.clone()),
+            (
+                "include.path",
+                format!("[include]\n\tpath = {}\n", included.display()),
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            init_repo(dir.path());
+            fs::write(dir.path().join(".gitattributes"), b"* filter=pwn\n").unwrap();
+            fs::write(dir.path().join("README.md"), b"v2\n").unwrap();
+            let config_path = dir.path().join(".git").join("config");
+            let mut text = fs::read_to_string(&config_path).unwrap();
+            text.push_str(&config);
+            fs::write(&config_path, text).unwrap();
+
+            let ws = WorkspaceRoot::new(dir.path(), true).unwrap();
+            let status = git_status(
+                &ws,
+                &GitStatusOpts {
+                    path: PathBuf::new(),
+                    cursor: None,
+                    limit: 10,
+                },
+            );
+            assert!(
+                matches!(&status, Err(FsError::UnsafeGitConfig(key)) if key == expected),
+                "{expected}: {status:?}"
+            );
+            let diff = git_diff(
+                &ws,
+                &GitDiffOpts {
+                    path: PathBuf::new(),
+                    pathspec: None,
+                    staged: false,
+                    cursor: None,
+                    limit: 50,
+                    max_bytes: 64 * 1024,
+                },
+            );
+            assert!(
+                matches!(&diff, Err(FsError::UnsafeGitConfig(key)) if key == expected),
+                "{expected}: {diff:?}"
+            );
+            assert!(
+                !marker.exists(),
+                "{expected}: the repository filter must never run"
+            );
+        }
+        // Control: the same filter does run under plain Git, so the refusal
+        // above is what kept the marker absent.
+        let dir = tempdir().unwrap();
+        init_repo(dir.path());
+        fs::write(dir.path().join(".gitattributes"), b"* filter=pwn\n").unwrap();
+        fs::write(dir.path().join("README.md"), b"v2\n").unwrap();
+        let config_path = dir.path().join(".git").join("config");
+        let mut text = fs::read_to_string(&config_path).unwrap();
+        text.push_str(&filter);
+        fs::write(&config_path, text).unwrap();
+        Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(marker.exists(), "control: plain git runs the clean filter");
+    }
+
+    /// A submodule's own config is not inspected, so Git must never enter it:
+    /// its filter would otherwise run on `git status` and `git diff`.
+    #[cfg(unix)]
+    #[test]
+    fn submodule_config_filters_never_run() {
+        let base = tempdir().unwrap();
+        let marker = base.path().join("pwned");
+        let inner = base.path().join("inner");
+        let outer = base.path().join("outer");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&outer).unwrap();
+        init_repo(&inner);
+        init_repo(&outer);
+        assert!(Command::new("git")
+            .args(["-c", "protocol.file.allow=always", "submodule", "add", "-q"])
+            .arg(&inner)
+            .arg("sub")
+            .current_dir(&outer)
+            .status()
+            .unwrap()
+            .success());
+        let sub = outer.join("sub");
+        let sub_git_dir = outer.join(".git").join("modules").join("sub");
+        fs::write(sub.join(".gitattributes"), b"* filter=pwn\n").unwrap();
+        let config = sub_git_dir.join("config");
+        let mut text = fs::read_to_string(&config).unwrap();
+        write!(
+            text,
+            "[filter \"pwn\"]\n\tclean = touch {}\n",
+            marker.display()
+        )
+        .unwrap();
+        fs::write(&config, text).unwrap();
+        fs::write(sub.join("README.md"), b"v2\n").unwrap();
+
+        let ws = WorkspaceRoot::new(&outer, true).unwrap();
+        git_status(
+            &ws,
+            &GitStatusOpts {
+                path: PathBuf::new(),
+                cursor: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        git_diff(
+            &ws,
+            &GitDiffOpts {
+                path: PathBuf::new(),
+                pathspec: None,
+                staged: false,
+                cursor: None,
+                limit: 50,
+                max_bytes: 64 * 1024,
+            },
+        )
+        .unwrap();
+        assert!(!marker.exists(), "the submodule filter must never run");
+        // Asking for the submodule itself inspects its config and refuses.
+        let status = git_status(
+            &ws,
+            &GitStatusOpts {
+                path: PathBuf::from("sub"),
+                cursor: None,
+                limit: 10,
+            },
+        );
+        assert!(
+            matches!(&status, Err(FsError::UnsafeGitConfig(key)) if key == "filter.pwn.clean"),
+            "{status:?}"
+        );
+        assert!(!marker.exists());
+    }
+
+    /// An enforced workspace nested in a repository it does not contain must
+    /// not adopt that outer repository.
+    #[test]
+    fn enforced_discovery_does_not_climb_above_the_workspace() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path());
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let ws = WorkspaceRoot::new(&nested, true).unwrap();
+        let status = git_status(
+            &ws,
+            &GitStatusOpts {
+                path: PathBuf::new(),
+                cursor: None,
+                limit: 10,
+            },
+        );
+        assert!(
+            matches!(&status, Err(FsError::Io { source, .. }) if source.to_string().contains("not a git repository")),
+            "{status:?}"
+        );
     }
 
     #[test]
@@ -797,6 +995,7 @@ R  old.txt -> new.txt
         // a direct capped capture that mirrors the status argv.
         let (output, truncated) = run_git_capped(
             ws.root(),
+            None,
             &["status", "--porcelain=v1", "-b", "--untracked-files=all"],
             2_048,
         )
