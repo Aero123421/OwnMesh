@@ -7,7 +7,9 @@
 //!    cannot split a secret and slip past redaction.
 //! 2. [`redact_secrets`] masks secret values token by token: sensitive
 //!    `key=value` / `"key": value` pairs, `Authorization`/`Bearer` credentials,
-//!    URL userinfo passwords, JWTs, and well-known API-token prefixes.
+//!    URL userinfo passwords and token-only userinfo, `Basic` credentials,
+//!    PEM private-key blocks, JWTs, and well-known API-token prefixes
+//!    (including OwnMesh's own token families).
 
 /// Replacement for a masked secret value.
 pub const REDACTED: &str = "[REDACTED]";
@@ -92,6 +94,8 @@ fn is_bidi_control(c: char) -> bool {
 /// quote (even across spaces), an unquoted one up to the next `key=`/`key:`.
 #[must_use]
 pub fn redact_secrets(text: &str) -> String {
+    let unpem = redact_pem_private_keys(text);
+    let text = unpem.as_str();
     let mut out = String::with_capacity(text.len());
     let mut state = Pending::Nothing;
     let mut start = 0;
@@ -113,6 +117,8 @@ enum Pending {
     Nothing,
     /// The previous token announced a secret (`password:`, `Bearer`).
     NextToken,
+    /// A bare `Basic`: mask the next token only if it is a `user:pass` credential.
+    BasicCredential,
     /// Inside a masked quoted value; swallow input through the closing quote.
     UntilQuote(char),
 }
@@ -135,6 +141,14 @@ fn emit_run(run: &str, is_space: bool, state: &mut Pending, out: &mut String) {
                 redact_plain(&run[i + quote.len_utf8()..], state, out);
             }
         }
+        Pending::BasicCredential => {
+            *state = Pending::Nothing;
+            if is_basic_credential(core(run)) {
+                out.push_str(&mask(run));
+            } else {
+                redact_plain(run, state, out);
+            }
+        }
         Pending::NextToken => {
             if is_auth_scheme(core(run)) {
                 out.push_str(run);
@@ -147,6 +161,9 @@ fn emit_run(run: &str, is_space: bool, state: &mut Pending, out: &mut String) {
         Pending::Nothing => {
             if core(run).eq_ignore_ascii_case("bearer") {
                 *state = Pending::NextToken;
+                out.push_str(run);
+            } else if core(run).eq_ignore_ascii_case("basic") {
+                *state = Pending::BasicCredential;
                 out.push_str(run);
             } else {
                 redact_plain(run, state, out);
@@ -166,9 +183,12 @@ fn redact_plain(token: &str, state: &mut Pending, out: &mut String) {
     while !rest.is_empty() {
         let seg_end = rest.find(is_segment_delimiter).unwrap_or(rest.len());
         let seg = &rest[..seg_end];
-        let sensitive_sep = seg
-            .find(['=', ':'])
-            .filter(|&sep| is_sensitive_key(&seg[..sep]));
+        // Any `key=`/`key:` in the segment may announce a secret, so that
+        // `app:password=x` masks `x` (the key starts after the previous separator).
+        let sensitive_sep = seg.match_indices(['=', ':']).map(|(i, _)| i).find(|&sep| {
+            let key_start = seg[..sep].rfind(['=', ':']).map_or(0, |p| p + 1);
+            is_sensitive_key(&seg[key_start..sep])
+        });
         if let Some(sep) = sensitive_sep {
             out.push_str(&seg[..=sep]);
             let value = &rest[sep + 1..];
@@ -306,13 +326,25 @@ fn is_sensitive_key(key: &str) -> bool {
     CONTAINS.iter().any(|k| norm.contains(k)) || EXACT.contains(&norm.as_str())
 }
 
-/// `scheme://user:password@host` → `scheme://user:[REDACTED]@host`.
+/// Shortest token-only userinfo treated as a credential (`git@` stays).
+const MIN_USERINFO_TOKEN: usize = 16;
+
+/// `scheme://user:password@host` → `scheme://user:[REDACTED]@host`, and
+/// `scheme://<token>@host` → `scheme://[REDACTED]@host`.
 fn mask_url_password(seg: &str) -> Option<String> {
     let authority_start = seg.find("://")? + 3;
     let rest = &seg[authority_start..];
     let authority_end = rest.find(['/', '#']).unwrap_or(rest.len());
     let at = rest[..authority_end].rfind('@')?;
-    let colon = rest[..at].find(':')?;
+    let Some(colon) = rest[..at].find(':') else {
+        return (at >= MIN_USERINFO_TOKEN).then(|| {
+            format!(
+                "{}{REDACTED}{}",
+                &seg[..authority_start],
+                &seg[authority_start + at..]
+            )
+        });
+    };
     if colon + 1 == at {
         return None;
     }
@@ -344,6 +376,17 @@ fn looks_like_token(word: &str) -> bool {
         "npm_",
         "pypi-",
         "AIza",
+        // OwnMesh access/refresh tokens, device credentials, claim and
+        // authorization codes, capabilities, and webhook signing secrets.
+        "atk_",
+        "rtk_",
+        "dcred_",
+        "clm_",
+        "ac_",
+        "dcode_",
+        "cap_",
+        "cap2_",
+        "whsec_",
     ];
     let charset_ok = word
         .chars()
@@ -376,6 +419,62 @@ fn is_jwt(word: &str) -> bool {
             p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         })
+}
+
+/// `true` when `word` is base64 for a `user:pass` pair (a bare `Basic` value).
+fn is_basic_credential(word: &str) -> bool {
+    if word.len() < 8 || !word.len().is_multiple_of(4) {
+        return false;
+    }
+    let (mut bits, mut pending, mut colon) = (0_u32, 0_u32, false);
+    for b in word.trim_end_matches('=').bytes() {
+        let sextet = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return false,
+        };
+        bits = (bits << 6) | u32::from(sextet);
+        pending += 6;
+        if pending >= 8 {
+            pending -= 8;
+            colon |= (bits >> pending) & 0xFF == u32::from(b':');
+            bits &= (1 << pending) - 1;
+        }
+    }
+    colon
+}
+
+/// Mask the body of every `-----BEGIN ... PRIVATE KEY-----` block (through
+/// its `END` line, or the end of `text` when the block is cut off).
+fn redact_pem_private_keys(text: &str) -> String {
+    const BEGIN: &str = "-----BEGIN ";
+    const DASHES: &str = "-----";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
+        let label_start = start + BEGIN.len();
+        let Some(label_len) = rest[label_start..].find(DASHES) else {
+            break;
+        };
+        let header_end = label_start + label_len + DASHES.len();
+        if !rest[label_start..label_start + label_len].ends_with("PRIVATE KEY") {
+            out.push_str(&rest[..header_end]);
+            rest = &rest[header_end..];
+            continue;
+        }
+        out.push_str(&rest[..header_end]);
+        out.push_str(REDACTED);
+        rest = &rest[header_end..];
+        match rest.find("-----END ") {
+            Some(end) => rest = &rest[end..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

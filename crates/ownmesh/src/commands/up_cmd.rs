@@ -12,7 +12,7 @@
 use crate::cli::{Cli, PolicyPresetArg, UpArgs};
 use crate::commands::fail::code_for;
 use crate::commands::sandbox_cmd::sandbox_badge;
-use crate::commands::setup::{apply_setup, SetupRequest};
+use crate::commands::setup::{apply_setup, ApplySetupError, SetupRequest};
 use crate::commands::setup_chain::{emit_with_steps, Step};
 use crate::output::{finish, Card, CliError, Style};
 use ownmesh_config::{load_config, save_config, validate_control_plane_base_url, OwnMeshPaths};
@@ -95,8 +95,13 @@ fn prepare(
     let result =
         apply_setup(&paths, &request, false, &mut io::sink(), &mut io::empty()).map_err(|err| {
             let exit = err.exit_code();
-            CliError::new(code_for(exit), err.to_string(), exit)
-                .hint("pass --force to replace an existing configuration")
+            let error = CliError::new(code_for(exit), err.to_string(), exit);
+            // Only an existing configuration is something `--force` fixes.
+            if matches!(err, ApplySetupError::Exists(_)) {
+                error.hint("pass --force to replace an existing configuration")
+            } else {
+                error
+            }
         })?;
     if args.notify_desktop {
         let mut cfg = load_config(&paths)
@@ -107,25 +112,7 @@ fn prepare(
             CliError::exit(ExitCode::Internal, format!("config save failed: {err}"))
         })?;
     }
-    let steps = if args.non_interactive {
-        Vec::new()
-    } else {
-        let enroll = Step::new("device_enroll", &["device", "enroll"]);
-        let enroll = match &args.name {
-            Some(name) => enroll.with_args(&["--name", name]),
-            None => enroll,
-        };
-        vec![Step::new("login", &["login"]), enroll]
-    };
-    let next_steps: &[&str] = if args.non_interactive {
-        &[
-            "ownmesh login",
-            "ownmesh device enroll",
-            "ownmesh service install",
-        ]
-    } else {
-        &["ownmesh service install"]
-    };
+    let (steps, next_steps) = follow_up(interactive, args.name.as_deref());
     let badge = sandbox_badge(&sandbox);
     let payload = json!({
         "config_file": result.config_file,
@@ -163,9 +150,47 @@ fn prepare(
     Ok((payload, human, steps))
 }
 
+/// Chained `login` / `device enroll` only when a human is at the terminal;
+/// `--json` and `--non-interactive` runs list them as next steps (#404 P1).
+fn follow_up(interactive: bool, name: Option<&str>) -> (Vec<Step>, &'static [&'static str]) {
+    if !interactive {
+        return (
+            Vec::new(),
+            &[
+                "ownmesh login",
+                "ownmesh device enroll",
+                "ownmesh service install",
+            ],
+        );
+    }
+    let enroll = Step::new("device_enroll", &["device", "enroll"]);
+    // One `--name=` token: a name starting with `-` cannot become a flag.
+    let enroll = match name {
+        Some(name) => enroll.with_args(&[&format!("--name={name}")]),
+        None => enroll,
+    };
+    (
+        vec![Step::new("login", &["login"]), enroll],
+        &["ownmesh service install"],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_interactive_runs_never_chain_prompting_steps() {
+        let (steps, next) = follow_up(false, Some("laptop"));
+        assert!(steps.is_empty());
+        assert_eq!(next.len(), 3);
+        let (steps, next) = follow_up(true, Some("-rf"));
+        assert_eq!(
+            steps[1],
+            Step::new("device_enroll", &["device", "enroll", "--name=-rf"])
+        );
+        assert_eq!(next, ["ownmesh service install"]);
+    }
 
     #[test]
     fn bare_custom_domains_become_https_urls() {

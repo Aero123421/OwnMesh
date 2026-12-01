@@ -27,6 +27,9 @@ pub(super) struct AgentEdge {
     clock: Mutex<ClockState>,
     proxy: Option<ProxyConfig>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Last containment tombstone the control plane sent (a `control.wipe`
+    /// payload or a 410 body), kept for the signed `/wipe-ack`.
+    tombstone: Mutex<Option<Value>>,
 }
 
 impl AgentEdge {
@@ -42,6 +45,7 @@ impl AgentEdge {
             clock: Mutex::default(),
             proxy,
             tls,
+            tombstone: Mutex::default(),
         })
     }
 
@@ -53,6 +57,36 @@ impl AgentEdge {
     /// tungstenite's default native-root connector.
     pub(super) fn connector(&self) -> Option<Connector> {
         self.tls.clone().map(Connector::Rustls)
+    }
+
+    /// TLS config for plain HTTPS calls: the extra-root config when one is
+    /// configured, otherwise the platform roots (same trust as the socket).
+    pub(super) fn tls_client_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        if let Some(tls) = &self.tls {
+            return Ok(Arc::clone(tls));
+        }
+        let roots = ownmesh_net::tls::native_root_store_with_extra(
+            Vec::new(),
+            ownmesh_net::CaBundleSource::SslCertFile,
+        )
+        .map_err(|error| format!("{}: {error}", error.code()))?;
+        client_config(roots).map(Arc::new)
+    }
+
+    pub(super) fn stash_tombstone(&self, tombstone: Option<&Value>) {
+        if let Some(tombstone) = tombstone {
+            *self
+                .tombstone
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(tombstone.clone());
+        }
+    }
+
+    pub(super) fn take_tombstone(&self) -> Option<Value> {
+        self.tombstone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     fn with_clock<T>(&self, apply: impl FnOnce(&mut ClockState) -> T) -> T {
@@ -131,13 +165,16 @@ fn tls_config(cfg: &OwnMeshConfig) -> Result<Option<Arc<rustls::ClientConfig>>, 
     };
     let roots = ownmesh_net::tls::native_root_store_with_extra(extra, source)
         .map_err(|error| format!("{}: {error}", error.code()))?;
+    client_config(roots).map(|config| Some(Arc::new(config)))
+}
+
+fn client_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("TLS configuration: {error}"))?
         .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Some(Arc::new(config)))
+        .with_no_client_auth())
 }
 
 #[cfg(test)]

@@ -225,7 +225,7 @@ super::catalog! { pub(super) fn text {
     Cancel => "Cancel",
     Confirm => "Confirm",
     HelpTitle => "Keys",
-    HelpTabs => "1-6 jump to a view · [ ] previous / next view",
+    HelpTabs => "1-0 jump to a view · [ ] previous / next view",
     HelpMove => "↑↓ or j k move · Enter or l open · Esc or h back",
     HelpRefresh => "r refreshes the current view",
     HelpCommands => "Ctrl+K or : opens the command palette",

@@ -225,7 +225,7 @@ super::catalog! { pub(super) fn text {
     Cancel => "取消",
     Confirm => "确认",
     HelpTitle => "按键",
-    HelpTabs => "1-6 跳转视图 · [ ] 上一个 / 下一个视图",
+    HelpTabs => "1-0 跳转视图 · [ ] 上一个 / 下一个视图",
     HelpMove => "↑↓ 或 j k 移动 · Enter 或 l 打开 · Esc 或 h 返回",
     HelpRefresh => "r 刷新当前视图",
     HelpCommands => "Ctrl+K 或 : 打开命令面板",

@@ -51,17 +51,27 @@ fn fallback_unlock_creation_is_create_once_under_concurrency() {
     );
 }
 
-#[cfg(unix)]
-fn write_owner_only(path: &Path, bytes: &[u8]) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .unwrap();
-    file.write_all(bytes).unwrap();
+/// Plant a secret fixture the way this crate commits one: mode `0600` on Unix, a
+/// protected owner-only DACL inside a prepared directory on Windows (a plain
+/// `std::fs::write` there is rejected; see `windows_plain_secret_files_fail_custody`).
+fn write_fixture_secret(path: &Path, bytes: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        ensure_private_dir(path.parent().unwrap()).unwrap();
+        ownmesh_ipc::atomic_write_owner_only(path, bytes).unwrap();
+    }
 }
 
 #[test]
@@ -69,14 +79,11 @@ fn malformed_existing_fallback_unlock_data_is_rejected_without_replacement() {
     let dir = tempdir().unwrap();
     let unlock = dir.path().join(".unlock");
     let malformed = vec![7_u8; 31];
-    #[cfg(unix)]
-    write_owner_only(&unlock, &malformed);
-    #[cfg(not(unix))]
-    std::fs::write(&unlock, &malformed).unwrap();
+    write_fixture_secret(&unlock, &malformed);
 
     let err = resolve_file_fallback_passphrase(dir.path())
         .expect_err("malformed unlock data must not be accepted");
-    assert!(matches!(err, IdentityError::Invalid(_)));
+    assert!(err.to_string().contains("exactly 32 bytes"), "{err}");
     assert_eq!(std::fs::read(unlock).unwrap(), malformed);
 }
 
@@ -86,7 +93,7 @@ fn unlock_with_group_or_world_access_is_rejected() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
     let unlock = dir.path().join(".unlock");
-    write_owner_only(&unlock, &[9_u8; 32]);
+    write_fixture_secret(&unlock, &[9_u8; 32]);
     std::fs::set_permissions(&unlock, std::fs::Permissions::from_mode(0o640)).unwrap();
     let err = resolve_file_fallback_passphrase(dir.path()).unwrap_err();
     assert!(err.to_string().contains("group or others"), "{err}");
@@ -94,7 +101,7 @@ fn unlock_with_group_or_world_access_is_rejected() {
     std::fs::set_permissions(&unlock, std::fs::Permissions::from_mode(0o600)).unwrap();
     let ok = resolve_file_fallback_passphrase(dir.path()).unwrap();
     assert_eq!(ok.as_slice(), &[9_u8; 32]);
-    // The uid probe must not leave files behind.
+    // Custody checks must not leave files behind.
     let names: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -107,7 +114,7 @@ fn unlock_with_group_or_world_access_is_rejected() {
 fn unlock_symlink_is_rejected() {
     let dir = tempdir().unwrap();
     let target = dir.path().join("elsewhere");
-    write_owner_only(&target, &[1_u8; 32]);
+    write_fixture_secret(&target, &[1_u8; 32]);
     std::os::unix::fs::symlink(&target, dir.path().join(".unlock")).unwrap();
     let err = resolve_file_fallback_passphrase(dir.path()).unwrap_err();
     assert!(err.to_string().contains("regular file"), "{err}");
@@ -217,7 +224,7 @@ fn store_writes_omk2_and_legacy_omk1_still_loads_until_rewritten() {
     let purpose = SecretPurpose::DevicePrivateKey;
     let path = store.path_for(purpose);
 
-    std::fs::write(&path, legacy_omk1_image(&store, b"legacy-seed")).unwrap();
+    write_fixture_secret(&path, &legacy_omk1_image(&store, b"legacy-seed"));
     let loaded = store.load(purpose).unwrap().unwrap();
     assert_eq!(loaded.expose(), b"legacy-seed");
     assert_eq!(
@@ -244,11 +251,10 @@ fn omk2_file_moved_to_another_purpose_fails_authentication() {
             &SecretBytes::new(b"refresh".to_vec()),
         )
         .unwrap();
-    std::fs::copy(
-        store.path_for(SecretPurpose::HumanRefreshToken),
-        store.path_for(SecretPurpose::DeviceCredential),
-    )
-    .unwrap();
+    write_fixture_secret(
+        &store.path_for(SecretPurpose::DeviceCredential),
+        &std::fs::read(store.path_for(SecretPurpose::HumanRefreshToken)).unwrap(),
+    );
     let err = store.load(SecretPurpose::DeviceCredential).unwrap_err();
     assert!(err.to_string().contains("decrypt failed"), "{err}");
 }
@@ -286,9 +292,36 @@ fn oversized_keystore_file_is_rejected() {
     let purpose = SecretPurpose::HumanRefreshToken;
     let mut huge = MAGIC_V2.to_vec();
     huge.resize(usize::try_from(MAX_KEYSTORE_FILE_BYTES).unwrap() + 1, 0);
-    std::fs::write(store.path_for(purpose), huge).unwrap();
+    write_fixture_secret(&store.path_for(purpose), &huge);
     let err = store.load(purpose).unwrap_err();
     assert!(err.to_string().contains("exceeds"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_plain_secret_files_fail_custody() {
+    let dir = tempdir().unwrap();
+    ensure_private_dir(dir.path()).unwrap();
+    let store = EncryptedFileKeystore::new(dir.path(), PASS);
+    let purpose = SecretPurpose::HumanRefreshToken;
+    // Created without the protected owner-only DACL: the file only inherits ACEs.
+    std::fs::write(
+        store.path_for(purpose),
+        legacy_omk1_image(&store, b"planted"),
+    )
+    .unwrap();
+    let err = store.load(purpose).unwrap_err();
+    assert!(err.to_string().contains("failed custody"), "{err}");
+
+    let unlock = dir.path().join(UNLOCK_FILE_NAME);
+    std::fs::write(&unlock, [9_u8; UNLOCK_LEN]).unwrap();
+    let err = resolve_file_fallback_passphrase(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("failed custody"), "{err}");
+    assert_eq!(
+        std::fs::read(&unlock).unwrap(),
+        [9_u8; UNLOCK_LEN],
+        "never replaced"
+    );
 }
 
 #[test]
@@ -307,4 +340,50 @@ fn delete_is_idempotent() {
         .load(SecretPurpose::HumanRefreshToken)
         .unwrap()
         .is_none());
+}
+
+/// #416 P0-2 / #403 P1: `.oms` loads never follow a symlink or block on a FIFO.
+#[cfg(unix)]
+#[test]
+fn oms_symlinks_and_fifos_are_rejected_fail_closed() {
+    let dir = tempdir().unwrap();
+    let store = EncryptedFileKeystore::new(dir.path(), PASS);
+    let purpose = SecretPurpose::HumanRefreshToken;
+    store
+        .store(purpose, &SecretBytes::new(b"tok".to_vec()))
+        .unwrap();
+    let path = store.path_for(purpose);
+    let real = dir.path().join("real.oms");
+    std::fs::rename(&path, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &path).unwrap();
+    let err = store.load(purpose).unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+
+    std::fs::remove_file(&path).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let err = store.load(purpose).unwrap_err();
+    assert!(err.to_string().contains("regular file"), "{err}");
+}
+
+/// An owned `.oms` with loose permissions (older installs) is tightened
+/// through the opened handle and still loads.
+#[cfg(unix)]
+#[test]
+fn oms_group_readable_is_tightened_on_load() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let store = EncryptedFileKeystore::new(dir.path(), PASS);
+    let purpose = SecretPurpose::HumanRefreshToken;
+    store
+        .store(purpose, &SecretBytes::new(b"tok".to_vec()))
+        .unwrap();
+    let path = store.path_for(purpose);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(store.load(purpose).unwrap().unwrap().expose(), b"tok");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }

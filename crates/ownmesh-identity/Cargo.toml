@@ -39,6 +39,16 @@ tracing = "0.1.41"
 # Linux release archives target musl and must not depend on a CI image's
 # libdbus development package. Feature unification makes keyring's Secret
 # Service backend use the crate's pinned vendored libdbus build.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# Safe `geteuid` for keystore custody (no probe file, no `unsafe`).
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+
+# Windows owner-only DACL + reparse custody for `.oms`/`.unlock` (#416 P0-2),
+# shared with the daemon credential registry instead of new FFI here.
+[target.'cfg(windows)'.dependencies]
+ownmesh-ipc = { path = "../ownmesh-ipc" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9.12", features = ["vendored"] }
 

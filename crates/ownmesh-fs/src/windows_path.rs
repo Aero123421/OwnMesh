@@ -1,3 +1,4 @@
+use crate::windows_names::{names_equal_ignore_case, prefixes_equal};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -75,20 +76,14 @@ pub(super) fn strip_extended_prefix(path: PathBuf) -> PathBuf {
     PathBuf::from(OsString::from_wide(&short))
 }
 
-/// Compare short and long DOS/UNC spellings without changing the path used for I/O.
+/// Compare short and long DOS/UNC spellings, case-insensitively as NTFS/SMB
+/// do, without changing the path used for I/O.
 pub(super) fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
-    fn conventional_prefix(prefix: Prefix<'_>) -> Prefix<'_> {
-        match prefix {
-            Prefix::VerbatimDisk(disk) => Prefix::Disk(disk),
-            Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
-            other => other,
-        }
-    }
     let mut remaining = path.components();
     for expected in root.components() {
         match (remaining.next()?, expected) {
-            (Component::Prefix(a), Component::Prefix(b))
-                if conventional_prefix(a.kind()) == conventional_prefix(b.kind()) => {}
+            (Component::Prefix(a), Component::Prefix(b)) if prefixes_equal(a.kind(), b.kind()) => {}
+            (Component::Normal(a), Component::Normal(b)) if names_equal_ignore_case(a, b) => {}
             (a, b) if a == b => {}
             _ => return None,
         }
@@ -99,6 +94,17 @@ pub(super) fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_root_ignores_case_in_names_and_unc_prefixes() {
+        let root = Path::new(r"C:\Users\Bob\Workspace");
+        let path = Path::new(r"c:\users\BOB\workspace\src\Main.rs");
+        assert_eq!(strip_root(path, root), Some(Path::new(r"src\Main.rs")));
+        let unc_root = Path::new(r"\\SERVER\Share\ws");
+        let unc = Path::new(r"\\?\UNC\server\share\WS\a.txt");
+        assert_eq!(strip_root(unc, unc_root), Some(Path::new("a.txt")));
+        assert_eq!(strip_root(Path::new(r"C:\Users\Bobby\x"), root), None);
+    }
 
     #[test]
     fn unc_and_long_paths_stay_absolute() {

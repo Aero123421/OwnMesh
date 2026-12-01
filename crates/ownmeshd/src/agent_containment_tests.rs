@@ -119,8 +119,69 @@ async fn close_4008_persists_lockdown_without_reconnect() {
         tokio::time::timeout(Duration::from_secs(5), run(config, None, shutdown_rx, None))
             .await
             .unwrap();
-    assert_eq!(restarted, None);
+    assert_eq!(restarted, Some(ContainmentExit::Lockdown));
     assert_eq!(again.load(Ordering::SeqCst), 0, "flag blocks the dial");
+}
+
+/// #413 P1: a restart with a persisted wipe must report the wipe (so the
+/// daemon exits 78) instead of `None`, which left local IPC serving.
+#[tokio::test]
+async fn restart_with_wiped_flag_requests_exit_78() {
+    let (_, attempts, dir) = run_until_exit(Peer::Close(4403)).await;
+    assert_eq!(attempts, 1);
+    let (issuer, again) = containing_peer(Peer::Close(4403)).await;
+    let device = DeviceId::parse("dev_contained").unwrap();
+    let config = test_config(dir.path(), &device, &issuer);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let restarted =
+        tokio::time::timeout(Duration::from_secs(5), run(config, None, shutdown_rx, None))
+            .await
+            .unwrap();
+    assert_eq!(restarted, Some(ContainmentExit::Wiped { exit_code: 78 }));
+    assert!(wipe_exit_requested());
+    assert_eq!(again.load(Ordering::SeqCst), 0, "flag blocks the dial");
+    let mut task = Some(tokio::spawn(async move { restarted }));
+    assert_eq!(
+        wait_for_wipe(&mut task).await,
+        ContainmentExit::Wiped { exit_code: 78 }
+    );
+}
+
+/// #402 P0-2: a control-plane lockdown flips the runtime's in-memory bit
+/// immediately, live and on restart, not only after a daemon restart.
+#[tokio::test]
+async fn control_plane_lockdown_flips_runtime_lockdown_in_memory() {
+    let base = tempdir().unwrap();
+    let paths = OwnMeshPaths::for_base(base.path());
+    paths.ensure_layout().unwrap();
+    let runtime = Arc::new(Mutex::new(DaemonRuntime::open(&paths).unwrap()));
+    assert!(!runtime.lock().await.is_lockdown());
+    let (issuer, attempts) = containing_peer(Peer::Close(4008)).await;
+    let device = DeviceId::parse("dev_contained").unwrap();
+    let config = test_config(&paths.state_dir, &device, &issuer);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let exit = tokio::time::timeout(
+        Duration::from_secs(10),
+        run(config, Some(Arc::clone(&runtime)), shutdown_rx, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exit, Some(ContainmentExit::Lockdown));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(
+        runtime.lock().await.is_lockdown(),
+        "in-memory bit converged"
+    );
+
+    // Restart: the runtime reads the transport's (device-bound JSON) flag
+    // fail-closed, and the transport reports the lockdown without dialing.
+    let reopened = Arc::new(Mutex::new(DaemonRuntime::open(&paths).unwrap()));
+    assert!(reopened.lock().await.is_lockdown());
+    let config = test_config(&paths.state_dir, &device, &issuer);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let restarted = run(config, Some(reopened), shutdown_rx, None).await;
+    assert_eq!(restarted, Some(ContainmentExit::Lockdown));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
 /// A containment frame arriving mid-handshake (instead of `challenge`) ends

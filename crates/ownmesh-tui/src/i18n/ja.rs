@@ -225,7 +225,7 @@ super::catalog! { pub(super) fn text {
     Cancel => "キャンセル",
     Confirm => "確定",
     HelpTitle => "キー操作",
-    HelpTabs => "1-6 画面へ移動 · [ ] 前 / 次の画面",
+    HelpTabs => "1-0 画面へ移動 · [ ] 前 / 次の画面",
     HelpMove => "↑↓ または j k 移動 · Enter または l 開く · Esc または h 戻る",
     HelpRefresh => "r で現在の画面を更新",
     HelpCommands => "Ctrl+K または : でコマンドパレット",

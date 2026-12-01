@@ -16,6 +16,8 @@ mod edge;
 #[cfg(test)]
 #[path = "agent_transport_reliability_tests.rs"]
 mod reliability_tests;
+#[path = "agent_wipe.rs"]
+mod wipe;
 
 use crate::runtime::{
     apply_control_plane_approval_decision_unlocked, dispatch_unlocked, DaemonRuntime,
@@ -52,6 +54,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 use uuid::Uuid;
+pub use wipe::enforce_persisted_wipe;
 
 const TRANSPORT_STATE_VERSION: u32 = 1;
 const TRANSPORT_STATE_FILE: &str = "agent-transport-state.json";
@@ -62,6 +65,8 @@ const MAX_COMPLETED_REPLIES: usize = 1024;
 const MAX_COMPLETED_REPLIES_BYTES: usize = 4 * 1024 * 1024;
 /// Per-entry compact receipt when a full result would blow the aggregate budget.
 const MAX_COMPLETED_REPLY_PAYLOAD_BYTES: usize = 64 * 1024;
+const _: () =
+    assert!(crate::runtime::REVIEW_REPLY_PAYLOAD_BUDGET <= MAX_COMPLETED_REPLY_PAYLOAD_BYTES);
 const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_PAYLOAD_BYTES: usize = 1_000_000;
 /// Reject transport state files larger than this before deserialize.
@@ -1280,6 +1285,13 @@ fn compact_completed_reply(reply: CompletedReply) -> CompletedReply {
 }
 
 impl AgentTransportConfig {
+    /// Same issuer, device, and credential: a reload has nothing to apply.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.issuer == other.issuer
+            && self.device_id == other.device_id
+            && self.credential.expose() == other.credential.expose()
+    }
+
     fn remember_orphan_completion(&self, completed: CompletedReply) {
         let compact = compact_completed_reply(completed);
         if let Ok(mut orphans) = self.orphan_completions.lock() {
@@ -1387,6 +1399,17 @@ pub async fn run(
     presence: Option<watch::Sender<AgentRoutePresence>>,
 ) -> Option<ContainmentExit> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let state_dir = config.state_path.parent().unwrap_or(Path::new("."));
+    if let Some(blocked) = containment::persisted(state_dir, &config.device_id) {
+        // Never reconnect a contained/locked-down device. A wipe stops the
+        // daemon with exit 78; a lockdown keeps local IPC up for repair.
+        tracing::error!(
+            ?blocked,
+            "containment flag present; remote Agent transport disabled"
+        );
+        apply_containment(blocked, runtime.as_ref()).await;
+        return Some(blocked);
+    }
     let mut state = match AgentTransportState::load(
         &config.state_path,
         &config.issuer,
@@ -1398,15 +1421,6 @@ pub async fn run(
             return None;
         }
     };
-    let state_dir = config.state_path.parent().unwrap_or(Path::new("."));
-    if let Some(blocked) = containment::persisted(state_dir, &config.device_id) {
-        // Never reconnect a contained/locked-down device; local IPC stays up.
-        tracing::error!(
-            ?blocked,
-            "containment flag present; remote Agent transport disabled"
-        );
-        return None;
-    }
     let mut backoff = ReconnectBackoff::default();
     let mut contained = None;
     loop {
@@ -1435,9 +1449,20 @@ pub async fn run(
             Ok(()) => break,
             Err(error) => {
                 if let Some(signal) = containment::Signal::from_error(&error) {
-                    let (exit, persisted) =
-                        containment::enforce(state_dir, &config.device_id, signal);
+                    let tombstone = wipe::take_wipe_tombstone(&config);
+                    let (exit, persisted) = containment::enforce(
+                        state_dir,
+                        &config.device_id,
+                        signal,
+                        tombstone.is_some(),
+                    );
                     tracing::error!(?signal, ?exit, persisted = ?persisted, "control plane contained this device; not reconnecting");
+                    if let Some(tombstone) = tombstone {
+                        // Sign while the key still exists; erasure follows.
+                        let ack = wipe::send_wipe_ack(&config, &tombstone).await;
+                        tracing::warn!(?ack, "remote wipe acknowledgment");
+                    }
+                    apply_containment(exit, runtime.as_ref()).await;
                     contained = Some(exit);
                     break;
                 }
@@ -1481,6 +1506,20 @@ pub async fn run(
         config.remote_ops.cancel.cancel_for_shutdown().await;
     }
     contained
+}
+
+/// Converge the runtime's in-memory lockdown with the containment so local
+/// policy never runs on a stale "unlocked" bit (#402 P0-2).
+async fn apply_containment(exit: ContainmentExit, runtime: Option<&Arc<Mutex<DaemonRuntime>>>) {
+    match (exit, runtime) {
+        (ContainmentExit::Lockdown, Some(runtime)) => {
+            runtime.lock().await.enter_lockdown_from_containment();
+        }
+        (ContainmentExit::Lockdown, None) => {}
+        // The daemon stops with exit 78; no lockdown flag may outlive the
+        // wipe and block a re-enrolled device.
+        (ContainmentExit::Wiped { .. }, _) => containment::request_wipe_exit(),
+    }
 }
 
 async fn connect_and_run(
@@ -2165,6 +2204,11 @@ fn parse_and_record_inbound(
     let envelope = Envelope::parse_str(raw).map_err(|error| error.to_string())?;
     if envelope.device_id != config.device_id {
         return Err("control-plane envelope device_id mismatch".into());
+    }
+    if containment::Signal::from_frame_type(&envelope.message_type).is_some() {
+        config
+            .edge
+            .stash_tombstone(envelope.payload.get("tombstone"));
     }
     // Out-of-band containment (`seq: 0`) is honoured without touching the
     // replay cursor: it neither advances `last_server_seq` nor is persisted.

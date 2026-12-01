@@ -18,6 +18,8 @@ use transfer_cleanup::spawn_transfer_cleanup;
 
 #[path = "daemon_transfer_cleanup.rs"]
 mod transfer_cleanup;
+#[path = "daemon_transport.rs"]
+mod transport_supervisor;
 
 /// Bound idle interval for reclaiming expired transfer plaintext/state. Every
 /// transfer operation enforces expiry independently; this additionally removes
@@ -51,6 +53,13 @@ async fn run_async() -> Result<(), ExitCode> {
         ExitCode::UsageConfig
     })?;
     tracing::info!(lang = %cfg.lang, "config loaded");
+
+    // A recorded wipe finishes its erasure and exits 78 before anything can
+    // touch (or re-create) the device key or open local IPC (#413 P0-2/P1).
+    if agent_transport::enforce_persisted_wipe(&paths, &cfg) {
+        tracing::error!("device was wiped by the control plane; re-enroll to use it again");
+        return Ok(());
+    }
 
     let public = ensure_device_identity(&paths, &cfg).map_err(|err| {
         tracing::error!(error = %err, "device identity bootstrap failed");
@@ -148,39 +157,32 @@ async fn run_async() -> Result<(), ExitCode> {
         TRANSFER_CLEANUP_INTERVAL,
     );
 
-    let (transport_shutdown, transport_shutdown_rx) = watch::channel(false);
-    let mut transport_task = match agent_transport::configured_transport(
-        &paths,
-        &cfg,
-        Some(workspace_registry_notify),
-    ) {
-        Ok(Some(config)) => Some(tokio::spawn(agent_transport::run(
-            config,
-            Some(runtime),
-            transport_shutdown_rx,
-            Some(presence_tx),
-        ))),
-        Ok(None) => {
-            drop(presence_tx);
-            tracing::info!("no active enrolled device credential; remote Agent transport disabled");
-            None
-        }
-        Err(err) => {
-            drop(presence_tx);
-            // Fail closed for remote connectivity while keeping the local IPC
-            // boundary available for repair/re-enrollment.
-            tracing::error!(error = %err, "remote Agent transport configuration rejected");
-            None
-        }
+    // #413 P1 / #248: unlock and `daemon.reload_transport` rebuild the Agent
+    // transport from current credentials without a daemon restart.
+    let transport_reload = Arc::new(tokio::sync::Notify::new());
+    runtime
+        .lock()
+        .await
+        .install_transport_reload(Arc::clone(&transport_reload));
+    let supervisor = transport_supervisor::Supervisor {
+        paths: paths.clone(),
+        runtime,
+        presence: presence_tx,
+        registry_notify: workspace_registry_notify,
+        reload: transport_reload,
     };
+    let (transport_shutdown, transport_shutdown_rx) = watch::channel(false);
+    let mut transport_task = Some(tokio::spawn(supervisor.run(transport_shutdown_rx)));
 
     // A wipe/containment (4403, HTTP 410, control.wipe, control.revoke) stops
     // the daemon with exit 78 instead of reconnecting; lockdown keeps local IPC
     // serving.
+    let mut wiped = false;
     tokio::select! {
         result = wait_for_shutdown() => result?,
         exit = agent_transport::wait_for_wipe(&mut transport_task) => {
             tracing::error!(?exit, "device wiped or contained by the control plane; stopping");
+            wiped = true;
         }
     }
 
@@ -191,6 +193,10 @@ async fn run_async() -> Result<(), ExitCode> {
     let _ = tokio::time::timeout(Duration::from_secs(2), cleanup_task).await;
     if let Some(task) = transport_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+    if wiped {
+        // IPC is closed: erase local state (idempotent) before exiting 78.
+        agent_transport::enforce_persisted_wipe(&paths, &cfg);
     }
     tracing::info!("ownmeshd stopped");
     Ok(())

@@ -224,38 +224,25 @@ pub(super) async fn open_bounded_websocket(
             Some("wss") => 443,
             _ => 80,
         });
-        // NO_PROXY-excluded hosts dial direct; otherwise dial the proxy and
-        // tunnel with CONNECT before TLS (a 407 surfaces OWNMESH_E_PROXY_AUTH).
-        let proxy = edge.proxy().filter(|proxy| !proxy.bypasses(&host));
-        let (dial_host, dial_port) =
-            proxy.map_or((host.as_str(), port), ownmesh_net::ProxyConfig::endpoint);
-        let addrs: Vec<SocketAddr> = lookup_host((dial_host, dial_port))
-            .await
-            .map_err(|error| format!("{label}: DNS resolution failed: {error}"))?
-            .take(MAX_CONNECT_ADDRESSES)
-            .collect();
-        let ordered = order_connect_addresses(&addrs);
         let ws_config = WebSocketConfig::default()
             .max_message_size(Some(max_bytes))
             .max_frame_size(Some(max_bytes));
-        let (mut stream, _) = dial_addresses_bounded(ordered, CONNECT_TIMEOUT, tcp_dialer())
-            .await
-            .map_err(|error| format!("{label}: {error}"))?;
-        // Match the nagle behavior of connect_async_with_config(.., disable_nagle=true).
-        let _ = stream.set_nodelay(true);
-        if let Some(proxy) = proxy {
-            proxy
-                .establish_tunnel(&mut stream, &host, port)
-                .await
-                .map_err(|error| format!("{label}: {}: {error}", error.code()))?;
-        }
+        let stream = dial_via_edge(&host, port, label, edge).await?;
         let sent = Instant::now();
         let (socket, response) =
             client_async_tls_with_config(request, stream, Some(ws_config), edge.connector())
                 .await
                 .map_err(|error| match &error {
-                    WsError::Http(response) => Signal::from_http_status(response.status().as_u16())
-                        .map_or_else(|| format!("{label}: {error}"), |s| s.error().to_owned()),
+                    WsError::Http(response) => {
+                        let signal = Signal::from_http_status(response.status().as_u16());
+                        if signal.is_some() {
+                            // A 410 answer carries the signed tombstone (#374).
+                            let body = response.body().as_deref().unwrap_or_default();
+                            let gone = serde_json::from_slice::<serde_json::Value>(body).ok();
+                            edge.stash_tombstone(gone.as_ref().and_then(|v| v.get("tombstone")));
+                        }
+                        signal.map_or_else(|| format!("{label}: {error}"), |s| s.error().to_owned())
+                    }
                     _ => format!("{label}: {error}"),
                 })?;
         if let Some(date) = response.headers().get(DATE).and_then(|v| v.to_str().ok()) {
@@ -266,4 +253,43 @@ pub(super) async fn open_bounded_websocket(
     tokio::time::timeout(budget, open)
         .await
         .map_err(|_| format!("{label}: WebSocket connect timed out after {budget:?}"))?
+}
+
+/// Bounded TCP connect to `host:port`, through the configured proxy unless
+/// `NO_PROXY` exempts the host (a 407 surfaces `OWNMESH_E_PROXY_AUTH`).
+pub(super) async fn dial_via_edge(
+    host: &str,
+    port: u16,
+    label: &str,
+    edge: &AgentEdge,
+) -> Result<TcpStream, String> {
+    // URL hosts keep IPv6 brackets (`[::1]`); the resolver needs the bare literal.
+    let host = unbracketed_host(host);
+    let proxy = edge.proxy().filter(|proxy| !proxy.bypasses(host));
+    let (dial_host, dial_port) = proxy.map_or((host, port), ownmesh_net::ProxyConfig::endpoint);
+    let addrs: Vec<SocketAddr> = lookup_host((dial_host, dial_port))
+        .await
+        .map_err(|error| format!("{label}: DNS resolution failed: {error}"))?
+        .take(MAX_CONNECT_ADDRESSES)
+        .collect();
+    let ordered = order_connect_addresses(&addrs);
+    let (mut stream, _) = dial_addresses_bounded(ordered, CONNECT_TIMEOUT, tcp_dialer())
+        .await
+        .map_err(|error| format!("{label}: {error}"))?;
+    // Match the nagle behavior of connect_async_with_config(.., disable_nagle=true).
+    let _ = stream.set_nodelay(true);
+    if let Some(proxy) = proxy {
+        proxy
+            .establish_tunnel(&mut stream, host, port)
+            .await
+            .map_err(|error| format!("{label}: {}: {error}", error.code()))?;
+    }
+    Ok(stream)
+}
+
+/// Strip the brackets URL syntax puts around an IPv6 literal (`[::1]` -> `::1`).
+pub(super) fn unbracketed_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
 }

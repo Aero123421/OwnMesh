@@ -89,4 +89,10 @@ fn largest_review_page_fits_one_operation_result_envelope() {
     });
     ownmesh_protocol::OperationEnvelope::parse_slice(&serde_json::to_vec(&envelope).unwrap())
         .expect("a full review page must stay a valid operation.result envelope");
+    // Reconnect replay keeps the full result only within the durable budget.
+    let payload = serde_json::to_vec(&envelope["payload"]).unwrap().len();
+    assert!(
+        payload <= REVIEW_REPLY_PAYLOAD_BUDGET,
+        "{payload} JSON bytes for a {REVIEW_PAGE_MAX_BYTES}-byte page"
+    );
 }

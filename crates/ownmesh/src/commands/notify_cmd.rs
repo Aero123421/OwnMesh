@@ -25,6 +25,7 @@ use ownmesh_domain::ExitCode;
 use ownmesh_identity::SecretStore;
 use ownmesh_notify::{select_backend, NotificationContent, NotifyStatus};
 use serde_json::{json, Value};
+use std::io::{IsTerminal, Read};
 use std::ops::Deref;
 use std::time::Duration;
 
@@ -44,7 +45,16 @@ fn run(cmd: &NotifyCmd) -> Result<CommandOutput, CliError> {
     let (message, webhook) = match cmd {
         NotifyCmd::List => return Ok(list(&cfg)),
         NotifyCmd::Test => return test(&paths, &cfg),
-        NotifyCmd::Add { kind, id, url } => add(&mut cfg, *kind, id.as_deref(), url.as_deref())?,
+        NotifyCmd::Add {
+            kind,
+            id,
+            url,
+            url_stdin,
+            url_file,
+        } => {
+            let url = webhook_url_input(*kind, url.as_deref(), *url_stdin, url_file.as_deref())?;
+            add(&mut cfg, *kind, id.as_deref(), url.as_deref())?
+        }
         NotifyCmd::Pause => {
             cfg.notify.paused = true;
             ("notifications paused".to_owned(), None)
@@ -98,6 +108,54 @@ fn secret_store(paths: &OwnMeshPaths) -> Result<impl SecretStore, CliError> {
         .map_err(|err| CliError::exit(ExitCode::Internal, format!("keychain error: {err}")))
 }
 
+/// Upper bound for a webhook URL read from stdin or a file.
+const MAX_WEBHOOK_URL_INPUT: u64 = 8 * 1024;
+
+/// The webhook URL from `--url-stdin`, `--url-file`, the deprecated `--url`,
+/// or a hidden TTY prompt (#404 P0-1). For other kinds this only reports that
+/// a URL was supplied, so [`add`] can reject it without reading any input.
+fn webhook_url_input(
+    kind: NotifyKindArg,
+    url: Option<&str>,
+    url_stdin: bool,
+    url_file: Option<&std::path::Path>,
+) -> Result<Option<String>, CliError> {
+    let supplied = url.is_some() || url_stdin || url_file.is_some();
+    if kind != NotifyKindArg::Webhook {
+        return Ok(supplied.then(String::new));
+    }
+    let raw = match (url, url_file) {
+        (Some(url), _) => {
+            eprintln!(
+                "warning: --url is deprecated; the URL can leak through shell history and \
+                 process listings. Use --url-stdin or --url-file instead."
+            );
+            url.to_owned()
+        }
+        (None, Some(path)) => read_url(std::fs::File::open(path).map_err(|err| {
+            CliError::usage(format!("cannot read --url-file {}: {err}", path.display()))
+        })?)?,
+        (None, None) if url_stdin => read_url(std::io::stdin().lock())?,
+        (None, None) if std::io::stdin().is_terminal() => {
+            rpassword::prompt_password("Webhook URL (input hidden): ")
+                .map_err(|err| CliError::usage(format!("cannot read webhook URL: {err}")))?
+        }
+        (None, None) => return Ok(None),
+    };
+    Ok(Some(raw.trim().to_owned()))
+}
+
+fn read_url(reader: impl std::io::Read) -> Result<String, CliError> {
+    let mut raw = String::new();
+    std::io::Read::take(reader, MAX_WEBHOOK_URL_INPUT + 1)
+        .read_to_string(&mut raw)
+        .map_err(|err| CliError::usage(format!("cannot read webhook URL: {err}")))?;
+    if raw.len() as u64 > MAX_WEBHOOK_URL_INPUT {
+        return Err(CliError::usage("webhook URL input is too large"));
+    }
+    Ok(raw)
+}
+
 /// Record a target in `cfg`; a webhook URL is returned for [`commit`] to store.
 fn add(
     cfg: &mut OwnMeshConfig,
@@ -137,7 +195,9 @@ fn add(
             url: validate_webhook_url(url)?,
         }),
         (NotifyTargetKind::Webhook, None) => {
-            return Err(CliError::usage("webhook targets need --url https://..."));
+            return Err(CliError::usage(
+                "webhook targets need --url-stdin, --url-file <PATH>, or an interactive terminal",
+            ));
         }
         (NotifyTargetKind::Webpush, Some(_)) => {
             return Err(CliError::usage(
@@ -401,6 +461,37 @@ mod tests {
         );
         assert!(failed.is_err());
         assert!(!stored(&store));
+    }
+
+    /// #404 P0-1: the URL comes from a file or stdin, trimmed and bounded;
+    /// other kinds never read input and still reject a supplied URL.
+    #[test]
+    fn webhook_url_is_read_from_a_file_and_rejected_for_other_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hook");
+        std::fs::write(&file, format!("{HOOK}\n")).unwrap();
+        let url = webhook_url_input(NotifyKindArg::Webhook, None, false, Some(&file)).unwrap();
+        assert_eq!(url.as_deref(), Some(HOOK));
+        std::fs::write(&file, "x".repeat(9 * 1024)).unwrap();
+        assert!(webhook_url_input(NotifyKindArg::Webhook, None, false, Some(&file)).is_err());
+        let desktop = webhook_url_input(NotifyKindArg::Desktop, None, true, None).unwrap();
+        assert!(add(
+            &mut OwnMeshConfig::default(),
+            NotifyKindArg::Desktop,
+            None,
+            desktop.as_deref()
+        )
+        .is_err());
+        let parsed = <Cli as clap::Parser>::try_parse_from([
+            "ownmesh",
+            "notify",
+            "add",
+            "webhook",
+            "--url-stdin",
+            "--url-file",
+            "x",
+        ]);
+        assert!(parsed.is_err(), "url sources are mutually exclusive");
     }
 
     #[test]

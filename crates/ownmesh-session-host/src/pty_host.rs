@@ -1525,9 +1525,9 @@ pub fn read_until(session: &PtySession, max_ms: u64) -> Result<String, String> {
             SessionKindInner::Pipe { output } => {
                 let mut g = output.lock().map_err(|e| e.to_string())?;
                 let mut s = g.take().unwrap_or_default();
-                if s.len() > READ_UNTIL_MAX_BYTES {
-                    s.truncate(READ_UNTIL_MAX_BYTES);
-                }
+                // Cap on a char boundary: a multi-byte char straddling the
+                // limit must not panic `String::truncate`.
+                s.truncate(s.floor_char_boundary(READ_UNTIL_MAX_BYTES));
                 Ok(s)
             }
             SessionKindInner::Pty { reader, child, .. } => {
@@ -1638,6 +1638,29 @@ pub fn read_until(session: &PtySession, max_ms: u64) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #413 P1: pipe output whose cap falls inside a multi-byte char is
+    /// truncated at the previous boundary instead of panicking.
+    #[test]
+    fn read_until_caps_pipe_output_on_a_char_boundary() {
+        let text = format!("a{}", "é".repeat(READ_UNTIL_MAX_BYTES / 2));
+        assert!(!text.is_char_boundary(READ_UNTIL_MAX_BYTES));
+        let session = PtySession {
+            handle: SessionHostHandle {
+                session_id: "pipe_test".into(),
+                backend: PtyBackend::PipeFallback,
+                pid: None,
+                cols: 80,
+                rows: 24,
+            },
+            kind: SessionKindInner::Pipe {
+                output: Mutex::new(Some(text)),
+            },
+        };
+        let out = read_until(&session, 1).unwrap();
+        assert_eq!(out.len(), READ_UNTIL_MAX_BYTES - 1);
+        assert!(out.ends_with('é'));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
