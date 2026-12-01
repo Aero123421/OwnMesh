@@ -357,7 +357,10 @@ async fn reconnect_keeps_running_ops_cancellable_and_the_dispatch_cap() {
     // What the earlier session left behind: one live run holding its cancel
     // handle, and every dispatch permit taken by detached work.
     let ops = &config.remote_ops;
-    let live_cancel = ops.cancel.register("op_bind_test").await;
+    let live_cancel = ops
+        .cancel
+        .register("op_bind_test", OnShutdown::Cancel)
+        .await;
     ops.dispatching
         .lock()
         .await
@@ -437,13 +440,24 @@ async fn reconnect_keeps_running_ops_cancellable_and_the_dispatch_cap() {
 }
 
 /// #332: daemon shutdown cancels detached remote ops that outlived their
-/// session instead of leaving their process trees running.
+/// session instead of leaving their process trees running. A transfer
+/// session is not signalled: its signal is an authoritative Room cancel that
+/// would delete the durable `.part` a restart must resume from.
 #[tokio::test]
-async fn shutdown_cancels_every_registered_remote_op() {
+async fn shutdown_cancels_process_ops_but_abandons_transfer_sessions() {
     let dir = tempdir().unwrap();
     let device = DeviceId::parse("dev_shutdown").unwrap();
     let config = test_config(dir.path(), &device, "http://127.0.0.1:1");
-    let detached = config.remote_ops.cancel.register("op_detached").await;
+    let detached = config
+        .remote_ops
+        .cancel
+        .register("op_detached", OnShutdown::for_capability("command.run"))
+        .await;
+    let transfer = config
+        .remote_ops
+        .cancel
+        .register("op_transfer", OnShutdown::for_capability("transfer.start"))
+        .await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let transport = tokio::spawn(run(config, None, shutdown_rx, None));
     shutdown_tx.send(true).unwrap();
@@ -452,4 +466,26 @@ async fn shutdown_cancels_every_registered_remote_op() {
         .expect("run must stop on shutdown")
         .unwrap();
     assert!(*detached.borrow(), "shutdown must cancel detached ops");
+    assert!(
+        !*transfer.borrow(),
+        "shutdown must not turn a transfer restart into a Room cancel"
+    );
+}
+
+/// Containment keeps the daemon alive, so it must stop transfer sessions too.
+#[tokio::test]
+async fn containment_cancels_transfer_sessions() {
+    let registry = CancelRegistry::default();
+    let command = registry
+        .register("op_command", OnShutdown::for_capability("command.run"))
+        .await;
+    let transfer = registry
+        .register("op_transfer", OnShutdown::for_capability("transfer.start"))
+        .await;
+    registry.cancel_all().await;
+    assert!(*command.borrow());
+    assert!(
+        *transfer.borrow(),
+        "containment must cancel transfer sessions"
+    );
 }
