@@ -1,10 +1,18 @@
-//! Semantic theme: five color modes, rounded/ASCII glyphs, reduced motion.
+//! Semantic theme: five color modes, Unicode/ASCII glyphs, reduced motion.
 //!
 //! The environment is read exactly once at startup into [`UiEnv`]; rendering
 //! never consults `std::env`, which keeps every mode testable side by side.
+//!
+//! `TrueColor` and 256-color modes are *tonal*: the canvas, panels, and modals
+//! are painted as calm surfaces. The other modes are *flat*: they never paint
+//! a background and draw structure with rules and bars instead. Every color
+//! in the UI comes from here; `NoColor` styles carry attributes only.
 
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols::border;
+
+mod glyphs;
+
+pub use glyphs::{ascii_fold, Glyphs};
 
 /// Color depth or accessibility mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,7 +42,7 @@ impl ColorMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UiEnv {
     pub color: ColorMode,
-    /// `OWNMESH_ASCII=1`: ASCII borders and glyphs only.
+    /// `OWNMESH_ASCII=1`: ASCII glyphs only.
     pub ascii: bool,
     /// `OWNMESH_REDUCED_MOTION=1`: no spinner animation.
     pub reduced_motion: bool,
@@ -92,174 +100,228 @@ fn color_from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> ColorMode {
     }
 }
 
-/// Glyph set: Unicode with rounded borders, or plain ASCII.
-#[derive(Debug, Clone, Copy)]
-pub struct Glyphs {
-    pub border: border::Set<'static>,
-    pub dot: &'static str,
-    pub ellipsis: &'static str,
-    pub separator: &'static str,
-    pub pointer: &'static str,
-    pub spinner: &'static [&'static str],
-    pub still: &'static str,
-    pub up_down: &'static str,
-}
-
-const ASCII_BORDER: border::Set<'static> = border::Set {
-    top_left: "+",
-    top_right: "+",
-    bottom_left: "+",
-    bottom_right: "+",
-    vertical_left: "|",
-    vertical_right: "|",
-    horizontal_top: "-",
-    horizontal_bottom: "-",
-};
-
-impl Glyphs {
-    const UNICODE: Self = Self {
-        border: border::ROUNDED,
-        dot: "●",
-        ellipsis: "…",
-        separator: " · ",
-        pointer: "›",
-        spinner: &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
-        still: "…",
-        up_down: "↑↓",
-    };
-    const ASCII: Self = Self {
-        border: ASCII_BORDER,
-        dot: "*",
-        ellipsis: "~",
-        separator: " | ",
-        pointer: ">",
-        spinner: &["|", "/", "-", "\\"],
-        still: "*",
-        up_down: "j/k",
-    };
-}
-
 /// Semantic styles plus glyphs for one [`UiEnv`].
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub env: UiEnv,
-    pub glyphs: Glyphs,
+    pub glyphs: &'static Glyphs,
+    /// Whole-screen fill (tonal modes only).
+    pub canvas: Style,
+    /// Panels and the header/footer bars.
+    pub surface: Style,
+    /// Modals, tiles, chips, and the selected row.
+    pub elevated: Style,
     pub text: Style,
+    pub subtle: Style,
     pub muted: Style,
     pub title: Style,
     pub accent: Style,
     pub ok: Style,
     pub warn: Style,
     pub err: Style,
+    /// Hairlines and dividers.
+    pub rule: Style,
+    /// Patch for the selected row; span colors survive in tonal modes.
     pub selection: Style,
-    pub border: Style,
-    pub border_focus: Style,
+    /// The bar marking the selected row, drawn over `selection`.
+    pub selection_bar: Style,
     pub key: Style,
-    pub tab_active: Style,
+    /// Patch that dims everything behind a modal.
+    pub backdrop: Style,
+    /// Text-input cursor cell.
+    pub cursor: Style,
+    /// Text-input field.
+    pub field: Style,
+    /// Text drawn on a solid tone pill.
+    on_tone: Style,
 }
 
-/// Raw palette for one color mode: text, muted, accent, ok, warn, err, border.
-struct Palette([Color; 7]);
+/// Raw palette for one color mode.
+struct Palette {
+    canvas: Color,
+    surface: Color,
+    elevated: Color,
+    rule: Color,
+    highlight: Color,
+    text: Color,
+    subtle: Color,
+    muted: Color,
+    accent: Color,
+    ok: Color,
+    warn: Color,
+    err: Color,
+    shade: Color,
+    faint: Color,
+}
+
+const TRUE_COLOR: Palette = Palette {
+    canvas: Color::Rgb(14, 16, 21),
+    surface: Color::Rgb(21, 24, 33),
+    elevated: Color::Rgb(29, 34, 48),
+    rule: Color::Rgb(40, 46, 63),
+    highlight: Color::Rgb(39, 46, 66),
+    text: Color::Rgb(230, 234, 242),
+    subtle: Color::Rgb(160, 168, 189),
+    muted: Color::Rgb(104, 112, 134),
+    accent: Color::Rgb(122, 162, 247),
+    ok: Color::Rgb(158, 206, 106),
+    warn: Color::Rgb(224, 175, 104),
+    err: Color::Rgb(247, 118, 142),
+    shade: Color::Rgb(9, 10, 14),
+    faint: Color::Rgb(58, 64, 82),
+};
+
+const ANSI_256: Palette = Palette {
+    canvas: Color::Indexed(233),
+    surface: Color::Indexed(234),
+    elevated: Color::Indexed(235),
+    rule: Color::Indexed(238),
+    highlight: Color::Indexed(237),
+    text: Color::Indexed(254),
+    subtle: Color::Indexed(248),
+    muted: Color::Indexed(243),
+    accent: Color::Indexed(111),
+    ok: Color::Indexed(150),
+    warn: Color::Indexed(179),
+    err: Color::Indexed(204),
+    shade: Color::Indexed(232),
+    faint: Color::Indexed(239),
+};
 
 impl Theme {
     #[must_use]
     pub fn new(env: UiEnv) -> Self {
         let glyphs = if env.ascii {
-            Glyphs::ASCII
+            &Glyphs::ASCII
         } else {
-            Glyphs::UNICODE
+            &Glyphs::UNICODE
         };
-        let bold = Modifier::BOLD;
         match env.color {
-            ColorMode::NoColor => Self {
-                env,
-                glyphs,
-                text: Style::default(),
-                muted: Style::default().add_modifier(Modifier::DIM),
-                title: Style::default().add_modifier(bold),
-                accent: Style::default().add_modifier(Modifier::UNDERLINED),
-                ok: Style::default(),
-                warn: Style::default().add_modifier(bold),
-                err: Style::default().add_modifier(bold | Modifier::UNDERLINED),
-                selection: Style::default().add_modifier(Modifier::REVERSED),
-                border: Style::default(),
-                border_focus: Style::default().add_modifier(bold),
-                key: Style::default().add_modifier(bold),
-                tab_active: Style::default().add_modifier(Modifier::REVERSED | bold),
-            },
-            mode => Self::colored(env, glyphs, &Self::palette(mode)),
+            ColorMode::TrueColor => Self::tonal(env, glyphs, &TRUE_COLOR),
+            ColorMode::Ansi256 => Self::tonal(env, glyphs, &ANSI_256),
+            ColorMode::Ansi16 => Self::flat(env, glyphs, false),
+            ColorMode::HighContrast => Self::flat(env, glyphs, true),
+            ColorMode::NoColor => Self::attributes_only(env, glyphs),
         }
     }
 
-    fn palette(mode: ColorMode) -> Palette {
-        match mode {
-            ColorMode::TrueColor => Palette([
-                Color::Rgb(214, 214, 214),
-                Color::Rgb(128, 128, 128),
-                Color::Rgb(122, 162, 247),
-                Color::Rgb(126, 170, 136),
-                Color::Rgb(214, 176, 102),
-                Color::Rgb(214, 112, 112),
-                Color::Rgb(88, 88, 88),
-            ]),
-            ColorMode::Ansi256 => Palette([
-                Color::Indexed(252),
-                Color::Indexed(244),
-                Color::Indexed(111),
-                Color::Indexed(108),
-                Color::Indexed(179),
-                Color::Indexed(167),
-                Color::Indexed(240),
-            ]),
-            ColorMode::HighContrast => Palette([
-                Color::White,
-                Color::Gray,
-                Color::LightCyan,
-                Color::LightGreen,
-                Color::LightYellow,
-                Color::LightRed,
-                Color::White,
-            ]),
-            ColorMode::Ansi16 | ColorMode::NoColor => Palette([
-                Color::Reset,
-                Color::DarkGray,
-                Color::Cyan,
-                Color::Green,
-                Color::Yellow,
-                Color::Red,
-                Color::DarkGray,
-            ]),
+    /// True when surfaces are painted; flat modes draw rules instead.
+    #[must_use]
+    pub fn is_tonal(&self) -> bool {
+        matches!(self.env.color, ColorMode::TrueColor | ColorMode::Ansi256)
+    }
+
+    /// A solid pill in `tone` for urgent badges.
+    #[must_use]
+    pub fn solid(&self, tone: Style) -> Style {
+        match (tone.fg, self.env.color) {
+            (Some(color), ColorMode::TrueColor | ColorMode::Ansi256) => {
+                self.on_tone.bg(color).add_modifier(Modifier::BOLD)
+            }
+            _ => tone.add_modifier(Modifier::REVERSED | Modifier::BOLD),
         }
     }
 
-    fn colored(env: UiEnv, glyphs: Glyphs, palette: &Palette) -> Self {
-        let [text, muted, accent, ok, warn, err, border] = palette.0;
-        let strong = if env.color == ColorMode::HighContrast {
-            Modifier::BOLD
-        } else {
-            Modifier::empty()
-        };
+    fn tonal(env: UiEnv, glyphs: &'static Glyphs, p: &Palette) -> Self {
+        let fg = |color| Style::default().fg(color);
         Self {
             env,
             glyphs,
-            text: Style::default().fg(text),
-            muted: Style::default().fg(muted),
-            title: Style::default().fg(text).add_modifier(Modifier::BOLD),
-            accent: Style::default().fg(accent).add_modifier(strong),
-            ok: Style::default().fg(ok).add_modifier(strong),
-            warn: Style::default().fg(warn).add_modifier(strong),
-            err: Style::default().fg(err).add_modifier(Modifier::BOLD),
+            canvas: Style::default().bg(p.canvas).fg(p.text),
+            surface: Style::default().bg(p.surface),
+            elevated: Style::default().bg(p.elevated),
+            text: fg(p.text),
+            subtle: fg(p.subtle),
+            muted: fg(p.muted),
+            title: fg(p.text).add_modifier(Modifier::BOLD),
+            accent: fg(p.accent),
+            ok: fg(p.ok),
+            warn: fg(p.warn),
+            err: fg(p.err),
+            rule: fg(p.rule),
             selection: Style::default()
-                .fg(Color::Black)
-                .bg(accent)
+                .bg(p.highlight)
                 .add_modifier(Modifier::BOLD),
-            border: Style::default().fg(border),
-            border_focus: Style::default().fg(accent),
-            key: Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            tab_active: Style::default()
-                .fg(Color::Black)
-                .bg(accent)
-                .add_modifier(Modifier::BOLD),
+            selection_bar: fg(p.accent),
+            key: fg(p.text).add_modifier(Modifier::BOLD),
+            backdrop: Style::default().fg(p.faint).bg(p.shade),
+            cursor: Style::default().bg(p.accent).fg(p.canvas),
+            field: Style::default().bg(p.surface),
+            on_tone: fg(p.canvas),
+        }
+    }
+
+    fn flat(env: UiEnv, glyphs: &'static Glyphs, high: bool) -> Self {
+        let fg = |color| Style::default().fg(color);
+        let bold = Modifier::BOLD;
+        let (text, subtle, muted, accent) = if high {
+            (Color::White, Color::White, Color::Gray, Color::LightCyan)
+        } else {
+            (Color::Reset, Color::Reset, Color::DarkGray, Color::Cyan)
+        };
+        let [ok, warn, err] = if high {
+            [Color::LightGreen, Color::LightYellow, Color::LightRed]
+        } else {
+            [Color::Green, Color::Yellow, Color::Red]
+        };
+        let strong = if high { bold } else { Modifier::empty() };
+        Self {
+            env,
+            glyphs,
+            canvas: Style::default(),
+            surface: Style::default(),
+            elevated: Style::default(),
+            text: fg(text),
+            subtle: fg(subtle),
+            muted: fg(muted),
+            title: fg(text).add_modifier(bold),
+            accent: fg(accent).add_modifier(strong),
+            ok: fg(ok).add_modifier(strong),
+            warn: fg(warn).add_modifier(strong),
+            err: fg(err).add_modifier(bold),
+            rule: fg(if high { Color::Gray } else { Color::DarkGray }),
+            selection: if high {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(accent)
+                    .add_modifier(bold)
+            } else {
+                fg(accent).add_modifier(bold)
+            },
+            selection_bar: fg(if high { Color::Black } else { accent }),
+            key: fg(text).add_modifier(bold),
+            backdrop: fg(Color::DarkGray),
+            cursor: Style::default().add_modifier(Modifier::REVERSED),
+            field: Style::default().add_modifier(Modifier::UNDERLINED),
+            on_tone: Style::default(),
+        }
+    }
+
+    fn attributes_only(env: UiEnv, glyphs: &'static Glyphs) -> Self {
+        let plain = Style::default();
+        let bold = Modifier::BOLD;
+        Self {
+            env,
+            glyphs,
+            canvas: plain,
+            surface: plain,
+            elevated: plain,
+            text: plain,
+            subtle: plain,
+            muted: plain.add_modifier(Modifier::DIM),
+            title: plain.add_modifier(bold),
+            accent: plain.add_modifier(bold),
+            ok: plain,
+            warn: plain.add_modifier(bold),
+            err: plain.add_modifier(bold | Modifier::UNDERLINED),
+            rule: plain.add_modifier(Modifier::DIM),
+            selection: plain.add_modifier(Modifier::REVERSED | bold),
+            selection_bar: plain.add_modifier(bold),
+            key: plain.add_modifier(bold),
+            backdrop: plain.add_modifier(Modifier::DIM),
+            cursor: plain.add_modifier(Modifier::REVERSED),
+            field: plain.add_modifier(Modifier::UNDERLINED),
+            on_tone: plain,
         }
     }
 }
@@ -299,9 +361,9 @@ mod tests {
         let e = env(&[("OWNMESH_ASCII", "1"), ("OWNMESH_REDUCED_MOTION", "yes")]);
         assert!(e.ascii && e.reduced_motion);
         let theme = Theme::new(e);
-        assert_eq!(theme.glyphs.border.top_left, "+");
+        assert_eq!(theme.glyphs.bar, "|");
         assert!(theme.glyphs.spinner.iter().all(|f| f.is_ascii()));
-        assert!(!Theme::new(UiEnv::default()).glyphs.dot.is_ascii());
+        assert!(!Theme::new(UiEnv::default()).glyphs.online.is_ascii());
     }
 
     #[test]
@@ -312,6 +374,11 @@ mod tests {
                 ..UiEnv::default()
             });
             assert_ne!(theme.selection, theme.text, "{color:?}");
+            assert_eq!(
+                theme.is_tonal(),
+                theme.canvas.bg.is_some(),
+                "only tonal modes paint the canvas: {color:?}"
+            );
         }
     }
 
@@ -322,12 +389,25 @@ mod tests {
             ..UiEnv::default()
         });
         for style in [
+            theme.canvas,
+            theme.surface,
+            theme.elevated,
             theme.text,
+            theme.subtle,
+            theme.muted,
+            theme.title,
             theme.accent,
             theme.ok,
             theme.warn,
             theme.err,
+            theme.rule,
             theme.selection,
+            theme.selection_bar,
+            theme.key,
+            theme.backdrop,
+            theme.cursor,
+            theme.field,
+            theme.solid(theme.warn),
         ] {
             assert_eq!(style.fg, None);
             assert_eq!(style.bg, None);

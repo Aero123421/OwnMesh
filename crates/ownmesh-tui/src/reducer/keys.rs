@@ -146,8 +146,6 @@ pub(super) fn run_overview_action(
         OverviewAction::Approvals => switch_view(state, View::Approvals, fx),
         OverviewAction::Connector => state.overlay = Some(Overlay::Connector),
         OverviewAction::Reauthenticate => fx.push(Effect::Suspend(SuspendJob::Reauthenticate)),
-        OverviewAction::Devices => switch_view(state, View::Devices, fx),
-        OverviewAction::Workspaces => switch_view(state, View::Workspaces, fx),
         OverviewAction::Diagnostics => switch_view(state, View::Diagnostics, fx),
     }
 }

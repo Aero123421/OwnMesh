@@ -1,7 +1,6 @@
-//! Per-row rendering: one-line summaries for the master list, field lists
-//! for the detail pane. Every value shown here is already a `SafeText`.
+//! Per-row rendering: one-line summaries for the master list, blocks for
+//! the detail pane. Every value shown here is already a `SafeText`.
 
-use super::chrome::field_line;
 use crate::i18n::{t, Lang, Msg};
 use crate::model::{
     human_bytes, utc_timestamp, ApprovalRow, ApprovalStatus, CheckLevel, CheckRow, DeviceRow,
@@ -9,11 +8,9 @@ use crate::model::{
 };
 use crate::sanitize::SafeText;
 use crate::theme::Theme;
-use crate::widgets::{Badge, Tone};
+use crate::widgets::{Badge, Block, Tone};
+use crate::width::{display_width, pad_to_width};
 use ratatui::text::{Line, Span};
-
-/// Label column width in detail panes.
-const LABEL_COLS: usize = 14;
 
 /// Rendering context shared by all rows.
 pub(super) struct Ctx<'a> {
@@ -23,8 +20,11 @@ pub(super) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn field(&self, msg: Msg, value: &str) -> Line<'static> {
-        field_line(self.theme, t(self.lang, msg), value, LABEL_COLS)
+    fn field(&self, msg: Msg, value: &str) -> Block {
+        Block::Field(
+            t(self.lang, msg).to_owned(),
+            Line::styled(value.to_owned(), self.theme.text),
+        )
     }
 
     fn opt(&self, value: Option<&SafeText>) -> String {
@@ -33,16 +33,45 @@ impl Ctx<'_> {
             |v| v.as_str().to_owned(),
         )
     }
+
+    fn none(&self) -> String {
+        t(self.lang, Msg::ValueNone).to_owned()
+    }
+
+    /// `label` padded to the widest of `labels`, so badges line up.
+    fn badge(&self, label: &str, labels: &[Msg], tone: Tone) -> Span<'static> {
+        let cols = labels
+            .iter()
+            .map(|msg| display_width(t(self.lang, *msg)))
+            .max()
+            .unwrap_or(0);
+        let label = pad_to_width(label, cols.max(display_width(label)), "");
+        Badge::new(&label, tone).span(self.theme)
+    }
+
+    fn quiet(&self, text: &str) -> Span<'static> {
+        Span::styled(
+            format!("{}{text}", self.theme.glyphs.separator),
+            self.theme.muted,
+        )
+    }
 }
 
 pub(super) trait RowView {
     fn summary(&self, ctx: &Ctx<'_>) -> Line<'static>;
-    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>>;
+    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block>;
 }
 
 fn time(ctx: &Ctx<'_>, secs: Option<i64>) -> String {
-    secs.map_or_else(|| t(ctx.lang, Msg::ValueNone).to_owned(), utc_timestamp)
+    secs.map_or_else(|| ctx.none(), utc_timestamp)
 }
+
+const APPROVAL_STATES: [Msg; 4] = [
+    Msg::StatusPending,
+    Msg::StatusApproved,
+    Msg::StatusDenied,
+    Msg::StatusExpired,
+];
 
 fn approval_badge(ctx: &Ctx<'_>, row: &ApprovalRow) -> Span<'static> {
     let (label, tone) = match row.status {
@@ -52,24 +81,22 @@ fn approval_badge(ctx: &Ctx<'_>, row: &ApprovalRow) -> Span<'static> {
         ApprovalStatus::Expired => (t(ctx.lang, Msg::StatusExpired), Tone::Muted),
         ApprovalStatus::Other => (row.state.as_str(), Tone::Muted),
     };
-    Badge::new(label, tone).span(ctx.theme)
+    ctx.badge(label, &APPROVAL_STATES, tone)
 }
 
 impl RowView for ApprovalRow {
     fn summary(&self, ctx: &Ctx<'_>) -> Line<'static> {
         Line::from(vec![
             approval_badge(ctx, self),
-            Span::styled(format!(" {}", self.capability), ctx.theme.text),
-            Span::styled(
-                format!("{}{}", ctx.theme.glyphs.separator, self.id),
-                ctx.theme.muted,
-            ),
+            Span::styled(format!("  {}", self.capability), ctx.theme.text),
+            ctx.quiet(self.id.as_str()),
         ])
     }
 
-    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
-        let mut lines = vec![
-            Line::from(approval_badge(ctx, self)),
+    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
+        let mut blocks = vec![
+            Block::Text(Line::from(approval_badge(ctx, self))),
+            Block::Gap,
             ctx.field(Msg::FieldId, self.id.as_str()),
             ctx.field(Msg::FieldCapability, self.capability.as_str()),
             ctx.field(Msg::FieldState, self.state.as_str()),
@@ -81,12 +108,12 @@ impl RowView for ApprovalRow {
             ctx.field(Msg::FieldRule, &ctx.opt(self.rule.as_ref())),
         ];
         if self.exact_id.is_none() {
-            lines.push(Line::styled(
-                t(ctx.lang, Msg::ApprovalsIdUnsafe),
-                ctx.theme.err,
-            ));
+            blocks.extend([
+                Block::Gap,
+                Block::Note(Tone::Err, t(ctx.lang, Msg::ApprovalsIdUnsafe).to_owned()),
+            ]);
         }
-        lines
+        blocks
     }
 }
 
@@ -102,22 +129,19 @@ impl RowView for DeviceRow {
                 if online { Tone::Ok } else { Tone::Muted },
             )
             .span(ctx.theme),
-            Span::styled(format!(" {}", ctx.opt(self.name.as_ref())), ctx.theme.text),
-            Span::styled(
-                format!("{}{}", ctx.theme.glyphs.separator, self.id),
-                ctx.theme.muted,
-            ),
+            Span::styled(format!("  {}", ctx.opt(self.name.as_ref())), ctx.theme.text),
+            ctx.quiet(self.id.as_str()),
         ];
         if ctx.local_device == Some(self.id.as_str()) {
             spans.push(Span::styled(
-                format!("  ({})", t(ctx.lang, Msg::DevicesThisDevice)),
+                format!("  {}", t(ctx.lang, Msg::DevicesThisDevice)),
                 ctx.theme.accent,
             ));
         }
         Line::from(spans)
     }
 
-    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
         vec![
             ctx.field(Msg::FieldId, self.id.as_str()),
             ctx.field(Msg::FieldName, &ctx.opt(self.name.as_ref())),
@@ -138,14 +162,11 @@ impl RowView for WorkspaceRow {
             .unwrap_or(&self.id);
         Line::from(vec![
             Span::styled(name.as_str().to_owned(), ctx.theme.text),
-            Span::styled(
-                format!("{}{}", ctx.theme.glyphs.separator, self.root),
-                ctx.theme.muted,
-            ),
+            ctx.quiet(self.root.as_str()),
         ])
     }
 
-    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
         vec![
             ctx.field(Msg::FieldId, self.id.as_str()),
             ctx.field(Msg::FieldLabel, &ctx.opt(self.label.as_ref())),
@@ -154,7 +175,7 @@ impl RowView for WorkspaceRow {
                 Msg::FieldGeneration,
                 &self
                     .generation
-                    .map_or_else(|| t(ctx.lang, Msg::ValueNone).to_owned(), |g| g.to_string()),
+                    .map_or_else(|| ctx.none(), |g| g.to_string()),
             ),
         ]
     }
@@ -174,16 +195,13 @@ impl RowView for SessionRow {
                 if running { Tone::Ok } else { Tone::Muted },
             )
             .span(ctx.theme),
-            Span::styled(format!(" {title}"), ctx.theme.text),
-            Span::styled(
-                format!("{}{}", ctx.theme.glyphs.separator, self.kind),
-                ctx.theme.muted,
-            ),
+            Span::styled(format!("  {title}"), ctx.theme.text),
+            ctx.quiet(self.kind.as_str()),
         ])
     }
 
-    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
-        let none = || t(ctx.lang, Msg::ValueNone).to_owned();
+    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
+        let times = ctx.theme.glyphs.times;
         vec![
             ctx.field(Msg::FieldId, self.id.as_str()),
             ctx.field(Msg::FieldTitle, &ctx.opt(Some(&self.title))),
@@ -193,76 +211,117 @@ impl RowView for SessionRow {
                 Msg::FieldSize,
                 &self
                     .size
-                    .map_or_else(none, |(cols, rows)| format!("{cols}×{rows}")),
+                    .map_or_else(|| ctx.none(), |(cols, rows)| format!("{cols}{times}{rows}")),
             ),
             ctx.field(Msg::FieldDirectory, &ctx.opt(self.cwd.as_ref())),
             ctx.field(Msg::FieldWorkspace, &ctx.opt(self.workspace.as_ref())),
             ctx.field(
                 Msg::FieldPid,
-                &self.host_pid.map_or_else(none, |p| p.to_string()),
+                &self.host_pid.map_or_else(|| ctx.none(), |p| p.to_string()),
             ),
         ]
     }
+}
+
+/// Whole percent received, when the size is known.
+fn percent(row: &TransferRow) -> Option<u64> {
+    row.size_bytes
+        .filter(|size| *size > 0)
+        .map(|size| row.received.min(size).saturating_mul(100) / size)
 }
 
 impl RowView for TransferRow {
     fn summary(&self, ctx: &Ctx<'_>) -> Line<'static> {
         let state = ctx.opt(self.state.as_ref());
-        let size = self.size_bytes.map(human_bytes).unwrap_or_default();
-        Line::from(vec![
+        let mut spans = vec![
             Badge::new(&state, Tone::Muted).span(ctx.theme),
-            Span::styled(format!(" {}", self.plan_id), ctx.theme.text),
-            Span::styled(
-                format!("{}{size}", ctx.theme.glyphs.separator),
-                ctx.theme.muted,
-            ),
-        ])
+            Span::styled(format!("  {}", self.plan_id), ctx.theme.text),
+        ];
+        if let Some(size) = self.size_bytes {
+            spans.push(ctx.quiet(&human_bytes(size)));
+        }
+        if let Some(percent) = percent(self) {
+            spans.push(ctx.quiet(&format!("{percent}%")));
+        }
+        Line::from(spans)
     }
 
-    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
-        let none = || t(ctx.lang, Msg::ValueNone).to_owned();
-        vec![
+    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
+        let state = ctx.opt(self.state.as_ref());
+        let mut blocks = vec![
+            Block::Text(Line::from(Badge::new(&state, Tone::Muted).span(ctx.theme))),
+            Block::Gap,
+        ];
+        if let (Some(size), Some(percent)) = (self.size_bytes, percent(self)) {
+            let caption = format!(
+                "{percent}%  {} / {}",
+                human_bytes(self.received.min(size)),
+                human_bytes(size)
+            );
+            blocks.extend([
+                Block::Meter {
+                    done: self.received,
+                    total: size,
+                    caption: Some(caption),
+                },
+                Block::Gap,
+            ]);
+        }
+        blocks.extend([
             ctx.field(Msg::FieldId, self.plan_id.as_str()),
-            ctx.field(Msg::FieldState, &ctx.opt(self.state.as_ref())),
             ctx.field(Msg::FieldSource, self.source.as_str()),
             ctx.field(Msg::FieldDestination, self.destination.as_str()),
             ctx.field(
                 Msg::FieldBytes,
-                &self.size_bytes.map_or_else(none, human_bytes),
+                &self.size_bytes.map_or_else(|| ctx.none(), human_bytes),
             ),
             ctx.field(Msg::FieldReceived, &human_bytes(self.received)),
             ctx.field(Msg::FieldDigest, &ctx.opt(self.sha256.as_ref())),
-        ]
+        ]);
+        blocks
     }
 }
 
-pub(super) fn check_badge(ctx: &Ctx<'_>, level: CheckLevel) -> Span<'static> {
-    let (msg, tone) = match level {
-        CheckLevel::Pass => (Msg::CheckPass, Tone::Ok),
-        CheckLevel::Warn => (Msg::CheckWarn, Tone::Warn),
-        CheckLevel::Fail => (Msg::CheckFail, Tone::Err),
+const CHECK_LEVELS: [Msg; 3] = [Msg::CheckPass, Msg::CheckWarn, Msg::CheckFail];
+
+pub(super) fn check_tone(level: CheckLevel) -> Tone {
+    match level {
+        CheckLevel::Pass => Tone::Ok,
+        CheckLevel::Warn => Tone::Warn,
+        CheckLevel::Fail => Tone::Err,
+    }
+}
+
+fn check_badge(ctx: &Ctx<'_>, level: CheckLevel) -> Span<'static> {
+    let msg = match level {
+        CheckLevel::Pass => Msg::CheckPass,
+        CheckLevel::Warn => Msg::CheckWarn,
+        CheckLevel::Fail => Msg::CheckFail,
     };
-    Badge::new(t(ctx.lang, msg), tone).span(ctx.theme)
+    ctx.badge(t(ctx.lang, msg), &CHECK_LEVELS, check_tone(level))
 }
 
 impl RowView for CheckRow {
     fn summary(&self, ctx: &Ctx<'_>) -> Line<'static> {
         Line::from(vec![
             check_badge(ctx, self.level),
-            Span::styled(format!(" {}", self.id), ctx.theme.text),
-            Span::styled(
-                format!("{}{}", ctx.theme.glyphs.separator, self.message),
-                ctx.theme.muted,
-            ),
+            Span::styled(format!("  {}", self.id), ctx.theme.text),
+            ctx.quiet(self.message.as_str()),
         ])
     }
 
-    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
-        vec![
-            Line::from(check_badge(ctx, self.level)),
+    fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
+        let mut blocks = vec![
+            Block::Text(Line::from(check_badge(ctx, self.level))),
+            Block::Gap,
+            Block::Text(Line::styled(self.message.to_string(), ctx.theme.title)),
+            Block::Gap,
             ctx.field(Msg::FieldId, self.id.as_str()),
-            Line::styled(self.message.as_str().to_owned(), ctx.theme.text),
-            ctx.field(Msg::FieldDetail, &ctx.opt(self.detail.as_ref())),
-        ]
+        ];
+        match self.detail.as_ref().filter(|d| !d.is_empty()) {
+            Some(detail) => blocks.extend([Block::Gap, Block::Inset(detail.to_string())]),
+            None => blocks.push(ctx.field(Msg::FieldDetail, &ctx.none())),
+        }
+        blocks
     }
 }

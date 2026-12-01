@@ -1,19 +1,24 @@
 //! Reusable, theme-aware building blocks.
 //!
 //! Every widget measures text with [`crate::width`] and cuts with the theme's
-//! ellipsis, so nothing ever writes past its area.
+//! ellipsis, so nothing ever writes past its area. Colors come only from the
+//! [`Theme`]; widgets never construct one.
 
 mod bars;
+mod doc;
+mod modal;
 mod panes;
 
-pub use bars::{KeyHintBar, StatusBar, Toast};
-pub use panes::{centered, ActionCard, ConfirmModal, Modal, PaneLayout, SplitPane};
+pub use bars::{KeyHintBar, StatusBar};
+pub use doc::{layout, render_rows, window, Block};
+pub use modal::Modal;
+pub use panes::{centered, column, divider, PaneLayout, Panel};
 
 use crate::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-/// Semantic tone shared by badges and toasts.
+/// Semantic tone shared by badges, marks, headlines, and notices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Ok,
@@ -32,9 +37,21 @@ impl Tone {
             Self::Muted => theme.muted,
         }
     }
+
+    /// Checklist mark: done, attention, failed, or not yet known.
+    #[must_use]
+    pub fn mark(self, theme: &Theme) -> &'static str {
+        match self {
+            Self::Ok => theme.glyphs.done,
+            Self::Warn => theme.glyphs.attention,
+            Self::Err => theme.glyphs.failed,
+            Self::Muted => theme.glyphs.pending,
+        }
+    }
 }
 
-/// Compact status label such as ` PENDING `, drawn reversed in its tone.
+/// Compact status label: a quiet chip on tonal surfaces, bold tone text in
+/// flat modes, `[LABEL]` in ASCII mode.
 #[derive(Debug, Clone, Copy)]
 pub struct Badge<'a> {
     pub label: &'a str,
@@ -47,18 +64,16 @@ impl<'a> Badge<'a> {
         Self { label, tone }
     }
 
-    /// The badge as one styled span (`[LABEL]` in ASCII mode).
     #[must_use]
     pub fn span(self, theme: &Theme) -> Span<'static> {
+        let style = self.tone.style(theme).add_modifier(Modifier::BOLD);
         if theme.env.ascii {
-            return Span::styled(format!("[{}]", self.label), self.tone.style(theme));
+            Span::styled(format!("[{}]", self.label), style)
+        } else if theme.is_tonal() {
+            Span::styled(format!(" {} ", self.label), style.patch(theme.elevated))
+        } else {
+            Span::styled(self.label.to_owned(), style)
         }
-        Span::styled(
-            format!(" {} ", self.label),
-            self.tone
-                .style(theme)
-                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        )
     }
 }
 
@@ -83,7 +98,7 @@ impl Spinner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::UiEnv;
+    use crate::theme::{ColorMode, UiEnv};
 
     #[test]
     fn spinner_is_still_under_reduced_motion() {
@@ -102,11 +117,18 @@ mod tests {
     }
 
     #[test]
-    fn ascii_badges_use_brackets() {
-        let theme = Theme::new(UiEnv {
+    fn badges_are_chips_when_tonal_and_plain_otherwise() {
+        let ascii = Theme::new(UiEnv {
             ascii: true,
             ..UiEnv::default()
         });
-        assert_eq!(Badge::new("OK", Tone::Ok).span(&theme).content, "[OK]");
+        assert_eq!(Badge::new("OK", Tone::Ok).span(&ascii).content, "[OK]");
+        let tonal = Theme::new(UiEnv::default());
+        assert_eq!(Badge::new("OK", Tone::Ok).span(&tonal).content, " OK ");
+        let flat = Theme::new(UiEnv {
+            color: ColorMode::Ansi16,
+            ..UiEnv::default()
+        });
+        assert_eq!(Badge::new("OK", Tone::Ok).span(&flat).content, "OK");
     }
 }

@@ -123,7 +123,7 @@ pub struct Toast {
 /// Ticks a toast stays visible (`runtime::TICK` each).
 pub const TOAST_TICKS: u16 = 40;
 
-/// Overview action cards.
+/// Overview quick actions. Views with a numbered tab are not repeated here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewAction {
     Setup,
@@ -131,8 +131,6 @@ pub enum OverviewAction {
     Approvals,
     Connector,
     Reauthenticate,
-    Devices,
-    Workspaces,
     Diagnostics,
 }
 
@@ -358,10 +356,10 @@ impl AppState {
         })
     }
 
-    /// Actions offered on the Overview, most urgent first.
+    /// Actions offered on the Overview, most urgent first; never empty.
     #[must_use]
     pub fn overview_actions(&self) -> Vec<OverviewAction> {
-        let mut actions = Vec::with_capacity(8);
+        let mut actions = Vec::with_capacity(6);
         let link = self.agent_link();
         if let Some(local) = self.snapshot() {
             if self.needs_onboarding() == Some(true) {
@@ -375,7 +373,12 @@ impl AppState {
                 actions.push(OverviewAction::Connector);
             }
             if self.pending_count().is_some_and(|n| n > 0) {
-                actions.insert(usize::from(!actions.is_empty()), OverviewAction::Approvals);
+                // Waiting requests come right after a needed setup or repair.
+                let after_fix = matches!(
+                    actions.first(),
+                    Some(OverviewAction::Setup | OverviewAction::RepairAgent)
+                );
+                actions.insert(usize::from(after_fix), OverviewAction::Approvals);
             }
             // Session metadata cannot prove an OS-keychain item is still
             // readable, so a recorded login always keeps a recovery path.
@@ -383,11 +386,7 @@ impl AppState {
                 actions.push(OverviewAction::Reauthenticate);
             }
         }
-        actions.extend([
-            OverviewAction::Devices,
-            OverviewAction::Workspaces,
-            OverviewAction::Diagnostics,
-        ]);
+        actions.push(OverviewAction::Diagnostics);
         actions
     }
 

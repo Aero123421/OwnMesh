@@ -41,7 +41,8 @@ Diagnostics, Settings, Passkeys.
 
 From 108 columns, list views show master (42 %) and detail (58 %) side by
 side. Between 80 and 107 columns there is one pane: `Enter` opens the
-detail, `Esc` goes back.
+detail, `Esc` goes back. Past 144 columns the content stays 144 columns
+wide and is centered.
 
 ## Keys
 
@@ -76,8 +77,12 @@ detail, `Esc` goes back.
 |----------|--------|
 | `NO_COLOR` (non-empty) | Attributes only, no colors |
 | `OWNMESH_COLOR` | `truecolor`, `256`, `16`, `none`, or `high` (high contrast) |
-| `OWNMESH_ASCII=1` | ASCII borders and glyphs |
+| `OWNMESH_ASCII=1` | ASCII glyphs only; symbols in copy and remote text are folded to ASCII |
 | `OWNMESH_REDUCED_MOTION=1` | No spinner animation |
+
+Truecolor and 256-color terminals get painted surfaces (canvas, panels,
+dialogs). 16-color, high-contrast, and `NO_COLOR` modes paint no
+background and use rules and bars for structure instead.
 
 While the UI is open, logs go to `$OWNMESH_RUNTIME_DIR/tui.log` (mode 0600),
 never to the terminal.
@@ -90,7 +95,8 @@ cargo test -p ownmesh-tui
 
 - Reducer transitions, including stale drops, error fallback, and `Esc` cancel.
 - `TestBackend` renders at 80×24 and 120×40 in all four locales, plus ASCII
-  and `NO_COLOR`.
+  and `NO_COLOR` over every view and overlay, and boundary and wide sizes up
+  to 200×50.
 - Injection tests: ANSI, OSC 8/52, C1, bidi, zero-width, and TAG payloads
   never reach a cell.
 - PTY smoke tests: `Ctrl+C`, signals, resize, and the non-TTY refusal.

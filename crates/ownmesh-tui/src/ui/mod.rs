@@ -1,7 +1,8 @@
 //! Rendering: `draw(frame, &AppState)` is a pure function of state.
 //!
-//! Layout: 1-line header, 1-line tab bar, full-width body, 1-line key-hint
-//! bar. Bodies switch between two panes (>= 108 columns) and one pane with
+//! Layout: a 1-line header bar, a 1-line tab strip, the body, and a 1-line
+//! key-hint bar. Content sits in a centered column at most 144 columns wide.
+//! Bodies switch between two panes (>= 108 columns) and one pane with
 //! Enter / Esc drill-down (80-107 columns).
 
 mod chrome;
@@ -14,7 +15,9 @@ mod wizard;
 
 use crate::i18n::{t, Msg};
 use crate::state::{AppState, View};
-use crate::widgets::centered;
+use crate::theme::ascii_fold;
+use crate::widgets::{centered, column};
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
@@ -27,22 +30,38 @@ pub const MIN_ROWS: u16 = 24;
 /// Draw one full frame.
 pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
     let area = frame.area();
+    frame.buffer_mut().set_style(area, state.theme.canvas);
     if area.width < MIN_COLS || area.height < MIN_ROWS {
         draw_too_small(frame, state, area);
-        return;
+    } else {
+        let [header, tabs, body, hints] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        chrome::header(frame, state, header);
+        chrome::tabs(frame, state, tabs);
+        draw_body(frame, state, body_area(body));
+        chrome::hints(frame, state, hints);
+        overlays::draw(frame, state);
     }
-    let [header, tabs, body, hints] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    chrome::header(frame, state, header);
-    chrome::tabs(frame, state, tabs);
-    draw_body(frame, state, body);
-    chrome::hints(frame, state, hints);
-    overlays::draw(frame, state);
+    if state.theme.env.ascii {
+        fold_to_ascii(frame.buffer_mut());
+    }
+}
+
+/// The body inside the centered column, one row and column clear of the
+/// chrome and the screen edges.
+fn body_area(body: Rect) -> Rect {
+    let column = column(body);
+    Rect {
+        x: column.x + 1,
+        y: column.y + 1,
+        width: column.width.saturating_sub(2),
+        height: column.height.saturating_sub(2),
+    }
 }
 
 fn draw_body(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
@@ -60,6 +79,19 @@ fn draw_body(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     }
 }
 
+/// ASCII mode promises no Unicode symbol in any cell, whatever its source:
+/// glyphs are ASCII already, and catalog copy or remote text is folded here.
+fn fold_to_ascii(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        let mut chars = cell.symbol().chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if let Some(folded) = ascii_fold(ch) {
+                cell.set_char(folded);
+            }
+        }
+    }
+}
+
 fn draw_too_small(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     let text = t(state.lang, Msg::TooSmall)
         .replace("{w}", &area.width.to_string())
@@ -71,10 +103,12 @@ fn draw_too_small(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
             state.theme.muted,
         ),
     ];
-    let rect = centered(area, area.width, 4);
+    let rect = centered(area, area.width.saturating_sub(4), 4);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), rect);
 }
 
+#[cfg(test)]
+mod design_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]

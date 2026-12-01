@@ -1,16 +1,15 @@
-//! Overview: readiness checklist, action cards, and known counts.
+//! Overview: a status headline, the readiness checklist, quick actions, and
+//! (from 108 columns) known counts plus the Agent's own status.
 
-use super::chrome::field_line;
 use crate::i18n::{t, Msg};
 use crate::model::human_duration;
 use crate::state::{AgentLink, AppState, FaultKind, OverviewAction};
-use crate::widgets::{ActionCard, Badge, PaneLayout, SplitPane, Tone};
-use ratatui::layout::{Constraint, Layout, Rect};
+use crate::widgets::{divider, render_rows, window, Block, PaneLayout, Panel, Spinner, Tone};
+use crate::width::{display_width, pad_to_width};
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
-
-const LABEL_COLS: usize = 14;
 
 pub(super) fn action_copy(action: OverviewAction) -> (Msg, Msg) {
     match action {
@@ -19,10 +18,16 @@ pub(super) fn action_copy(action: OverviewAction) -> (Msg, Msg) {
         OverviewAction::Approvals => (Msg::ActApprovals, Msg::ActApprovalsDesc),
         OverviewAction::Connector => (Msg::ActConnector, Msg::ActConnectorDesc),
         OverviewAction::Reauthenticate => (Msg::ActReauth, Msg::ActReauthDesc),
-        OverviewAction::Devices => (Msg::ActDevices, Msg::ActDevicesDesc),
-        OverviewAction::Workspaces => (Msg::ActWorkspaces, Msg::ActWorkspacesDesc),
         OverviewAction::Diagnostics => (Msg::ActDiagnostics, Msg::ActDiagnosticsDesc),
     }
+}
+
+/// The next step the user most likely needs; drawn in the accent color.
+fn is_next_step(action: OverviewAction) -> bool {
+    matches!(
+        action,
+        OverviewAction::Setup | OverviewAction::RepairAgent | OverviewAction::Approvals
+    )
 }
 
 fn heading(state: &AppState) -> (Msg, Tone) {
@@ -41,41 +46,13 @@ fn heading(state: &AppState) -> (Msg, Tone) {
     }
 }
 
-/// One checklist row: `[ok]`-style badge, label, value.
-fn check(state: &AppState, label: Msg, value: Msg, tone: Tone) -> Line<'static> {
-    let theme = &state.theme;
-    let mark = match tone {
-        Tone::Ok => "ok",
-        Tone::Muted => "..",
-        Tone::Warn | Tone::Err => "!!",
-    };
-    let mut line = field_line(
-        theme,
-        t(state.lang, label),
-        t(state.lang, value),
-        LABEL_COLS,
-    );
-    line.spans
-        .insert(0, Span::styled(format!("[{mark}] "), tone.style(theme)));
-    if let Some(span) = line.spans.last_mut() {
-        span.style = tone.style(theme);
-    }
-    line
-}
-
-fn checklist(state: &AppState) -> Vec<Line<'static>> {
+/// `(label, value, tone)` per readiness row, or why local state is unknown.
+fn checklist(state: &AppState) -> Result<[(Msg, Msg, Tone); 4], Option<String>> {
     let Some(local) = state.snapshot() else {
-        // The heading already says "checking" or "unreadable"; show why.
-        return state
+        return Err(state
             .local
             .fault()
-            .map(|fault| {
-                vec![Line::styled(
-                    fault.detail.as_str().to_owned(),
-                    state.theme.err,
-                )]
-            })
-            .unwrap_or_default();
+            .map(|fault| fault.detail.as_str().to_owned()));
     };
     let pick = |ok: bool, yes: Msg, no: Msg| {
         if ok {
@@ -107,168 +84,241 @@ fn checklist(state: &AppState) -> Vec<Line<'static>> {
         (AgentLink::Offline, false) => (Msg::ReadyNotInstalled, Tone::Warn),
         (AgentLink::Offline | AgentLink::Error, _) => (Msg::ReadyNotReachable, Tone::Err),
     };
-    vec![
-        check(state, Msg::ReadyServer, server, server_tone),
-        check(state, Msg::ReadyAccount, account, account_tone),
-        check(state, Msg::ReadyDevice, device, device_tone),
-        check(state, Msg::ReadyAgent, agent, agent_tone),
-    ]
+    Ok([
+        (Msg::ReadyServer, server, server_tone),
+        (Msg::ReadyAccount, account, account_tone),
+        (Msg::ReadyDevice, device, device_tone),
+        (Msg::ReadyAgent, agent, agent_tone),
+    ])
+}
+
+/// Headline, checklist, and a rule: everything above the actions.
+fn status_blocks(state: &AppState) -> Vec<Block> {
+    let theme = &state.theme;
+    let lang = state.lang;
+    let (heading, tone) = heading(state);
+    let mut blocks = vec![
+        Block::Headline(tone, t(lang, heading).to_owned()),
+        Block::Gap,
+    ];
+    match checklist(state) {
+        Ok(rows) => {
+            let label_cols = rows
+                .iter()
+                .map(|(label, _, _)| display_width(t(lang, *label)))
+                .max()
+                .unwrap_or(0)
+                + 2;
+            for (label, value, tone) in rows {
+                let value_style = if tone == Tone::Ok {
+                    theme.text
+                } else {
+                    tone.style(theme)
+                };
+                blocks.push(Block::Text(Line::from(vec![
+                    Span::styled(tone.mark(theme), tone.style(theme)),
+                    Span::raw(" "),
+                    Span::styled(
+                        pad_to_width(t(lang, label), label_cols, theme.glyphs.ellipsis),
+                        theme.subtle,
+                    ),
+                    Span::styled(t(lang, value), value_style),
+                ])));
+            }
+        }
+        // The heading already says "checking" or "unreadable"; show why.
+        Err(Some(detail)) => blocks.push(Block::Inset(detail)),
+        Err(None) => {}
+    }
+    blocks.extend([Block::Gap, Block::Rule, Block::Gap]);
+    blocks
+}
+
+/// One row per action. With `inline` the description follows the title in
+/// an aligned column; otherwise the side panel describes the selection.
+fn action_blocks(state: &AppState, rows: usize, inline: bool) -> Vec<Block> {
+    let theme = &state.theme;
+    let lang = state.lang;
+    let actions = state.overview_actions();
+    let cursor = state.dashboard.cursor.min(actions.len().saturating_sub(1));
+    let title_cols = actions
+        .iter()
+        .map(|a| display_width(t(lang, action_copy(*a).0)))
+        .max()
+        .unwrap_or(0)
+        + 3;
+    actions[window(actions.len(), cursor, rows)]
+        .iter()
+        .zip(window(actions.len(), cursor, rows))
+        .map(|(action, index)| {
+            let (title, desc) = action_copy(*action);
+            let style = if is_next_step(*action) {
+                theme.accent.add_modifier(Modifier::BOLD)
+            } else {
+                theme.text
+            };
+            let mut spans = vec![Span::styled(
+                pad_to_width(t(lang, title), title_cols, theme.glyphs.ellipsis),
+                style,
+            )];
+            if inline {
+                spans.push(Span::styled(t(lang, desc), theme.muted));
+            }
+            Block::Choice {
+                line: Line::from(spans),
+                selected: index == cursor,
+                hint: None,
+            }
+        })
+        .collect()
 }
 
 /// Counts are shown only when known; otherwise "unknown", never zero.
-fn summary(state: &AppState) -> Vec<Line<'static>> {
+/// Tonal modes draw each count as a raised tile; flat modes lead it with a bar.
+fn tiles(state: &AppState, width: usize) -> [Block; 2] {
     let theme = &state.theme;
     let lang = state.lang;
-    let count =
-        |n: Option<usize>| n.map_or_else(|| t(lang, Msg::Unknown).to_owned(), |n| n.to_string());
-    let mut lines = vec![
-        field_line(
-            theme,
-            t(lang, Msg::SumPending),
-            &count(state.pending_count()),
-            20,
-        ),
-        field_line(
-            theme,
-            t(lang, Msg::SumSessions),
-            &count(state.sessions.known_len()),
-            20,
-        ),
-        field_line(
-            theme,
-            t(lang, Msg::SumWorkspaces),
-            &count(state.workspaces.known_len()),
-            20,
-        ),
+    let tiles = [
+        (Msg::SumPending, state.pending_count()),
+        (Msg::SumSessions, state.sessions.known_len()),
+        (Msg::SumWorkspaces, state.workspaces.known_len()),
     ];
-    if let Some(info) = state.agent.current() {
-        lines.push(Line::default());
-        lines.push(field_line(
-            theme,
-            t(lang, Msg::FieldVersion),
-            info.version.as_str(),
-            20,
-        ));
-        lines.push(field_line(
-            theme,
-            t(lang, Msg::FieldEndpoint),
-            info.endpoint.as_str(),
-            20,
-        ));
-        lines.push(field_line(
-            theme,
-            t(lang, Msg::FieldUptime),
-            &human_duration(info.uptime_secs),
-            20,
-        ));
-    } else if let Some(fault) = state.agent.fault() {
-        lines.push(Line::default());
-        let status = match fault.kind {
-            FaultKind::AgentOffline => Msg::AgentNotRunning,
-            FaultKind::AgentRefused => Msg::AgentRefused,
-            _ => Msg::AgentError,
+    let tile_cols = width.saturating_sub(4) / 3;
+    let mut rows = [Vec::new(), Vec::new()];
+    for (index, (label, count)) in tiles.into_iter().enumerate() {
+        let (value, style) = match count {
+            None => (t(lang, Msg::Unknown).to_owned(), theme.muted),
+            Some(n) if n > 0 && label == Msg::SumPending => (n.to_string(), theme.warn),
+            Some(n) => (n.to_string(), theme.title),
         };
-        lines.push(Line::styled(t(lang, status), theme.err));
-        if !fault.detail.is_empty() {
-            lines.push(Line::styled(fault.detail.as_str().to_owned(), theme.muted));
+        let cells = [
+            (t(lang, label).to_owned(), theme.subtle),
+            (value, style.add_modifier(Modifier::BOLD)),
+        ];
+        for (row, (text, style)) in rows.iter_mut().zip(cells) {
+            if index > 0 {
+                row.push(Span::raw("  "));
+            }
+            if theme.is_tonal() {
+                let text = pad_to_width(&format!(" {text}"), tile_cols, theme.glyphs.ellipsis);
+                row.push(Span::styled(text, theme.elevated.patch(style)));
+            } else {
+                let text = pad_to_width(&text, tile_cols.saturating_sub(2), theme.glyphs.ellipsis);
+                row.push(Span::styled(theme.glyphs.bar, theme.rule));
+                row.push(Span::raw(" "));
+                row.push(Span::styled(text, style));
+            }
         }
     }
-    lines
+    rows.map(|spans| Block::Text(Line::from(spans)))
+}
+
+/// The Agent's own status: details when connected, a calm explanation and
+/// the sanitized fault detail when not. A dead Agent's endpoint never shows.
+fn agent_blocks(state: &AppState) -> Vec<Block> {
+    let theme = &state.theme;
+    let lang = state.lang;
+    if let Some(info) = state.agent.current() {
+        return vec![
+            Block::Headline(Tone::Ok, t(lang, Msg::AgentConnected).to_owned()),
+            Block::Gap,
+            Block::Field(
+                t(lang, Msg::FieldVersion).into(),
+                Line::raw(info.version.to_string()),
+            ),
+            Block::Field(
+                t(lang, Msg::FieldEndpoint).into(),
+                Line::raw(info.endpoint.to_string()),
+            ),
+            Block::Field(
+                t(lang, Msg::FieldUptime).into(),
+                Line::raw(human_duration(info.uptime_secs)),
+            ),
+        ];
+    }
+    let Some(fault) = state.agent.fault() else {
+        let spin = Spinner {
+            frame: state.spinner,
+        }
+        .symbol(theme);
+        return vec![Block::Text(Line::styled(
+            format!("{spin} {}", t(lang, Msg::AgentChecking)),
+            theme.muted,
+        ))];
+    };
+    let (status, help) = match fault.kind {
+        FaultKind::AgentOffline => (Msg::AgentNotRunning, Msg::AgentOfflineHelp),
+        FaultKind::AgentRefused => (Msg::AgentRefused, Msg::AgentRefusedHelp),
+        _ => (Msg::AgentError, Msg::AgentErrorHelp),
+    };
+    let mut blocks = vec![
+        Block::Headline(Tone::Err, t(lang, status).to_owned()),
+        Block::Gap,
+        Block::Text(Line::styled(t(lang, help), theme.subtle)),
+    ];
+    if !fault.detail.is_empty() {
+        blocks.extend([Block::Gap, Block::Inset(fault.detail.to_string())]);
+    }
+    blocks
+}
+
+fn side_blocks(state: &AppState, width: usize) -> Vec<Block> {
+    let theme = &state.theme;
+    let lang = state.lang;
+    let mut blocks: Vec<Block> = tiles(state, width).into();
+    blocks.extend([Block::Gap, Block::Rule, Block::Gap]);
+    let actions = state.overview_actions();
+    if let Some(action) = actions.get(state.dashboard.cursor.min(actions.len() - 1)) {
+        let (title, desc) = action_copy(*action);
+        blocks.extend([
+            Block::Text(Line::styled(t(lang, title), theme.title)),
+            Block::Text(Line::styled(t(lang, desc), theme.subtle)),
+            Block::Gap,
+            Block::Rule,
+            Block::Gap,
+        ]);
+    }
+    blocks.extend(agent_blocks(state));
+    blocks
+}
+
+fn draw_main(frame: &mut Frame<'_>, state: &AppState, area: Rect, inline: bool) {
+    let theme = &state.theme;
+    let band = Panel {
+        theme,
+        title: None,
+        meta: None,
+        focused: true,
+    }
+    .render(area, frame.buffer_mut());
+    let width = usize::from(band.width.saturating_sub(4));
+    let mut rows = crate::widgets::layout(theme, &status_blocks(state), width);
+    let room = usize::from(band.height).saturating_sub(rows.len());
+    rows.extend(crate::widgets::layout(
+        theme,
+        &action_blocks(state, room, inline),
+        width,
+    ));
+    render_rows(frame.buffer_mut(), band, 2, &rows, theme);
 }
 
 pub(super) fn draw(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     let theme = &state.theme;
-    let title = t(state.lang, Msg::NavOverview);
     match PaneLayout::for_area(area) {
         PaneLayout::Two { master, detail } => {
-            let inner = SplitPane {
+            draw_main(frame, state, master, false);
+            let band = Panel {
                 theme,
-                title,
-                focused: true,
-            }
-            .frame(master, frame.buffer_mut());
-            draw_main(frame, state, inner);
-            let actions = state.overview_actions();
-            let selected = actions.get(state.dashboard.cursor.min(actions.len().saturating_sub(1)));
-            let detail_title = selected.map_or(title, |a| t(state.lang, action_copy(*a).0));
-            let inner = SplitPane {
-                theme,
-                title: detail_title,
+                title: None,
+                meta: None,
                 focused: false,
             }
-            .frame(detail, frame.buffer_mut());
-            let mut lines = Vec::new();
-            if let Some(action) = selected {
-                lines.push(Line::styled(
-                    t(state.lang, action_copy(*action).1),
-                    theme.text,
-                ));
-                lines.push(Line::default());
-            }
-            lines.extend(summary(state));
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            .render(detail, frame.buffer_mut());
+            let width = usize::from(band.width.saturating_sub(4));
+            let rows = crate::widgets::layout(theme, &side_blocks(state, width), width);
+            render_rows(frame.buffer_mut(), band, 2, &rows, theme);
+            divider(frame.buffer_mut(), theme, master, detail);
         }
-        PaneLayout::One(rect) => {
-            let inner = SplitPane {
-                theme,
-                title,
-                focused: true,
-            }
-            .frame(rect, frame.buffer_mut());
-            draw_main(frame, state, inner);
-        }
-    }
-}
-
-fn draw_main(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
-    let theme = &state.theme;
-    let (heading, tone) = heading(state);
-    let checklist = checklist(state);
-    let actions = state.overview_actions();
-    let checklist_rows = u16::try_from(checklist.len()).unwrap_or(4);
-    let [head, list, _, cards] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(checklist_rows),
-        Constraint::Length(1),
-        Constraint::Min(1),
-    ])
-    .areas(area);
-    frame.render_widget(
-        Line::from(Badge::new(t(state.lang, heading), tone).span(theme)),
-        head,
-    );
-    frame.render_widget(Paragraph::new(checklist), list);
-    let per_card: u16 = if usize::from(cards.height) >= actions.len() * 2 {
-        2
-    } else {
-        1
-    };
-    let cursor = state.dashboard.cursor.min(actions.len().saturating_sub(1));
-    // Keep the selected card visible when the list is taller than the area.
-    let visible = usize::from((cards.height / per_card).max(1));
-    let first = cursor.saturating_sub(visible.saturating_sub(1));
-    for (slot, (index, action)) in actions
-        .iter()
-        .enumerate()
-        .skip(first)
-        .take(visible)
-        .enumerate()
-    {
-        let (label, desc) = action_copy(*action);
-        let y = cards.y + u16::try_from(slot).unwrap_or(0) * per_card;
-        let rect = Rect {
-            y,
-            height: per_card,
-            ..cards
-        };
-        frame.render_widget(
-            ActionCard {
-                theme,
-                title: t(state.lang, label),
-                description: t(state.lang, desc),
-                selected: index == cursor,
-            },
-            rect,
-        );
+        PaneLayout::One(rect) => draw_main(frame, state, rect, true),
     }
 }
