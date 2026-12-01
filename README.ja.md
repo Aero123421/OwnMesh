@@ -218,7 +218,7 @@ pnpm -r lint
 | カテゴリ | ドキュメント |
 | --- | --- |
 | **導入とクライアント接続** | [初期設定とサービス](./docs/onboarding.md) · [Cloudflare デプロイ](./docs/deploy-cloudflare.md) · [ChatGPT 接続](./docs/chatgpt-connection.md) · [その他の MCP クライアント](./docs/mcp-clients.md) · [クライアント互換性マトリクス](./docs/client-compatibility.md) |
-| **設計とリリース** | [アーキテクチャ](./ARCHITECTURE.md) · [v2.0.2 リリースノート](./docs/RELEASE_NOTES_v2.0.2.md) · [変更履歴 (CHANGELOG)](./CHANGELOG.md) · [公開サーフェス正本](./release/SUPPORTED_SURFACES.json) · [ロードマップ](./docs/ROADMAP.md) |
+| **設計とリリース** | [アーキテクチャ](./ARCHITECTURE.md) · [v2.0.3 リリースノート](./docs/RELEASE_NOTES_v2.0.3.md) · [変更履歴 (CHANGELOG)](./CHANGELOG.md) · [公開サーフェス正本](./release/SUPPORTED_SURFACES.json) · [ロードマップ](./docs/ROADMAP.md) |
 | **セキュリティと運用** | [脅威モデル](./docs/THREAT_MODEL.md) · [セキュリティポリシー](./SECURITY.md) · [インシデント対応ランブック](./docs/runbooks/incident-response.md) |
 | **プロジェクト情報** | [English README](./README.md) · [コントリビューション](./CONTRIBUTING.md) · [サポート](./SUPPORT.md) · [ガバナンス](./GOVERNANCE.md) · [メンテナ](./MAINTAINERS.md) |
 
