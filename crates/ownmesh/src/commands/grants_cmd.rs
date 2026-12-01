@@ -76,7 +76,7 @@ pub fn dispatch_grants(cli: &Cli, cmd: &GrantsCmd) -> Result<(), ExitCode> {
             }
             run_admin_operation(
                 cli,
-                "ownmesh_grants_mint",
+                "grants_mint",
                 payload,
                 "bounded tool grant minted",
                 false,

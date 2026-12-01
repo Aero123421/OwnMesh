@@ -14,7 +14,7 @@ const APPROVAL_WAIT: Duration = Duration::from_secs(5 * 60);
 
 pub(super) fn run_admin_operation(
     cli: &Cli,
-    tool: &str,
+    action: &str,
     mut arguments: Value,
     success_message: &str,
     denied_is_success: bool,
@@ -47,19 +47,17 @@ pub(super) fn run_admin_operation(
         .to_owned();
     validate_remote_text("current device id", &device_id, 256)
         .map_err(|message| emit_mcp_error(cli, &McpClientError::new(ErrorCode::Config, message)))?;
-    arguments
-        .as_object_mut()
-        .ok_or_else(|| {
-            emit_mcp_error(
-                cli,
-                &McpClientError::new(
-                    ErrorCode::InvalidArgument,
-                    "admin arguments must be an object",
-                ),
-            )
-        })?
-        .insert("device_id".into(), Value::String(device_id.clone()));
-    let object = arguments.as_object_mut().expect("validated object");
+    let object = arguments.as_object_mut().ok_or_else(|| {
+        emit_mcp_error(
+            cli,
+            &McpClientError::new(
+                ErrorCode::InvalidArgument,
+                "admin arguments must be an object",
+            ),
+        )
+    })?;
+    object.insert("action".into(), Value::String(action.to_owned()));
+    object.insert("device_id".into(), Value::String(device_id.clone()));
     if object.get("idempotency_key").is_none_or(Value::is_null) {
         object.insert(
             "idempotency_key".into(),
@@ -79,7 +77,7 @@ pub(super) fn run_admin_operation(
     let result = runtime.block_on(async {
         let mut client = McpHttpClient::from_configured_auth().await?;
         let initial = client
-            .call_tool_until_terminal(tool, arguments, &device_id, ADMIN_ROUTE_WAIT)
+            .call_tool_until_terminal("ownmesh_admin", arguments, &device_id, ADMIN_ROUTE_WAIT)
             .await?;
         if initial.get("status").and_then(Value::as_str) != Some("approval_required") {
             return Ok((initial, None));
@@ -132,7 +130,8 @@ pub(super) fn run_admin_operation(
             json!({
                 "schema_version": 1,
                 "ok": terminal_ok,
-                "tool": tool,
+                "tool": "ownmesh_admin",
+                "action": action,
                 "operation": value,
                 "approval_url": json_approval_url,
             })

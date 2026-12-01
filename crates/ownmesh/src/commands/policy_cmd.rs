@@ -60,7 +60,7 @@ pub fn dispatch_policy(cli: &Cli, cmd: &PolicyCmd) -> Result<(), ExitCode> {
             remove_null_fields(&mut payload);
             run_admin_operation(
                 cli,
-                "ownmesh_policy_preset",
+                "policy_preset",
                 payload,
                 "policy preset changed",
                 false,
@@ -267,20 +267,14 @@ fn dispatch_policy_rule(cli: &Cli, command: &PolicyRuleCmd) -> Result<(), ExitCo
                 "idempotency_key": idempotency_key,
             });
             remove_null_fields(&mut payload);
-            run_admin_operation(
-                cli,
-                "ownmesh_policy_rule_add",
-                payload,
-                "policy rule added",
-                false,
-            )
+            run_admin_operation(cli, "policy_rule_add", payload, "policy rule added", false)
         }
         PolicyRuleCmd::Remove {
             id,
             idempotency_key,
         } => run_admin_operation(
             cli,
-            "ownmesh_policy_rule_remove",
+            "policy_rule_remove",
             json!({ "id": id, "idempotency_key": idempotency_key }),
             "policy rule removed",
             false,

@@ -1458,9 +1458,15 @@ pub async fn run(
                     );
                     tracing::error!(?signal, ?exit, persisted = ?persisted, "control plane contained this device; not reconnecting");
                     if let Some(tombstone) = tombstone {
-                        // Sign while the key still exists; erasure follows.
-                        let ack = wipe::send_wipe_ack(&config, &tombstone).await;
-                        tracing::warn!(?ack, "remote wipe acknowledgment");
+                        if persisted.is_ok() {
+                            // Sign while the key still exists; erasure follows.
+                            let ack = wipe::send_wipe_ack(&config, &tombstone).await;
+                            tracing::warn!(?ack, "remote wipe acknowledgment");
+                        } else {
+                            tracing::error!(
+                                "withholding /wipe-ack because wiped.flag failed to persist; proceeding with local containment"
+                            );
+                        }
                     }
                     apply_containment(exit, runtime.as_ref()).await;
                     contained = Some(exit);

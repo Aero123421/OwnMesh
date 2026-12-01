@@ -1,5 +1,6 @@
 //! Hardened authenticated client for the configured Streamable HTTP MCP endpoint.
 
+use super::mcp_v2_codec;
 use crate::auth::{load_access_token, open_secret_store, resolve_issuer, SessionPaths};
 use ownmesh_domain::ErrorCode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -153,12 +154,18 @@ impl McpHttpClient {
                 ),
             ));
         }
-        extract_tool_value(&response).map_err(|message| {
+        let decoded = extract_tool_value(&response).map_err(|message| {
             McpClientError::new(
                 ErrorCode::BadEnvelope,
                 format!("invalid control-plane tool response: {message}"),
             )
-        })
+        })?;
+        if let Some((code, message)) =
+            mcp_v2_codec::recoverable_tool_error(&response, name, &decoded)
+        {
+            return Err(McpClientError::new(code, message));
+        }
+        Ok(decoded)
     }
 
     /// Invoke a public device operation and poll its authoritative operation
@@ -302,8 +309,9 @@ impl McpHttpClient {
             match self
                 .call_tool_value(
                     serde_json::json!(request_id),
-                    "ownmesh_get_operation",
+                    "ownmesh_ops_read",
                     serde_json::json!({
+                        "mode": "get",
                         "operation_id": operation_id,
                         "device_id": device_id,
                     }),
@@ -653,17 +661,7 @@ fn response_error_message(value: &Value) -> &str {
 
 /// Decode the standard MCP `tools/call` text content used by OwnMesh tools.
 pub(crate) fn extract_tool_value(body: &Value) -> Result<Value, &'static str> {
-    let result = body.get("result").ok_or("missing result")?;
-    let content = result
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or("missing tool content")?;
-    let text = content
-        .first()
-        .and_then(|item| item.get("text"))
-        .and_then(Value::as_str)
-        .ok_or("missing tool JSON")?;
-    serde_json::from_str(text).map_err(|_| "malformed tool JSON")
+    mcp_v2_codec::extract_tool_value(body)
 }
 
 fn error_code_for_http(status: reqwest::StatusCode) -> ErrorCode {

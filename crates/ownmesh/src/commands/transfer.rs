@@ -1,7 +1,7 @@
 //! `ownmesh transfer` — typed CLI façade for the public control-plane MCP contract.
 //!
-//! The CLI deliberately calls the same `ownmesh_transfer_*` tools as remote MCP
-//! clients.  It never falls back to local daemon transfer internals, which are
+//! The CLI deliberately calls the same `ownmesh_copy` / `ownmesh_artifact`
+//! tools as remote MCP clients.  It never falls back to local daemon transfer internals, which are
 //! Agent-only custody/data-plane operations rather than a cross-device API.
 
 use super::mcp_client::{McpClientError, McpHttpClient};
@@ -71,6 +71,7 @@ fn dispatch_transfer_inner(cli: &Cli, cmd: &TransferCmd) -> Result<(), TransferF
                 validate_content_hash("overwrite-expected-sha256", hash)?;
             }
             let mut args = json!({
+                "action": "plan",
                 "source_device_id": source_device,
                 "destination_device_id": destination_device,
                 "source_workspace_id": source_workspace,
@@ -83,7 +84,7 @@ fn dispatch_transfer_inner(cli: &Cli, cmd: &TransferCmd) -> Result<(), TransferF
             if let Some(hash) = overwrite_expected_sha256 {
                 args["overwrite_expected_sha256"] = json!(hash);
             }
-            ("ownmesh_transfer_plan", args)
+            ("ownmesh_copy", args)
         }
         TransferCmd::Send {
             id,
@@ -92,22 +93,26 @@ fn dispatch_transfer_inner(cli: &Cli, cmd: &TransferCmd) -> Result<(), TransferF
             validate_text("transfer id", id)?;
             validate_text("idempotency-key", idempotency_key)?;
             (
-                "ownmesh_transfer_send",
-                json!({ "transfer_id": id, "idempotency_key": idempotency_key }),
+                "ownmesh_copy",
+                json!({ "action": "send", "transfer_id": id, "idempotency_key": idempotency_key }),
             )
         }
         TransferCmd::List { cursor, limit } => {
             if let Some(cursor) = cursor {
                 validate_text("cursor", cursor)?;
             }
-            (
-                "ownmesh_transfer_list",
-                json!({ "cursor": cursor, "limit": limit }),
-            )
+            let mut args = json!({ "action": "list", "cursor": cursor, "limit": limit });
+            if let Some(object) = args.as_object_mut() {
+                object.retain(|_, value| !value.is_null());
+            }
+            ("ownmesh_artifact", args)
         }
         TransferCmd::Status { id } => {
             validate_text("transfer id", id)?;
-            ("ownmesh_transfer_status", json!({ "transfer_id": id }))
+            (
+                "ownmesh_artifact",
+                json!({ "action": "status", "transfer_id": id }),
+            )
         }
         TransferCmd::Cancel {
             id,
@@ -116,8 +121,8 @@ fn dispatch_transfer_inner(cli: &Cli, cmd: &TransferCmd) -> Result<(), TransferF
             validate_text("transfer id", id)?;
             validate_text("idempotency-key", idempotency_key)?;
             (
-                "ownmesh_transfer_cancel",
-                json!({ "transfer_id": id, "idempotency_key": idempotency_key }),
+                "ownmesh_copy",
+                json!({ "action": "cancel", "transfer_id": id, "idempotency_key": idempotency_key }),
             )
         }
     };

@@ -48,18 +48,20 @@ async fn run_async() -> Result<(), ExitCode> {
         ExitCode::UsageConfig
     })?;
 
-    let cfg = load_config(&paths).map_err(|err| {
+    let cfg_result = load_config(&paths);
+    // A recorded wipe finishes its erasure and exits 78 before anything can
+    // touch (or re-create) the device key, fail on a corrupt config, or open
+    // local IPC (#413 P0-2/P1).
+    if agent_transport::enforce_persisted_wipe(&paths, cfg_result.as_ref().ok()) {
+        tracing::error!("device was wiped by the control plane; re-enroll to use it again");
+        return Ok(());
+    }
+
+    let cfg = cfg_result.map_err(|err| {
         tracing::error!(error = %err, "config load failed");
         ExitCode::UsageConfig
     })?;
     tracing::info!(lang = %cfg.lang, "config loaded");
-
-    // A recorded wipe finishes its erasure and exits 78 before anything can
-    // touch (or re-create) the device key or open local IPC (#413 P0-2/P1).
-    if agent_transport::enforce_persisted_wipe(&paths, &cfg) {
-        tracing::error!("device was wiped by the control plane; re-enroll to use it again");
-        return Ok(());
-    }
 
     let public = ensure_device_identity(&paths, &cfg).map_err(|err| {
         tracing::error!(error = %err, "device identity bootstrap failed");
@@ -196,7 +198,7 @@ async fn run_async() -> Result<(), ExitCode> {
     }
     if wiped {
         // IPC is closed: erase local state (idempotent) before exiting 78.
-        agent_transport::enforce_persisted_wipe(&paths, &cfg);
+        agent_transport::enforce_persisted_wipe(&paths, Some(&cfg));
     }
     tracing::info!("ownmeshd stopped");
     Ok(())

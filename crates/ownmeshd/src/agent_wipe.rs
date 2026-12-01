@@ -243,11 +243,13 @@ pub fn wipe_local_state(state_dir: &Path, store: &dyn SecretStore) -> WipeReport
 /// Startup / post-wipe gate. `true` when a wipe is recorded for this device:
 /// a pending erasure is re-run and the process must exit 78 (#413 P1). A flag
 /// for a different, re-enrolled device id is stale and ignored.
-pub fn enforce_persisted_wipe(paths: &OwnMeshPaths, cfg: &OwnMeshConfig) -> bool {
+pub fn enforce_persisted_wipe(paths: &OwnMeshPaths, cfg: Option<&OwnMeshConfig>) -> bool {
     if containment::wiped_flag(&paths.state_dir).is_none() {
         return false;
     }
-    let store = PreferredSecretStore::open(keychain_service(cfg), paths.keystore_dir())
+    let fallback_cfg = OwnMeshConfig::default();
+    let effective_cfg = cfg.unwrap_or(&fallback_cfg);
+    let store = PreferredSecretStore::open(keychain_service(effective_cfg), paths.keystore_dir())
         .map_err(|error| tracing::error!(%error, "open secret store during wipe"))
         .ok();
     enforce_wipe_with(
