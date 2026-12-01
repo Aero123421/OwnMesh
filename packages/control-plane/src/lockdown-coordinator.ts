@@ -135,7 +135,7 @@ export async function revokeIssuedBefore(db: SqlDatabase, cutoffMs: number, reco
     // principal epoch advances only once per recorded lockdown epoch.
     db.prepare(
       `UPDATE principals SET revocation_epoch = revocation_epoch + 1, revocation_reason = 'lockdown'
-       WHERE revocation_epoch >= 1 AND (SELECT epoch FROM lockdown_state WHERE id = 1) < ?`,
+       WHERE revocation_epoch >= 1 AND COALESCE((SELECT epoch FROM lockdown_state WHERE id = 1), 0) < ?`,
     ).bind(record.epoch),
     db.prepare(
       `INSERT INTO lockdown_state (id, epoch, active, reason, triggered_by, triggered_at_ms, expires_at_ms)

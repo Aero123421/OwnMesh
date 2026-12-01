@@ -494,3 +494,50 @@ test("public MCP aliases share catalog, protocol negotiation, taint gates, and C
     __setTestStore(null);
   }
 });
+
+test("omitted workspace_id translates to unbound Full Access / diagnose while staying fail-closed", async () => {
+  const { store, token } = await setup();
+  const { router } = completingRouter(store, () => ({ ok: true, content: "ok" }));
+
+  // Absolute path with omitted workspace_id succeeds on an unenforced (Full Access) device.
+  const absOk = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    path: "/tmp/example.txt",
+  }, { router });
+  assert.equal(absOk.status, 200);
+  assert.equal(absOk.body.error, undefined);
+  assert.equal(absOk.body.result?.isError, undefined);
+
+  // Unbound diagnose with omitted workspace_id succeeds.
+  const diagOk = await call(store, token, "ownmesh_inspect", {
+    mode: "diagnose",
+    device_id: DEVICE,
+  }, { router });
+  assert.equal(diagOk.status, 200);
+  assert.equal(diagOk.body.error, undefined);
+
+  // Relative path with omitted workspace_id still fails closed.
+  const relFail = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    path: "relative/file.txt",
+  }, { router });
+  assert.equal(relFail.status, 200);
+  assert.equal(relFail.body.result?.isError, true);
+  assert.equal(structured(relFail.body).code, -32602);
+  assert.match(String(structured(relFail.body).reason ?? ""), /absolute Full Access path/);
+
+  // Enforced-workspace device still rejects unbound absolute paths fail-closed.
+  await store.putDevice({
+    id: DEVICE, tenant_id: "ten_default", principal_id: "prin_dev", name: "laptop", hostname: "laptop", os: "test",
+    arch: "test", agent_version: "test", protocol_version: "ownmesh.device/1.0", public_key: "ab".repeat(32),
+    revoked: false, created_at: new Date().toISOString(), status: "active", enforce_workspace: true,
+  });
+  const enforcedFail = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    path: "/tmp/example.txt",
+  }, { router });
+  assert.equal(enforcedFail.status, 200);
+  assert.equal(enforcedFail.body.result?.isError, true);
+  assert.equal(structured(enforcedFail.body).code, -32004);
+  assert.match(String(structured(enforcedFail.body).reason ?? ""), /registered workspace/);
+});

@@ -76,7 +76,7 @@ export const MCP_V2_TOOLS: readonly V2Tool[] = [
   {
     name: "ownmesh_fs_read",
     description: "Read a file, list a directory, or stat a path on a device." + UNTRUSTED_NOTE,
-    inputSchema: schema({ ...selector("mode", ["read", "list", "stat"], "Default read"), ...device, ...workspace, path: s("Path (workspace-relative unless workspace_id is null)"), offset: n("Byte offset"), max_bytes: n("Max bytes"), cursor: s("Page cursor"), limit: n("Max entries"), hash: { type: "boolean", description: "stat: include SHA-256" } }, ["device_id", "path"]),
+    inputSchema: schema({ ...selector("mode", ["read", "list", "stat"], "Default read"), ...device, ...workspace, path: s("Path (workspace-relative, or absolute when workspace_id is omitted)"), offset: n("Byte offset"), max_bytes: n("Max bytes"), cursor: s("Page cursor"), limit: n("Max entries"), hash: { type: "boolean", description: "stat: include SHA-256" } }, ["device_id", "path"]),
     annotations: READ,
     selector: {
       key: "mode",
@@ -265,12 +265,33 @@ export function unknownV2Arguments(tool: V2Tool, args: Record<string, unknown>):
   return Object.keys(args).filter((key) => !Object.hasOwn(properties, key));
 }
 
+const WORKSPACE_SCOPED_LEGACY_ROUTES = new Set([
+  "ownmesh_system_diagnose",
+  "ownmesh_fs_read",
+  "ownmesh_fs_list",
+  "ownmesh_fs_stat",
+  "ownmesh_fs_write",
+  "ownmesh_fs_patch",
+  "ownmesh_fs_delete",
+  "ownmesh_git_status",
+  "ownmesh_git_diff",
+  "ownmesh_command_run",
+  "ownmesh_command_shell",
+]);
+
 /** Legacy arguments: drop the selector, apply renames; legacy sanitization still runs. */
 export function legacyArguments(tool: V2Tool, route: V2Route, args: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args)) {
     if (key === tool.selector.key) continue;
     out[route.rename && Object.hasOwn(route.rename, key) ? route.rename[key]! : key] = value;
+  }
+  // Strict JSON Schema clients (e.g., Gemini) omit `workspace_id` for unbound
+  // Full Access absolute paths and unbound diagnostics; translate that to the
+  // legacy core's explicit `workspace_id: null` sentinel while keeping its
+  // fail-closed relative-path and `enforce_workspace` rejections intact.
+  if (WORKSPACE_SCOPED_LEGACY_ROUTES.has(route.legacy) && !Object.hasOwn(out, "workspace_id")) {
+    out.workspace_id = null;
   }
   return out;
 }

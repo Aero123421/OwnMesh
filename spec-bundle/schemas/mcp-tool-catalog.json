@@ -89,7 +89,7 @@
           },
           "path": {
             "type": "string",
-            "description": "Path (workspace-relative unless workspace_id is null)"
+            "description": "Path (workspace-relative, or absolute when workspace_id is omitted)"
           },
           "offset": {
             "type": "integer",
