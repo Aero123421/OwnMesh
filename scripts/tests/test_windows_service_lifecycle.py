@@ -118,10 +118,22 @@ def main() -> int:
         run_cmd([str(ownmesh), "service", "uninstall"], env=env, check=False)
 
         # 1. Fresh install WITHOUT pre-creating config/state/runtime directories.
-        installed = run_json(
+        install_proc = run_cmd(
             [str(ownmesh), "service", "install", "--executable", str(ownmeshd), "--json"],
             env=env,
+            check=False,
         )
+        if install_proc.returncode != 0:
+            exported_dbg = run_cmd(
+                ["schtasks", "/Query", "/TN", TASK_NAME, "/XML"], env=env, check=False
+            )
+            raise AssertionError(
+                f"service install failed (rc={install_proc.returncode})\n"
+                f"--- stdout ---\n{install_proc.stdout}\n"
+                f"--- stderr ---\n{install_proc.stderr}\n"
+                f"--- exported XML (rc={exported_dbg.returncode}) ---\n{exported_dbg.stdout}\n{exported_dbg.stderr}"
+            )
+        installed = json.loads(install_proc.stdout)
         assert installed.get("ok") is True, installed
         assert installed.get("installed") is True, installed
         assert installed.get("platform") == "windows", installed

@@ -1439,13 +1439,31 @@ mod lifecycle_honesty_tests {
         let expected = windows_task_identity(&rendered);
 
         // Task Scheduler re-emits the document with different whitespace,
-        // attribute order, and namespace declarations. The semantic identity
-        // must be unchanged, or install would reinstall on every invocation.
+        // attribute order, namespace declarations, and elides XSD-default tags
+        // such as `<RunLevel>LeastPrivilege</RunLevel>` and `<Enabled>true</Enabled>`.
+        // The semantic identity must remain unchanged so fresh installs and
+        // idempotent reinstalls succeed on real Windows.
         let reformatted = rendered
             .replace("\n  ", "\n\t")
             .replace("<Task version=\"1.4\"", "<Task  version=\"1.4\" ")
-            .replace("<Settings>", "<Settings >");
+            .replace("<Settings>", "<Settings >")
+            .replace("<RunLevel>LeastPrivilege</RunLevel>", "")
+            .replace("<Enabled>true</Enabled>", "");
         assert_eq!(windows_task_identity(&reformatted), expected);
+        assert!(windows_task_identity(&reformatted)
+            .diff_fields(&expected)
+            .is_empty());
+
+        // Omitting a non-default setting (e.g. DisallowStartIfOnBatteries=false,
+        // whose XSD default is true) must still be flagged as drift.
+        let omitted_non_default = rendered.replace(
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "",
+        );
+        assert_eq!(
+            windows_task_identity(&omitted_non_default).diff_fields(&expected),
+            vec!["disallow_start_if_on_batteries"]
+        );
 
         // The identity must carry the bound install-time paths (#148/#153).
         for flag in ["--config-dir", "--state-dir", "--runtime-dir"] {

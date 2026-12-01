@@ -693,12 +693,14 @@ impl<'a, R: ProcessRunner> ServiceManager<'a, R> {
                 return DescriptorState::Drift("registered task XML is unreadable".into());
             }
             let expected = windows_task_identity(&plan.descriptor_body);
-            return if registered == expected {
+            let diffs = registered.diff_fields(&expected);
+            return if diffs.is_empty() {
                 DescriptorState::Current
             } else {
-                DescriptorState::Drift(
-                    "registered task action/context differs from the generated descriptor".into(),
-                )
+                DescriptorState::Drift(format!(
+                    "registered task action/context differs from the generated descriptor ({})",
+                    diffs.join(", ")
+                ))
             };
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -1179,6 +1181,113 @@ pub struct WindowsTaskIdentity {
     pub restart_count: String,
 }
 
+#[cfg(any(test, windows))]
+impl WindowsTaskIdentity {
+    /// Names of fields that differ from `expected`, for operator/CI diagnostics.
+    #[must_use]
+    pub fn diff_fields(&self, expected: &Self) -> Vec<&'static str> {
+        let mut diffs = Vec::new();
+        if self.exec_action_count != expected.exec_action_count {
+            diffs.push("exec_action_count");
+        }
+        if self.trigger_count != expected.trigger_count {
+            diffs.push("trigger_count");
+        }
+        if self.logon_trigger_count != expected.logon_trigger_count {
+            diffs.push("logon_trigger_count");
+        }
+        for (name, lhs, rhs) in [
+            (
+                "logon_trigger_enabled",
+                &self.logon_trigger_enabled,
+                &expected.logon_trigger_enabled,
+            ),
+            ("command", &self.command, &expected.command),
+            ("arguments", &self.arguments, &expected.arguments),
+            (
+                "working_directory",
+                &self.working_directory,
+                &expected.working_directory,
+            ),
+            ("logon_type", &self.logon_type, &expected.logon_type),
+            ("run_level", &self.run_level, &expected.run_level),
+            (
+                "multiple_instances_policy",
+                &self.multiple_instances_policy,
+                &expected.multiple_instances_policy,
+            ),
+            (
+                "disallow_start_if_on_batteries",
+                &self.disallow_start_if_on_batteries,
+                &expected.disallow_start_if_on_batteries,
+            ),
+            (
+                "stop_if_going_on_batteries",
+                &self.stop_if_going_on_batteries,
+                &expected.stop_if_going_on_batteries,
+            ),
+            (
+                "allow_hard_terminate",
+                &self.allow_hard_terminate,
+                &expected.allow_hard_terminate,
+            ),
+            (
+                "start_when_available",
+                &self.start_when_available,
+                &expected.start_when_available,
+            ),
+            (
+                "run_only_if_network_available",
+                &self.run_only_if_network_available,
+                &expected.run_only_if_network_available,
+            ),
+            (
+                "allow_start_on_demand",
+                &self.allow_start_on_demand,
+                &expected.allow_start_on_demand,
+            ),
+            ("enabled", &self.enabled, &expected.enabled),
+            ("hidden", &self.hidden, &expected.hidden),
+            (
+                "execution_time_limit",
+                &self.execution_time_limit,
+                &expected.execution_time_limit,
+            ),
+            ("priority", &self.priority, &expected.priority),
+            (
+                "restart_interval",
+                &self.restart_interval,
+                &expected.restart_interval,
+            ),
+            (
+                "restart_count",
+                &self.restart_count,
+                &expected.restart_count,
+            ),
+        ] {
+            if lhs != rhs {
+                diffs.push(name);
+            }
+        }
+        diffs
+    }
+}
+
+/// Extract `<tag>…</tag>`, substituting the Task Scheduler 2.0 XSD default when
+/// `section` is present and Windows omitted the default element on export.
+#[cfg(any(test, windows))]
+fn xml_tag_or_default(section: Option<&str>, tag: &str, default: &str) -> String {
+    let Some(body) = section else {
+        return String::new();
+    };
+    let value = xml_tag_value(body, tag);
+    if value.is_empty() {
+        default.to_string()
+    } else {
+        value
+    }
+}
+
 /// Extract the first `<tag>…</tag>` body, trimmed. Namespaced/attributed tags
 /// are matched on the opening name only, which is what Task Scheduler emits.
 #[cfg(any(test, windows))]
@@ -1272,34 +1381,75 @@ pub fn windows_task_identity(xml: &str) -> WindowsTaskIdentity {
     let actions = xml_section(xml, "Actions").unwrap_or_default();
     let exec = xml_section(&actions, "Exec").unwrap_or_default();
     let triggers = xml_section(xml, "Triggers").unwrap_or_default();
-    let logon = xml_section(&triggers, "LogonTrigger").unwrap_or_default();
-    let principals = xml_section(xml, "Principals").unwrap_or_default();
-    let settings = xml_section(xml, "Settings").unwrap_or_default();
-    let restart = xml_section(&settings, "RestartOnFailure").unwrap_or_default();
+    let logon = xml_section(&triggers, "LogonTrigger");
+    let principals = xml_section(xml, "Principals");
+    let settings = xml_section(xml, "Settings");
+    let restart = settings
+        .as_deref()
+        .and_then(|s| xml_section(s, "RestartOnFailure"))
+        .unwrap_or_default();
+    let logon_trigger_count = xml_element_count(&triggers, "LogonTrigger");
+    let logon_present = logon.as_deref().or((logon_trigger_count > 0).then_some(""));
 
     WindowsTaskIdentity {
         exec_action_count: xml_element_count(&actions, "Exec"),
         trigger_count: xml_child_element_count(&triggers),
-        logon_trigger_count: xml_element_count(&triggers, "LogonTrigger"),
-        logon_trigger_enabled: xml_tag_value(&logon, "Enabled"),
+        logon_trigger_count,
+        logon_trigger_enabled: xml_tag_or_default(logon_present, "Enabled", "true"),
         // Scoped to the single `<Exec>`: a second action cannot masquerade as
         // the expected one, and the counts above reject it outright.
         command: xml_tag_value(&exec, "Command"),
         arguments: xml_tag_value(&exec, "Arguments"),
         working_directory: xml_tag_value(&exec, "WorkingDirectory"),
-        logon_type: xml_tag_value(&principals, "LogonType"),
-        run_level: xml_tag_value(&principals, "RunLevel"),
-        multiple_instances_policy: xml_tag_value(&settings, "MultipleInstancesPolicy"),
-        disallow_start_if_on_batteries: xml_tag_value(&settings, "DisallowStartIfOnBatteries"),
-        stop_if_going_on_batteries: xml_tag_value(&settings, "StopIfGoingOnBatteries"),
-        allow_hard_terminate: xml_tag_value(&settings, "AllowHardTerminate"),
-        start_when_available: xml_tag_value(&settings, "StartWhenAvailable"),
-        run_only_if_network_available: xml_tag_value(&settings, "RunOnlyIfNetworkAvailable"),
-        allow_start_on_demand: xml_tag_value(&settings, "AllowStartOnDemand"),
-        enabled: xml_tag_value(&settings, "Enabled"),
-        hidden: xml_tag_value(&settings, "Hidden"),
-        execution_time_limit: xml_tag_value(&settings, "ExecutionTimeLimit"),
-        priority: xml_tag_value(&settings, "Priority"),
+        logon_type: principals
+            .as_deref()
+            .map(|p| xml_tag_value(p, "LogonType"))
+            .unwrap_or_default(),
+        // Windows Task Scheduler omits `<RunLevel>` on export when it equals the
+        // XSD default `LeastPrivilege`, and similarly elides default `<Settings>`
+        // elements. Applying XSD defaults when the enclosing section is present
+        // keeps valid round-tripped tasks current while still catching drift
+        // (e.g., `HighestAvailable`, missing non-default `PT0S`, or battery flags).
+        run_level: xml_tag_or_default(principals.as_deref(), "RunLevel", "LeastPrivilege"),
+        multiple_instances_policy: xml_tag_or_default(
+            settings.as_deref(),
+            "MultipleInstancesPolicy",
+            "IgnoreNew",
+        ),
+        disallow_start_if_on_batteries: xml_tag_or_default(
+            settings.as_deref(),
+            "DisallowStartIfOnBatteries",
+            "true",
+        ),
+        stop_if_going_on_batteries: xml_tag_or_default(
+            settings.as_deref(),
+            "StopIfGoingOnBatteries",
+            "true",
+        ),
+        allow_hard_terminate: xml_tag_or_default(settings.as_deref(), "AllowHardTerminate", "true"),
+        start_when_available: xml_tag_or_default(
+            settings.as_deref(),
+            "StartWhenAvailable",
+            "false",
+        ),
+        run_only_if_network_available: xml_tag_or_default(
+            settings.as_deref(),
+            "RunOnlyIfNetworkAvailable",
+            "false",
+        ),
+        allow_start_on_demand: xml_tag_or_default(
+            settings.as_deref(),
+            "AllowStartOnDemand",
+            "true",
+        ),
+        enabled: xml_tag_or_default(settings.as_deref(), "Enabled", "true"),
+        hidden: xml_tag_or_default(settings.as_deref(), "Hidden", "false"),
+        execution_time_limit: xml_tag_or_default(
+            settings.as_deref(),
+            "ExecutionTimeLimit",
+            "PT72H",
+        ),
+        priority: xml_tag_or_default(settings.as_deref(), "Priority", "7"),
         restart_interval: xml_tag_value(&restart, "Interval"),
         restart_count: xml_tag_value(&restart, "Count"),
     }

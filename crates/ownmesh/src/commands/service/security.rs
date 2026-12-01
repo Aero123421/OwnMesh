@@ -96,7 +96,10 @@ pub fn validate_service_path(
     }
 
     let canonical = if path.exists() {
-        fs::canonicalize(path).map_err(|e| format!("canonicalize {label}: {e}"))?
+        let resolved = fs::canonicalize(path).map_err(|e| format!("canonicalize {label}: {e}"))?;
+        #[cfg(windows)]
+        let resolved = strip_windows_verbatim_prefix(resolved);
+        resolved
     } else {
         path.to_path_buf()
     };
@@ -119,6 +122,28 @@ pub fn validate_service_path(
         canonical,
         original: path.to_path_buf(),
     })
+}
+
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes emitted by
+/// `fs::canonicalize` so Scheduled Task `<Command>`/`<WorkingDirectory>` and
+/// `ownmeshd` arguments carry conventional Win32 paths.
+#[cfg(any(test, windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 /// Canonicalize and validate an `ownmeshd` executable path.
@@ -286,5 +311,21 @@ mod tests {
         }
         let v = canonicalize_executable(&exe).unwrap();
         assert!(v.canonical.is_absolute() || cfg!(windows));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\D:\OwnMesh\ownmeshd.exe")),
+            PathBuf::from(r"D:\OwnMesh\ownmeshd.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\ownmeshd.exe")),
+            PathBuf::from(r"\\server\share\ownmeshd.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"C:\OwnMesh\ownmeshd.exe")),
+            PathBuf::from(r"C:\OwnMesh\ownmeshd.exe")
+        );
     }
 }
