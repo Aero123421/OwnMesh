@@ -5,13 +5,19 @@
 #![allow(clippy::needless_return)]
 
 #[cfg(target_os = "macos")]
-use super::descriptor::{render_launch_agent_plist, SERVICE_LABEL};
+use super::descriptor::render_launch_agent_plist;
 #[cfg(windows)]
 use super::descriptor::{
     render_scheduled_task_xml, windows_task_run_command, LEGACY_SERVICE_TASK_NAME,
     SERVICE_TASK_NAME,
 };
 use super::descriptor::{render_systemd_user_unit, ServicePaths, SERVICE_UNIT_NAME};
+#[cfg(any(test, target_os = "macos"))]
+use super::macos::launchctl_absent;
+#[cfg(target_os = "macos")]
+use super::macos::{
+    install_macos, launch_agent_path, probe_macos, start_macos, stop_macos, uninstall_macos,
+};
 use super::security::reject_injection;
 use ownmesh_persist::write_atomically;
 use serde::Serialize;
@@ -535,43 +541,7 @@ impl<'a, R: ProcessRunner> ServiceManager<'a, R> {
         }
         #[cfg(target_os = "macos")]
         {
-            // `stop` boots the job out so KeepAlive cannot relaunch it, so
-            // `start` must re-bootstrap rather than assume a loaded job.
-            // The sequence is idempotent: enable, bootstrap if unloaded, then
-            // kickstart to guarantee a live instance either way.
-            let uid = user_id_string()?;
-            let domain = format!("gui/{uid}");
-            let target = format!("{domain}/{SERVICE_LABEL}");
-            let plist = launch_agent_path()?;
-            let plist_str = plist.display().to_string();
-
-            let enable = self.runner.run("launchctl", &["enable", &target])?;
-            if !enable.success() && !launchctl_absent(&enable) {
-                return Err(format!(
-                    "launchctl enable failed: {}{}",
-                    enable.stdout, enable.stderr
-                ));
-            }
-            let bootstrap = self
-                .runner
-                .run("launchctl", &["bootstrap", &domain, &plist_str])?;
-            if !bootstrap.success() && !launchctl_already_loaded(&bootstrap) {
-                return Err(format!(
-                    "launchctl bootstrap failed: {}{}",
-                    bootstrap.stdout, bootstrap.stderr
-                ));
-            }
-            let out = self
-                .runner
-                .run("launchctl", &["kickstart", "-k", &target])?;
-            return if out.success() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "launchctl kickstart failed: {}{}",
-                    out.stdout, out.stderr
-                ))
-            };
+            return start_macos(self.runner);
         }
         #[cfg(target_os = "linux")]
         {
@@ -617,32 +587,7 @@ impl<'a, R: ProcessRunner> ServiceManager<'a, R> {
         }
         #[cfg(target_os = "macos")]
         {
-            // The shipped LaunchAgent relaunches after a failed exit, so a
-            // signal is not a reliable stop: launchd may relaunch it. The
-            // job must be booted out of the user domain, which both stops the
-            // process and prevents the relaunch (#147). The descriptor stays on
-            // disk, so `start` can bootstrap it again.
-            let uid = user_id_string()?;
-            let domain = format!("gui/{uid}");
-            let target = format!("{domain}/{SERVICE_LABEL}");
-            let plist = launch_agent_path()?;
-            let plist_str = plist.display().to_string();
-
-            let out = self.runner.run("launchctl", &["bootout", &target])?;
-            if out.success() || launchctl_absent(&out) {
-                return Ok(());
-            }
-            // Older launchd builds require the domain + plist form.
-            let fallback = self
-                .runner
-                .run("launchctl", &["bootout", &domain, &plist_str])?;
-            if fallback.success() || launchctl_absent(&fallback) {
-                return Ok(());
-            }
-            return Err(format!(
-                "launchctl bootout failed: {}{}{}{}",
-                out.stdout, out.stderr, fallback.stdout, fallback.stderr
-            ));
+            return stop_macos(self.runner);
         }
         #[cfg(target_os = "linux")]
         {
@@ -1645,167 +1590,6 @@ fn first_csv_field(line: &str) -> Option<String> {
             return Some(field);
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn launch_agent_path() -> Result<PathBuf, String> {
-    let home = env::var_os("HOME").ok_or_else(|| "HOME is not set".to_string())?;
-    Ok(PathBuf::from(home)
-        .join("Library/LaunchAgents")
-        .join(format!("{SERVICE_LABEL}.plist")))
-}
-
-#[cfg(target_os = "macos")]
-fn user_id_string() -> Result<String, String> {
-    let out = RealProcessRunner.run("id", &["-u"])?;
-    if !out.success() {
-        return Err(format!("id -u failed: {}", out.stderr));
-    }
-    let uid = out.stdout.trim();
-    if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("invalid uid: {uid}"));
-    }
-    Ok(uid.to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn install_macos(runner: &impl ProcessRunner, paths: &ServicePaths) -> Result<(), String> {
-    let plist_path = launch_agent_path()?;
-    if let Some(parent) = plist_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create LaunchAgents: {e}"))?;
-    }
-    let body = render_launch_agent_plist(paths);
-    write_atomically(&plist_path, body.as_bytes()).map_err(|e| format!("write plist: {e}"))?;
-
-    let uid = user_id_string()?;
-    let domain = format!("gui/{uid}");
-    // bootout first for idempotent re-install (ignore errors).
-    let plist_str = plist_path.display().to_string();
-    let _ = runner.run("launchctl", &["bootout", &domain, &plist_str]);
-    let out = runner.run("launchctl", &["bootstrap", &domain, &plist_str])?;
-    if out.success()
-        || out.stderr.contains("already bootstrapped")
-        || out.stdout.contains("already bootstrapped")
-    {
-        let _ = runner.run(
-            "launchctl",
-            &["enable", &format!("{domain}/{SERVICE_LABEL}")],
-        );
-        return Ok(());
-    }
-    Err(format!(
-        "launchctl bootstrap failed: {}{}",
-        out.stdout, out.stderr
-    ))
-}
-
-/// launchd reports an absent job/service in several wordings; all mean the
-/// requested state is already reached, which is idempotent success.
-#[cfg(any(test, target_os = "macos"))]
-fn launchctl_absent(out: &CommandOutput) -> bool {
-    let text = format!("{}{}", out.stdout, out.stderr).to_ascii_lowercase();
-    text.contains("no such process")
-        || text.contains("could not find specified service")
-        || text.contains("not find service")
-        || text.contains("no such file or directory")
-}
-
-#[cfg(target_os = "macos")]
-fn launchctl_already_loaded(out: &CommandOutput) -> bool {
-    let text = format!("{}{}", out.stdout, out.stderr).to_ascii_lowercase();
-    text.contains("already bootstrapped") || text.contains("service already loaded")
-}
-
-#[cfg(target_os = "macos")]
-fn uninstall_macos(runner: &impl ProcessRunner) -> Result<(), String> {
-    let plist_path = launch_agent_path()?;
-    let uid = user_id_string()?;
-    let domain = format!("gui/{uid}");
-    let target = format!("{domain}/{SERVICE_LABEL}");
-    let plist_str = plist_path.display().to_string();
-
-    // The descriptor is removed only after launchd confirms the job is gone.
-    // Deleting the plist first would hide a failed bootout behind an
-    // "installed: false" probe while the process kept running (#147).
-    let out = runner.run("launchctl", &["bootout", &target])?;
-    if !out.success() && !launchctl_absent(&out) {
-        let fallback = runner.run("launchctl", &["bootout", &domain, &plist_str])?;
-        if !fallback.success() && !launchctl_absent(&fallback) {
-            return Err(format!(
-                "launchctl bootout failed; LaunchAgent left installed so uninstall can be retried: {}{}{}{}",
-                out.stdout, out.stderr, fallback.stdout, fallback.stderr
-            ));
-        }
-    }
-    // Only an explicitly reported absence proves the job is unloaded. A
-    // permission, domain, or spawn failure from `launchctl print` says nothing
-    // about liveness, and treating it as absence would delete the descriptor
-    // (and later the record) with the job possibly still running — the exact
-    // partial-cleanup shape #147 is about.
-    let probe = runner.run("launchctl", &["print", &target]);
-    match classify_unload_probe(&probe) {
-        UnloadProof::Unloaded => {}
-        UnloadProof::StillLoaded => {
-            return Err(
-                "LaunchAgent job is still loaded after bootout; LaunchAgent left installed so uninstall can be retried"
-                    .into(),
-            );
-        }
-        UnloadProof::Unknown => {
-            let detail = match &probe {
-                Ok(out) => format!(
-                    "status {}: {}{}",
-                    out.status,
-                    out.stdout.trim(),
-                    out.stderr.trim()
-                ),
-                Err(error) => error.clone(),
-            };
-            return Err(format!(
-                "launchctl print could not confirm the job is unloaded ({detail}); \
-                 liveness is unknown, so the LaunchAgent is left installed and uninstall can be retried"
-            ));
-        }
-    }
-
-    match fs::remove_file(&plist_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("remove plist: {e}")),
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn probe_macos(runner: &impl ProcessRunner) -> Result<ServiceStatusSnapshot, String> {
-    let plist_path = launch_agent_path()?;
-    let installed = plist_path.is_file();
-    let uid = user_id_string().unwrap_or_else(|_| "?".into());
-    let label_target = format!("gui/{uid}/{SERVICE_LABEL}");
-    let out = runner.run("launchctl", &["print", &label_target]);
-    let running = match out {
-        Ok(o) if o.success() => {
-            let lower = o.stdout.to_ascii_lowercase();
-            Some(lower.contains("state = running") || lower.contains("pid = "))
-        }
-        _ => {
-            if installed {
-                Some(false)
-            } else {
-                None
-            }
-        }
-    };
-    Ok(ServiceStatusSnapshot {
-        platform: "macos".into(),
-        supported: true,
-        installed,
-        running,
-        unit_path: Some(plist_path.display().to_string()),
-        message: None,
-        hardening: None,
-        linger: None,
-    })
 }
 
 #[cfg(target_os = "linux")]

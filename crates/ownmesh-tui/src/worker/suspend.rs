@@ -11,6 +11,7 @@ use crate::state::wizard::Identity;
 use crate::state::{Decision, SetupOutcome, SetupRequest};
 use ownmesh_config::OwnMeshPaths;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,6 +104,83 @@ fn run_step(
     }
 }
 
+const MAX_CAPTURED_STDERR: usize = 4_096;
+
+fn run_step_with_stderr(
+    cli: &Path,
+    args: &[OsString],
+    stdin: Stdio,
+    timeout: Option<Duration>,
+    cancel: &AtomicBool,
+) -> (Exit, String) {
+    let Ok(mut child) = Command::new(cli)
+        .args(args)
+        .stdin(stdin)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return (Exit::Failure, "failed to spawn ownmesh CLI".to_string());
+    };
+    let reader = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 1_024];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), &chunk[..n]);
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_CAPTURED_STDERR {
+                    let excess = buf.len() - MAX_CAPTURED_STDERR;
+                    buf.drain(..excess);
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let started = Instant::now();
+    let exit = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                break if status.success() {
+                    Exit::Success
+                } else {
+                    Exit::Failure
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Exit::Failure;
+            }
+        }
+        let expired = timeout.is_some_and(|limit| started.elapsed() >= limit);
+        if expired || cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break if expired {
+                Exit::TimedOut
+            } else {
+                Exit::Cancelled
+            };
+        }
+        std::thread::sleep(POLL);
+    };
+    let captured = reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let summary = captured
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default();
+    (exit, summary)
+}
+
 fn missing_cli(lang: Lang) -> SafeText {
     SafeText::new(t(lang, Msg::BlockCliMissing))
 }
@@ -143,12 +221,24 @@ fn setup(context: &JobContext, request: &SetupRequest, cancel: &AtomicBool) -> S
         }
     }
     if request.install_agent {
-        for args in [["service", "install"], ["service", "start"]] {
-            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-            match run_step(cli, &args, Stdio::inherit(), None, cancel) {
-                Exit::Success => {}
-                Exit::Cancelled => return SetupOutcome::Cancelled,
-                Exit::Failure | Exit::TimedOut => return SetupOutcome::AgentUnavailable,
+        for verb in ["install", "start"] {
+            let args: Vec<OsString> = vec![OsString::from("service"), OsString::from(verb)];
+            match run_step_with_stderr(cli, &args, Stdio::inherit(), None, cancel) {
+                (Exit::Success, _) => {}
+                (Exit::Cancelled, _) => return SetupOutcome::Cancelled,
+                (Exit::TimedOut, _) => {
+                    return SetupOutcome::AgentUnavailable(SafeText::new(&format!(
+                        "ownmesh service {verb} timed out"
+                    )));
+                }
+                (Exit::Failure, detail) => {
+                    let msg = if detail.is_empty() {
+                        format!("ownmesh service {verb} failed")
+                    } else {
+                        format!("ownmesh service {verb}: {detail}")
+                    };
+                    return SetupOutcome::AgentUnavailable(SafeText::new(&msg));
+                }
             }
         }
     }

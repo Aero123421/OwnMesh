@@ -60,6 +60,13 @@ class PlannerTests(unittest.TestCase):
         # OS-specific change keeps its owning-OS platform gate.
         q = plan.plan_from_files(["crates/ownmesh-ipc/src/auth.rs"])
         self.assertTrue(q["rust_platform_windows"])
+        # User-service and TUI setup changes must trigger macOS/Windows gates.
+        svc = plan.plan_from_files(["crates/ownmesh/src/commands/service/macos.rs"])
+        self.assertTrue(svc["rust_platform_macos"])
+        self.assertTrue(svc["rust_platform_windows"])
+        tui = plan.plan_from_files(["crates/ownmesh-tui/src/worker/suspend.rs"])
+        self.assertTrue(tui["rust_platform_macos"])
+        self.assertTrue(tui["rust_platform_windows"])
 
     def test_schema_change_enables_both_implementations(self):
         p = plan.plan_from_files(["spec-bundle/schemas/mcp.json"])

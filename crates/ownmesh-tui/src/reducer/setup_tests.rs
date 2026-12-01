@@ -52,7 +52,7 @@ fn failed_or_cancelled_setup_is_never_reported_complete() {
     for outcome in [
         SetupOutcome::Failed(SafeText::new("ownmesh login failed")),
         SetupOutcome::Cancelled,
-        SetupOutcome::AgentUnavailable,
+        SetupOutcome::AgentUnavailable(SafeText::new("ownmesh service start failed")),
     ] {
         let mut state = fresh();
         reduce(

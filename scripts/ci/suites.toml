@@ -58,13 +58,16 @@ commands = [
 timeout_minutes = 15
 
 [platform-macos]
-description = "macOS compile compatibility + affected native link/run evidence (CI invokes via run.py platform-macos)"
+description = "macOS compile compatibility + affected native link/run + LaunchAgent lifecycle evidence (CI invokes via run.py platform-macos)"
 commands = [
   "cargo check --workspace --all-targets --locked",
   "cargo test --locked -p ownmesh-fs --lib",
   "cargo test --locked -p ownmesh-ipc --lib",
+  "cargo test --locked -p ownmesh -- commands::service",
+  "cargo build --locked -p ownmesh -p ownmeshd",
+  "python3 scripts/tests/test_macos_service_lifecycle.py",
 ]
-timeout_minutes = 15
+timeout_minutes = 20
 
 [security-fast]
 description = "PR fast security: changed-range gitleaks scan (canonical local command; CI wraps the same scan in the pinned gitleaks action for upload/summary)"
