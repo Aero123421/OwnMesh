@@ -12,7 +12,7 @@ body:
     attributes:
       label: Version or commit
       description: Output of `ownmesh --version`, or the git commit SHA you built.
-      placeholder: "e.g., v1.x.y or commit SHA"
+      placeholder: "e.g., v2.x.y or commit SHA"
     validations:
       required: true
   - type: dropdown

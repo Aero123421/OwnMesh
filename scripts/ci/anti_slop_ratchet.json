@@ -42,7 +42,6 @@
     "crates/ownmesh-transfer/tests/streaming_core.rs": 1656,
     "crates/ownmesh-transition-journal/src/lib.rs": 850,
     "crates/ownmesh-tui/src/i18n/mod.rs": 1519,
-    "crates/ownmesh-tui/src/main.rs": 1319,
     "crates/ownmesh-update/src/install.rs": 699,
     "crates/ownmesh/src/auth/tests/mock_server.rs": 1055,
     "crates/ownmesh/src/cli.rs": 795,

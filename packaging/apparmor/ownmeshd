@@ -64,10 +64,22 @@ profile ownmeshd /{usr/bin,usr/local/bin,usr/lib/ownmesh,@{HOME}/.local/bin}/own
     network,
     / r,
     /** rwlkmix,
-    deny @{HOME}/.config/ownmesh/** wlk,
-    deny @{HOME}/.local/state/ownmesh/** wlk,
-    deny @{HOME}/.local/state/ownmesh/keystore/** r,
+    # Deny w on immediate ancestors and on the OwnMesh directories themselves
+    # so a confined workload cannot rename ~/.config/ownmesh or
+    # ~/.local/state/ownmesh out from under the path-based denies below.
+    # Note: persistent PTY supervision (ownmesh-session-host) writes under
+    # session-supervisor/ and @{run}/user/*/ownmesh/, so run in complain mode
+    # before enforcing if you use persistent sessions.
+    deny @{HOME}/.config/ w,
+    deny @{HOME}/.local/ w,
+    deny @{HOME}/.local/state/ w,
+    deny @{run}/user/[0-9]*/ w,
+    deny @{HOME}/.config/ownmesh{,/,/**} wlk,
+    deny @{HOME}/.local/state/ownmesh{,/,/**} wlk,
+    deny @{HOME}/.local/state/ownmesh/keystore{,/,/**} r,
     deny @{HOME}/.local/state/ownmesh/**/.unlock r,
+    deny @{HOME}/.local/state/ownmesh/{auth-session.json,ipc-credentials.json,ipc-management.cred} r,
+    deny @{run}/user/[0-9]*/ownmesh{,/,/**} w,
     deny /run/ownmesh/broker.sock w,
     deny capability sys_admin,
     deny capability sys_module,
