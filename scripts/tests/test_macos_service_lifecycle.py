@@ -179,6 +179,19 @@ def main() -> int:
         assert uninstalled.get("installed") is False, uninstalled
         assert not plist.exists(), f"LaunchAgent plist survived uninstall at {plist}"
 
+        # Independently prove IPC is offline and launchd no longer has the job
+        # BEFORE best-effort cleanup runs.
+        post_status = run_cmd([str(ownmeshd), "status"], env=env, check=False)
+        assert post_status.returncode != 0, (
+            f"ownmeshd remained reachable after uninstall: {post_status.stdout}"
+        )
+        uid = str(os.getuid())
+        for domain in (f"gui/{uid}", f"user/{uid}"):
+            probe = run_cmd(["launchctl", "print", f"{domain}/{SERVICE_LABEL}"], env=env, check=False)
+            assert probe.returncode != 0, (
+                f"LaunchAgent job remained loaded in {domain} after uninstall:\n{probe.stdout}"
+            )
+
         print("macOS LaunchAgent + ownmeshd IPC lifecycle test PASSED")
         return 0
     except Exception:

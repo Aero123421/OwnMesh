@@ -533,8 +533,9 @@ impl<'a, R: ProcessRunner> ServiceManager<'a, R> {
             return if out.success() {
                 Ok(())
             } else {
+                let detail = format!("{}{}", out.stdout.trim(), out.stderr.trim());
                 Err(format!(
-                    "schtasks /Run failed (status {}); verify the current-user task exists",
+                    "schtasks /Run failed (status {}): {detail}",
                     out.status
                 ))
             };
@@ -574,16 +575,22 @@ impl<'a, R: ProcessRunner> ServiceManager<'a, R> {
         }
         #[cfg(windows)]
         {
-            let task = windows_installed_task_name(self.runner)?.unwrap_or(SERVICE_TASK_NAME);
+            let Some(task) = windows_installed_task_name(self.runner)? else {
+                return Err("no OwnMesh scheduled task is installed".into());
+            };
             let out = self.runner.run("schtasks", &["/End", "/TN", task])?;
-            // /End may fail if not running — treat as soft success when task exists.
-            if out.success()
-                || out.stdout.to_ascii_lowercase().contains("not running")
-                || out.stderr.to_ascii_lowercase().contains("not running")
-            {
+            // `schtasks /End` localizes its "not running" error text (e.g. Japanese
+            // Windows). When the task exists, allow `/End` non-zero to proceed to
+            // `run_lifecycle`'s authoritative IPC offline verification so a truly
+            // stuck daemon still fails closed without breaking non-English locales.
+            if out.success() || query_windows_tasks(self.runner)?.contains(task) {
                 return Ok(());
             }
-            return Err(format!("schtasks /End failed (status {})", out.status));
+            let detail = format!("{}{}", out.stdout.trim(), out.stderr.trim());
+            return Err(format!(
+                "schtasks /End failed (status {}): {detail}",
+                out.status
+            ));
         }
         #[cfg(target_os = "macos")]
         {
@@ -630,10 +637,20 @@ impl<'a, R: ProcessRunner> ServiceManager<'a, R> {
             if !unit_path.is_file() {
                 return DescriptorState::Drift("unit file is missing".into());
             }
-            return if systemd_unit_body_matches(&unit_path, &plan.descriptor_body) {
-                DescriptorState::Current
+            if !systemd_unit_body_matches(&unit_path, &plan.descriptor_body) {
+                return DescriptorState::Drift(
+                    "unit body differs from the generated descriptor".into(),
+                );
+            }
+            let disabled = self
+                .runner
+                .run("systemctl", &["--user", "is-enabled", SERVICE_UNIT_NAME])
+                .ok()
+                .is_some_and(|o| o.stdout.trim() == "disabled");
+            return if disabled {
+                DescriptorState::Drift("systemd user unit is disabled".into())
             } else {
-                DescriptorState::Drift("unit body differs from the generated descriptor".into())
+                DescriptorState::Current
             };
         }
         #[cfg(target_os = "macos")]
@@ -1439,6 +1456,10 @@ fn uninstall_windows<R: ProcessRunner + ?Sized>(runner: &R) -> Result<(), String
         if !present {
             continue;
         }
+        // `schtasks /Delete` leaves an already-running process alive, so stop
+        // the task before deleting its registration; `run_uninstall` then
+        // verifies IPC is actually offline before removing `user-service.json`.
+        let _ = runner.run("schtasks", &["/End", "/TN", task]);
         let out = runner.run("schtasks", &["/Delete", "/TN", task, "/F"])?;
         if !out.success() && query_windows_tasks(runner)?.contains(task) {
             return Err(format!(
@@ -1808,22 +1829,16 @@ fn probe_linux(runner: &impl ProcessRunner) -> Result<ServiceStatusSnapshot, Str
     let file_present = unit_path.is_file();
     let enabled = runner
         .run("systemctl", &["--user", "is-enabled", SERVICE_UNIT_NAME])
-        .map(|o| o.success() && o.stdout.trim() == "enabled")
-        .unwrap_or(false);
+        .ok()
+        .is_some_and(|o| o.success() && o.stdout.trim() == "enabled");
     let installed = file_present || enabled;
     let active = runner
         .run("systemctl", &["--user", "is-active", SERVICE_UNIT_NAME])
         .ok();
-    let running = match active {
-        Some(o) if o.success() && o.stdout.trim() == "active" => Some(true),
-        Some(_) if installed => Some(false),
-        _ => {
-            if installed {
-                Some(false)
-            } else {
-                None
-            }
-        }
+    let running = match active.as_ref().map(|o| o.stdout.trim()) {
+        Some("active" | "activating" | "reloading" | "refreshing") => Some(true),
+        Some("inactive" | "failed" | "unknown") => Some(false),
+        _ => None,
     };
     Ok(ServiceStatusSnapshot {
         platform: "linux".into(),
@@ -3735,6 +3750,13 @@ RestrictNamespaces=yes\nProtectProc=invisible\nExecStart=/bin/true\n",
                 });
             }
             if args.first() == Some(&"/Query") {
+                return Ok(CommandOutput {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            if args.first() == Some(&"/End") {
                 return Ok(CommandOutput {
                     status: 0,
                     stdout: String::new(),

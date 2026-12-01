@@ -445,6 +445,18 @@ fn run_uninstall(
              the install record was kept so `ownmesh service uninstall` can be retried",
         );
     }
+    // Authoritative liveness check (critical on Windows where `schtasks /Delete`
+    // leaves a running process alive and `probe_windows` returns `running: None`).
+    if let Err(error) = wait_for_daemon_state(paths, false, lifecycle_timeout(Lifecycle::Stop)) {
+        return fail(
+            cli,
+            "service uninstall",
+            &format!(
+                "descriptor removed but ownmeshd is still answering local IPC ({error}); \
+                 the install record was kept so `ownmesh service uninstall` can be retried"
+            ),
+        );
+    }
 
     remove_service_record(paths).map_err(|e| {
         eprintln!("service uninstall: {e}");

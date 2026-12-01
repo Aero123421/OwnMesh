@@ -67,6 +67,11 @@ class PlannerTests(unittest.TestCase):
         tui = plan.plan_from_files(["crates/ownmesh-tui/src/worker/suspend.rs"])
         self.assertTrue(tui["rust_platform_macos"])
         self.assertTrue(tui["rust_platform_windows"])
+        # Editing Windows installer or Windows lifecycle test must trigger Windows CI.
+        win_inst = plan.plan_from_files(["scripts/tests/test_installers.py"])
+        self.assertTrue(win_inst["rust_platform_windows"])
+        win_svc = plan.plan_from_files(["scripts/tests/test_windows_service_lifecycle.py"])
+        self.assertTrue(win_svc["rust_platform_windows"])
 
     def test_schema_change_enables_both_implementations(self):
         p = plan.plan_from_files(["spec-bundle/schemas/mcp.json"])

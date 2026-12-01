@@ -102,6 +102,8 @@ WINDOWS_SENSITIVE = (
     "crates/ownmesh/src/commands/service/",
     "crates/ownmesh/src/commands/privileged",
     "crates/ownmesh-tui/",
+    "scripts/tests/test_windows_service_lifecycle.py",
+    "scripts/tests/test_installers.py",
     "installers/",
     "packaging/",
 )

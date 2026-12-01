@@ -636,7 +636,14 @@ pub enum ServiceCmd {
 #[derive(Debug, Subcommand)]
 pub enum PrivilegedCmd {
     /// Install the privileged broker.
-    Install,
+    Install {
+        /// Non-root daemon account UID (Unix only; defaults to non-root SUDO_UID under sudo).
+        #[arg(long)]
+        daemon_uid: Option<u32>,
+        /// Non-root daemon account GID (Unix only; defaults to non-root SUDO_GID under sudo).
+        #[arg(long)]
+        daemon_gid: Option<u32>,
+    },
     /// Show broker status.
     Status,
     /// Uninstall the broker.
