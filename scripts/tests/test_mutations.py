@@ -250,6 +250,22 @@ class CheckerMutationTests(unittest.TestCase):
         with _Mutation(".github/workflows/release.yml", mutate):
             _must_fail("publish if: always()")
 
+    def test_mutation_sbom_artifact_not_downloaded_by_publish_fails(self) -> None:
+        # Issue #326: an SBOM artifact outside publish's `release-*` pattern
+        # never reaches dist/, so the formal release cannot publish SBOMs.
+        def mutate(text: str) -> str:
+            return text.replace("name: release-sbom\n", "name: sbom-release\n", 1)
+
+        with _Mutation(".github/workflows/release.yml", mutate):
+            _must_fail("SBOM artifact not downloaded by publish (#326)")
+
+    def test_mutation_eligibility_artifact_leaks_into_dist_fails(self) -> None:
+        def mutate(text: str) -> str:
+            return text.replace("name: eligibility-proof\n", "name: release-eligibility\n", 1)
+
+        with _Mutation(".github/workflows/release.yml", mutate):
+            _must_fail("eligibility evidence downloaded into release assets")
+
     def test_mutation_reusable_ci_gate_reintroduced_fails(self) -> None:
         def mutate(text: str) -> str:
             return text.replace(

@@ -1475,7 +1475,11 @@ pub async fn run(
         let _ = presence.send_replace(AgentRoutePresence::Offline);
     }
     // Detached remote ops outlive every session but not the daemon.
-    config.remote_ops.cancel.cancel_all().await;
+    if contained.is_some() {
+        config.remote_ops.cancel.cancel_all().await;
+    } else {
+        config.remote_ops.cancel.cancel_for_shutdown().await;
+    }
     contained
 }
 
@@ -1700,18 +1704,41 @@ async fn wait_for_type(
     .map_err(|_| format!("timed out waiting for handshake message '{expected}'"))?
 }
 
+/// What a plain daemon shutdown does to a registered remote operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnShutdown {
+    /// Signal cancellation so the op tears down its process tree (#332).
+    Cancel,
+    /// Leave the op unsignalled; it is dropped with the runtime exactly as on
+    /// a crash. A transfer session reads its signal as an authoritative
+    /// controller cancel (Room `cancel` frame plus `.part` removal), so a
+    /// restart must never raise it: the durable journal is the resume cursor
+    /// and the coordinator fences a fresh epoch after reconnect.
+    Abandon,
+}
+
+impl OnShutdown {
+    fn for_capability(capability: &str) -> Self {
+        if capability == "transfer.start" {
+            Self::Abandon
+        } else {
+            Self::Cancel
+        }
+    }
+}
+
 /// In-flight remote operation cancellation handles live outside the runtime mutex
 /// so cancel can interrupt a long command without waiting for dispatch to finish.
 #[derive(Default)]
 struct CancelRegistry {
-    inner: Mutex<HashMap<String, watch::Sender<bool>>>,
+    inner: Mutex<HashMap<String, (watch::Sender<bool>, OnShutdown)>>,
 }
 
 impl CancelRegistry {
-    async fn register(&self, operation_id: &str) -> watch::Receiver<bool> {
+    async fn register(&self, operation_id: &str, on_shutdown: OnShutdown) -> watch::Receiver<bool> {
         let (tx, rx) = watch::channel(false);
         let mut guard = self.inner.lock().await;
-        if let Some(prev) = guard.insert(operation_id.to_owned(), tx) {
+        if let Some((prev, _)) = guard.insert(operation_id.to_owned(), (tx, on_shutdown)) {
             let _ = prev.send(true);
         }
         rx
@@ -1719,7 +1746,7 @@ impl CancelRegistry {
 
     async fn cancel(&self, operation_id: &str) -> bool {
         let guard = self.inner.lock().await;
-        if let Some(tx) = guard.get(operation_id) {
+        if let Some((tx, _)) = guard.get(operation_id) {
             let _ = tx.send(true);
             true
         } else {
@@ -1732,9 +1759,21 @@ impl CancelRegistry {
         guard.remove(operation_id);
     }
 
+    /// Containment keeps the daemon (and local IPC) alive, so every op,
+    /// including transfer sessions, must stop.
     async fn cancel_all(&self) {
-        for tx in self.inner.lock().await.values() {
+        for (tx, _) in self.inner.lock().await.values() {
             let _ = tx.send(true);
+        }
+    }
+
+    /// A plain shutdown ends the process; only ops that own external
+    /// resources (process trees) need an explicit signal.
+    async fn cancel_for_shutdown(&self) {
+        for (tx, on_shutdown) in self.inner.lock().await.values() {
+            if *on_shutdown == OnShutdown::Cancel {
+                let _ = tx.send(true);
+            }
         }
     }
 }
@@ -2508,7 +2547,13 @@ async fn handle_live_frame(
             // Register cancel before spawn so a concurrent cancel cannot miss the
             // window between accept and dispatch start.
             let operation_id = request.operation_id.to_string();
-            let cancel_rx = ops.cancel.register(&operation_id).await;
+            let cancel_rx = ops
+                .cancel
+                .register(
+                    &operation_id,
+                    OnShutdown::for_capability(&request.capability),
+                )
+                .await;
             let correlation_owned = correlation.to_owned();
             let finish_tx = finish_tx.clone();
             let device_id = config.device_id.clone();

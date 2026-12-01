@@ -813,10 +813,10 @@ def main() -> int:
             env_marker = f"E2ENV_{marker}"
             if os.name == "nt":
                 program = "cmd.exe"
-                args = ["/c", "echo", f"{marker}-%OWNMESH_E2_ENV%"]
+                args = ["/c", "echo", f"{marker}-%E2_LOOPBACK_ENV%"]
             else:
                 program = "/bin/sh"
-                args = ["-c", f'printf "%s" "{marker}-$OWNMESH_E2_ENV"']
+                args = ["-c", f'printf "%s" "{marker}-$E2_LOOPBACK_ENV"']
             cmd_sc = structured(
                 mcp_call(
                     issuer,
@@ -827,7 +827,7 @@ def main() -> int:
                         "workspace_id": "ws_default",
                         "program": program,
                         "args": args,
-                        "env": {"OWNMESH_E2_ENV": env_marker},
+                        "env": {"E2_LOOPBACK_ENV": env_marker},
                         "async": True,
                         "idempotency_key": f"idem_cmd_{marker}",
                     },
@@ -1418,55 +1418,57 @@ def main() -> int:
                     f"live PTY session must produce real process output containing {live_marker}"
                 )
 
-            # E5 multi-observer: the explicitly workspace-granted second
-            # principal attaches read-only to the same live process and receives
-            # its bounded replay. It cannot acquire controller implicitly.
-            other_obs_sc = structured(
-                mcp_call(
-                    issuer,
-                    access_token_other,
-                    "ownmesh_session_attach",
-                    {
-                        "device_id": device_id,
-                        "session_id": ses_id,
-                        "role": "observer",
-                        "workspace_id": "ws_default",
-                        "async": True,
-                        "idempotency_key": f"idem_ses_other_obs_{marker}",
-                    },
-                    rpc_id=98,
-                )
-            )
-            other_obs_done = wait_operation(
-                issuer, access_token_other, str(other_obs_sc.get("operation_id") or ""), want={"completed"}
-            )
-            if "observer" not in json.dumps(other_obs_done).lower():
-                raise RuntimeError(f"second principal observer attach failed: {other_obs_done}")
-            other_rep_sc = structured(
-                mcp_call(
-                    issuer,
-                    access_token_other,
+            # E5/#325: a workspace grant is not a session invitation. The
+            # workspace-granted second principal is not a reader of the owner's
+            # live session, so a self-service observer attach and its replay
+            # must fail closed without exposing live process output.
+            for uninvited_rpc, uninvited_tool, uninvited_args in [
+                (98, "ownmesh_session_attach", {"role": "observer"}),
+                (
+                    99,
                     "ownmesh_session_replay",
                     {
-                        "device_id": device_id,
-                        "session_id": ses_id,
-                        "workspace_id": "ws_default",
                         "from_seq": 1,
                         "max_chunks": 1,
                         "sidecar_cursor": 0,
                         "max_bytes": 1024,
                         "raw_sidecar": True,
-                        "async": True,
-                        "idempotency_key": f"idem_ses_other_replay_{marker}",
                     },
-                    rpc_id=99,
+                ),
+            ]:
+                uninvited_sc = structured(
+                    mcp_call(
+                        issuer,
+                        access_token_other,
+                        uninvited_tool,
+                        {
+                            "device_id": device_id,
+                            "session_id": ses_id,
+                            "workspace_id": "ws_default",
+                            "async": True,
+                            "idempotency_key": f"idem_ses_uninvited_{uninvited_tool}_{marker}",
+                            **uninvited_args,
+                        },
+                        rpc_id=uninvited_rpc,
+                    )
                 )
-            )
-            other_rep_done = wait_operation(
-                issuer, access_token_other, str(other_rep_sc.get("operation_id") or ""), want={"completed"}
-            )
-            if live_marker.encode() not in sidecar_bytes(other_rep_done):
-                raise RuntimeError(f"observer replay must expose live process output: {other_rep_done}")
+                uninvited_done = wait_operation(
+                    issuer,
+                    access_token_other,
+                    str(uninvited_sc.get("operation_id") or ""),
+                    want={"failed", "denied"},
+                    timeout_s=20,
+                )
+                if str(uninvited_done.get("status")) not in {"failed", "denied"}:
+                    raise RuntimeError(
+                        f"uninvited principal {uninvited_tool} must fail closed: {uninvited_done}"
+                    )
+                if live_marker in json.dumps(uninvited_done) or live_marker.encode() in sidecar_bytes(
+                    uninvited_done
+                ):
+                    raise RuntimeError(
+                        f"uninvited principal {uninvited_tool} leaked live output: {uninvited_done}"
+                    )
 
             # Second session for observer lease checks (interactive shell).
             lease_sc = structured(
@@ -2709,31 +2711,32 @@ def main() -> int:
             page_digest = page_data.get("sha256")
             if not isinstance(page_digest, str) or len(page_digest) != 64 or page_data.get("next_cursor") != 1 or '"truncated": true' not in page_dump:
                 raise RuntimeError(f"review page missing bounded cursor/digest: {page_sc}")
-            full_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
-                "device_id": device_id, "review_id": review_id, "cursor": 0, "max_bytes": 49_152,
-                "idempotency_key": f"idem_review_page_full_{marker}",
-            }, rpc_id=102))
-            full_page = wait_operation(issuer, access_token, str(full_started.get("operation_id") or ""), want={"completed"})
-            full_page_data = full_page.get("data") if isinstance(full_page.get("data"), dict) else {}
-            tail_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
-                "device_id": device_id, "review_id": review_id, "cursor": int(full_page_data.get("next_cursor") or 0), "max_bytes": 49_152,
-                "idempotency_key": f"idem_review_page_tail_{marker}",
-            }, rpc_id=103))
-            tail_page = wait_operation(issuer, access_token, str(tail_started.get("operation_id") or ""), want={"completed"})
-            typed_chunks, typed_bytes = review_chunk_bytes(full_page_data)
-            tail_data = tail_page.get("data") if isinstance(tail_page.get("data"), dict) else {}
-            tail_chunks, tail_bytes = review_chunk_bytes(tail_data)
-            typed_chunks.extend(tail_chunks)
-            typed_bytes += tail_bytes
-            final_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
-                "device_id": device_id, "review_id": review_id, "cursor": int(tail_data.get("next_cursor") or 0), "max_bytes": 49_152,
-                "idempotency_key": f"idem_review_page_final_{marker}",
-            }, rpc_id=104))
-            final_page = wait_operation(issuer, access_token, str(final_started.get("operation_id") or ""), want={"completed"})
-            final_data = final_page.get("data") if isinstance(final_page.get("data"), dict) else {}
-            final_chunks, final_bytes = review_chunk_bytes(final_data)
-            typed_chunks.extend(final_chunks)
-            typed_bytes += final_bytes
+            # Each page is device-bounded below the requested max_bytes; follow
+            # the authoritative cursor until the spool is exhausted.
+            typed_chunks: list[dict[str, object]] = []
+            typed_bytes = b""
+            review_cursor = 0
+            review_pages: list[dict[str, object]] = []
+            for page_index in range(64):
+                page_started = structured(mcp_call(issuer, access_token, "ownmesh_review_page", {
+                    "device_id": device_id, "review_id": review_id, "cursor": review_cursor, "max_bytes": 49_152,
+                    "idempotency_key": f"idem_review_page_walk_{page_index}_{marker}",
+                }, rpc_id=102 + page_index))
+                walk_page = wait_operation(issuer, access_token, str(page_started.get("operation_id") or ""), want={"completed"})
+                walk_data = walk_page.get("data") if isinstance(walk_page.get("data"), dict) else {}
+                review_pages.append(walk_data)
+                walk_chunks, walk_bytes = review_chunk_bytes(walk_data)
+                typed_chunks.extend(walk_chunks)
+                typed_bytes += walk_bytes
+                next_review_cursor = int(walk_data.get("next_cursor") or 0)
+                if walk_data.get("truncated") is not True:
+                    break
+                if next_review_cursor <= review_cursor:
+                    raise RuntimeError(f"review page cursor did not advance: {walk_page}")
+                review_cursor = next_review_cursor
+            else:
+                raise RuntimeError("review pages did not reach the end of the bounded spool")
+            full_page = review_pages[0]
             if (
                 not {int(chunk["test_index"]) for chunk in typed_chunks if chunk.get("kind") == "test_stdout" and isinstance(chunk.get("test_index"), int)}.issuperset({0, 2})
                 or b"test[1]: exit=Some(0)" not in typed_bytes

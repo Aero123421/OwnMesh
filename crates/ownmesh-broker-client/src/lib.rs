@@ -41,7 +41,7 @@ pub use transport::{
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -49,7 +49,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -177,24 +177,23 @@ impl CapabilitySigningKey {
     /// Generate a fresh capability signing key (broker install / first run).
     #[must_use]
     pub fn generate() -> Self {
-        Self {
-            key: SigningKey::generate(&mut OsRng),
-        }
+        // 32 OS-CSPRNG bytes are an Ed25519 secret key (as `SigningKey::generate`).
+        let mut seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(seed.as_mut_slice());
+        let key = SigningKey::from_bytes(&seed);
+        Self { key }
     }
 
     /// Reconstruct from a 32-byte seed.
     pub fn from_bytes(bytes: &[u8]) -> BrokerResult<Self> {
-        if bytes.len() != 32 {
-            return Err(BrokerError::Protocol(format!(
+        let seed = Zeroizing::new(<[u8; 32]>::try_from(bytes).map_err(|_| {
+            BrokerError::Protocol(format!(
                 "capability signing key must be 32 bytes, got {}",
                 bytes.len()
-            )));
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(bytes);
-        Ok(Self {
-            key: SigningKey::from_bytes(&seed),
-        })
+            ))
+        })?);
+        let key = SigningKey::from_bytes(&seed);
+        Ok(Self { key })
     }
 
     /// Raw 32-byte seed (secret).

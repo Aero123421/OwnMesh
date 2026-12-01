@@ -172,8 +172,11 @@ const OP_JOURNAL_RECOVERY_STATE_FIELD: &str = "__ownmesh_recovery_state";
 const OP_JOURNAL_RECOVERED_UNIX_FIELD: &str = "__ownmesh_recovered_unix";
 const OP_JOURNAL_RECOVERABLE_ORPHANED: &str = "recoverable_orphaned";
 
+/// One JSON value per review byte: a page must fit the envelope value cap.
+const REVIEW_PAGE_MAX_BYTES: usize = 16 * 1024;
+const _: () = assert!(REVIEW_PAGE_MAX_BYTES + 2048 < ownmesh_protocol::MAX_JSON_NODES);
 fn review_page_limit() -> usize {
-    48 * 1024
+    REVIEW_PAGE_MAX_BYTES
 }
 
 /// Keep the JSON-encoded spool well below its owner-only file cap. Results are
@@ -4596,7 +4599,7 @@ path or install the tool so detection and execution agree",
             .page(
                 &p.review_id,
                 p.cursor,
-                p.max_bytes.min(48 * 1024),
+                p.max_bytes.min(REVIEW_PAGE_MAX_BYTES),
                 Self::now(),
             )
             .map_err(|message| IpcError::Remote {

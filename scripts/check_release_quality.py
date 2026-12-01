@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 import sys
@@ -88,6 +89,29 @@ def find_mutable_action_pins(workflow_text: str) -> list[str]:
         if not _FULL_SHA_RE.fullmatch(pin):
             mutable.append(ref)
     return mutable
+
+
+def artifact_step_selectors(job: str, action: str) -> list[str]:
+    """Return the ``with: name:``/``pattern:`` of each ``action`` step in one job.
+
+    A download step with neither key downloads every artifact, so it yields
+    ``"*"``. Matching on the parsed step (not a job-wide substring) keeps
+    unrelated keys such as the rust-cache ``key: release-sbom`` from
+    satisfying the artifact-flow checks.
+    """
+    selectors: list[str] = []
+    for step in re.split(r"(?m)^\s*- ", job):
+        if f"{action}@" not in step:
+            continue
+        with_block = step.split("with:", 1)[1] if "with:" in step else ""
+        found = re.findall(r"(?m)^\s+(?:name|pattern):\s*([^\s#]+)", with_block)
+        selectors.extend(found or ["*"])
+    return selectors
+
+
+def artifact_downloaded(name: str, selectors: list[str]) -> bool:
+    """True when an uploaded artifact ``name`` matches any download selector."""
+    return any(fnmatch.fnmatchcase(name, selector) for selector in selectors)
 
 
 def minisign_key_line(pub_text: str) -> str:
@@ -435,6 +459,26 @@ def main() -> int:
     require_text(eligibility_job, "actions: read", "eligibility needs check-read")
     require_text(sbom_job, "cdxgen@11.0.1", "exact-SHA SBOM generation")
     require_text(sbom_job, "--fail-on-error --validate", "SBOM fail-fast validation")
+    # Issue #326: the release SBOM upload must actually reach publish's dist/,
+    # and eligibility evidence must never leak into the published asset set.
+    sbom_uploads = artifact_step_selectors(sbom_job, "actions/upload-artifact")
+    eligibility_uploads = artifact_step_selectors(eligibility_job, "actions/upload-artifact")
+    publish_downloads = artifact_step_selectors(job_block(release, "publish"), "actions/download-artifact")
+    dist_downloads = artifact_step_selectors(
+        job_block(release, "distribution-metadata"), "actions/download-artifact"
+    )
+    require(sbom_uploads != [], "sbom-release must upload its SBOM artifact")
+    require(eligibility_uploads != [], "release-eligibility must upload its evidence artifact")
+    for name in sbom_uploads:
+        require(
+            artifact_downloaded(name, publish_downloads),
+            f"sbom-release artifact {name!r} is never downloaded by publish (#326)",
+        )
+    for name in eligibility_uploads:
+        require(
+            not artifact_downloaded(name, publish_downloads + dist_downloads),
+            f"eligibility artifact {name!r} must not be downloaded into release assets",
+        )
 
     # Shared installer/pinning gates (unchanged trust).
     # Old `rust` matrix job is gone in tiered CI; installer pins now live in

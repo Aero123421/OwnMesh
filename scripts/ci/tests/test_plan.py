@@ -90,6 +90,14 @@ class PlannerTests(unittest.TestCase):
                 p = plan.plan_from_files([f])
                 self.assertTrue(p["release_policy"], f)
 
+    def test_release_signing_key_is_never_docs_only(self):
+        # The minisign trust root lives under docs/ but is pinned by installers
+        # and embedded by self-update; rotating it must run release + security.
+        p = plan.plan_from_files(["docs/release-keys/minisign.pub"])
+        self.assertFalse(p["docs_only"])
+        self.assertTrue(p["release_policy"])
+        self.assertTrue(p["security_boundary"])
+
 
 class LabelBranchingTests(unittest.TestCase):
     def test_no_labels_is_path_filtered(self):

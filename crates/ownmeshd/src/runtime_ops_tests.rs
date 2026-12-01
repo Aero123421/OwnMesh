@@ -1,4 +1,4 @@
-//! Regression tests for filesystem and log operation results (#361).
+//! Regression tests for filesystem, log (#361) and review page operation results.
 
 use super::*;
 
@@ -50,4 +50,43 @@ async fn rejected_log_arguments_are_invalid_params_not_internal_errors() {
         }
         other => panic!("expected INVALID_PARAMS, got {other:?}"),
     }
+}
+
+/// A maximum-size remote review page (byte arrays spread across the most
+/// chunks a spool may hold) must still be a sendable `operation.result`;
+/// otherwise the Agent refuses its own result and drops the session.
+#[test]
+fn largest_review_page_fits_one_operation_result_envelope() {
+    let per_chunk = REVIEW_PAGE_MAX_BYTES / 64;
+    let page = review_manifest::ReviewResultPage {
+        base_cursor: 0,
+        next_cursor: REVIEW_PAGE_MAX_BYTES as u64,
+        total_bytes: u64::MAX >> 12,
+        truncated: true,
+        sha256: "0".repeat(64),
+        chunks: (0..64)
+            .map(|_| ReviewResultChunk {
+                kind: ResultKind::TestStdout,
+                test_index: Some(0),
+                bytes: vec![0xff; per_chunk],
+            })
+            .collect(),
+    };
+    let envelope = json!({
+        "protocol": "ownmesh.device/1.0",
+        "message_id": "msg_01REVIEWPAGE",
+        "type": "operation.result",
+        "device_id": "dev_review",
+        "correlation_id": "op_01REVIEWPAGE",
+        "seq": 1,
+        "sent_at": "2026-08-06T00:00:02Z",
+        "payload": {
+            "operation_contract": "ownmesh.operation/1.0",
+            "operation_id": "op_01REVIEWPAGE",
+            "status": "completed",
+            "result": page,
+        },
+    });
+    ownmesh_protocol::OperationEnvelope::parse_slice(&serde_json::to_vec(&envelope).unwrap())
+        .expect("a full review page must stay a valid operation.result envelope");
 }
