@@ -3,8 +3,9 @@
 //! The daemon tags vetted developer argv `safe_dev_command`. Under the
 //! Developer preset it additionally binds the command to its registered
 //! workspace root and tags `sandbox_enforced`, but only when this host can
-//! enforce the profile, the caller supplied no environment overlay, and the
-//! root exposes no credentials or daemon state. The persisted
+//! enforce the profile, the caller supplied no environment overlay, the root
+//! exposes no credentials or daemon state, and (for `git`) the repository's own
+//! config runs no program and it has no submodules. The persisted
 //! `ExecParams::sandbox_root` makes the launch carry a read-only workspace
 //! profile, and the exec layer refuses to spawn if it cannot be enforced, so
 //! the policy lift can never run a command unconfined.
@@ -52,6 +53,8 @@ pub(super) struct ExecCandidate<'a> {
     /// Resolved invocation and backing paths of the program.
     pub executables: &'a [&'a Path],
     pub workspace_root: Option<&'a Path>,
+    /// Resolved working directory (the workspace root when absent).
+    pub cwd: Option<&'a Path>,
     /// Caller supplied an environment overlay (`GIT_*`, `CARGO_*`, ... can
     /// redirect a vetted tool to workspace-controlled programs or config).
     pub has_caller_env: bool,
@@ -201,11 +204,26 @@ pub(super) fn exec_admission(
         && !workspace_resident
         && !root_too_broad
         && !names_sensitive_path
+        && git_repo_preflight_passes(candidate, root)
     {
         admission.tags.push(TAG_SANDBOX_ENFORCED.to_owned());
         admission.sandbox_root = Some(root.to_string_lossy().into_owned());
     }
     admission
+}
+
+/// Sandboxed `git` still runs the repository's own filter, diff, and signing
+/// programs, and enters submodules with their own config: the forced
+/// `SANDBOX_GIT_ENV` cannot neutralize arbitrarily named drivers. Grant the
+/// lift only to a repository `ownmesh-fs` resolved inside the workspace and
+/// found free of such config; anything unresolvable falls back to Ask. Runs
+/// last, so Git is spawned only when the lift would otherwise be granted.
+fn git_repo_preflight_passes(candidate: &ExecCandidate<'_>, root: &Path) -> bool {
+    let program = candidate.requested_program.to_ascii_lowercase();
+    if program.strip_suffix(".exe").unwrap_or(&program) != "git" {
+        return true;
+    }
+    ownmesh_fs::preflight_repo_config(candidate.cwd.unwrap_or(root), root).is_ok()
 }
 
 /// Launch profile for a persisted `sandbox_root`: workspace read-only (writes
@@ -271,6 +289,7 @@ mod tests {
                 elevated: false,
                 executables: &[executable],
                 workspace_root: Some(Path::new("/srv/ws")),
+                cwd: None,
                 has_caller_env: false,
                 protected: &protected(),
             },
@@ -279,14 +298,15 @@ mod tests {
     }
 
     fn root_admitted(root: &Path, protected: &ProtectedTrees) -> bool {
-        let args = vec!["status".to_owned()];
+        let args = vec!["-la".to_owned()];
         let candidate = ExecCandidate {
             kind: CommandKind::Structured,
-            requested_program: "git",
+            requested_program: "ls",
             args: &args,
             elevated: false,
-            executables: &[Path::new("/usr/bin/git")],
+            executables: &[Path::new("/usr/bin/ls")],
             workspace_root: Some(root),
+            cwd: None,
             has_caller_env: false,
             protected,
         };
@@ -302,9 +322,9 @@ mod tests {
     fn developer_binds_vetted_commands_to_the_workspace_sandbox() {
         let admission = admit(
             AccessPreset::Developer,
-            "git",
-            &["status"],
-            "/usr/bin/git",
+            "ls",
+            &["-la"],
+            "/usr/bin/ls",
             EnforcementTier::Full,
         );
         assert_eq!(admission.tags, [TAG_SAFE_DEV_COMMAND, TAG_SANDBOX_ENFORCED]);
@@ -349,6 +369,7 @@ mod tests {
             elevated: false,
             executables: &[],
             workspace_root: Some(Path::new("/srv/ws")),
+            cwd: None,
             has_caller_env: false,
             protected: &protected,
         };
@@ -419,6 +440,7 @@ mod tests {
             elevated: false,
             executables: &[Path::new("/usr/bin/git")],
             workspace_root: Some(Path::new("/srv/ws")),
+            cwd: None,
             has_caller_env: true,
             protected: &protected,
         };

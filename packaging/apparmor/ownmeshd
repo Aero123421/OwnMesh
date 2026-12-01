@@ -78,7 +78,7 @@ profile ownmeshd /{usr/bin,usr/local/bin,usr/lib/ownmesh,@{HOME}/.local/bin}/own
     deny @{HOME}/.local/state/ownmesh{,/,/**} wlk,
     deny @{HOME}/.local/state/ownmesh/keystore{,/,/**} r,
     deny @{HOME}/.local/state/ownmesh/**/.unlock r,
-    deny @{HOME}/.local/state/ownmesh/{auth_session.json,client-credentials.json,management-client.credential} r,
+    deny @{HOME}/.local/state/ownmesh/{auth_session.json*,client-credentials.json*,management-client.credential*} r,
     # User-level binaries and systemd user units run later outside the
     # workload profile: a confined workload must not plant or replace them,
     # nor rename their parent directories to swap in a prepared tree.

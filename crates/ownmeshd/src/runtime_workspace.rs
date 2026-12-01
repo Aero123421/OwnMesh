@@ -98,7 +98,7 @@ pub(super) fn admit_workspace_root(raw: &str, protected: &ProtectedTrees) -> Ipc
 }
 
 impl DaemonRuntime {
-    fn protected_trees(&self) -> ProtectedTrees {
+    pub(super) fn protected_trees(&self) -> ProtectedTrees {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);

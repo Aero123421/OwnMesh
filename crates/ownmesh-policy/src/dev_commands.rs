@@ -49,6 +49,7 @@ const GIT_REJECTED_FLAGS: &[&str] = &[
     "--receive-pack",
     "--open-files-in-pager",
     "--config-env",
+    "--help",
 ];
 /// `git status` options; `-v`/`--verbose` (and abbreviations) print diffs.
 const GIT_STATUS_FLAGS: &[&str] = &[
@@ -174,7 +175,15 @@ fn git_is_safe(args: &[String]) -> bool {
         return false;
     }
     match subcommand.as_str() {
-        "status" => options_allowed(rest, GIT_STATUS_FLAGS, true),
+        // Any `--ignore-submodules` mode but `all` lets Git enter submodules,
+        // whose own config is never inspected.
+        "status" => {
+            options_allowed(rest, GIT_STATUS_FLAGS, true)
+                && !rest.iter().any(|arg| {
+                    arg.strip_prefix("--ignore-submodules=")
+                        .is_some_and(|mode| mode != "all")
+                })
+        }
         "log" => options_allowed(rest, GIT_LOG_FLAGS, true),
         "branch" => options_allowed(rest, GIT_BRANCH_FLAGS, false),
         other => GIT_METADATA_SUBCOMMANDS.contains(&other),
@@ -240,6 +249,8 @@ mod tests {
     fn metadata_inspection_commands_are_tagged() {
         assert!(safe("git", &["status"]));
         assert!(safe("git", &["status", "--porcelain=v2", "-b"]));
+        assert!(safe("git", &["status", "--ignore-submodules"]));
+        assert!(safe("git", &["status", "--ignore-submodules=all"]));
         assert!(safe("git", &["log", "--oneline", "-n", "5"]));
         assert!(safe("git", &["log", "-n5", "--format=%H %s", "main"]));
         assert!(safe("git", &["log", "-20", "--name-status", "--", "src"]));
@@ -286,6 +297,9 @@ mod tests {
             ("git", &["status", "--verbose"]),
             ("git", &["status", "--verb"]),
             ("git", &["status", "-sv"]),
+            ("git", &["status", "--ignore-submodules=none"]),
+            ("git", &["status", "--ignore-submodules=dirty"]),
+            ("git", &["status", "--ignore-submodules=untracked"]),
             ("git", &["branch", "new-branch"]),
             ("git", &["branch", "-D", "main"]),
             ("git", &["branch", "--edit-description"]),

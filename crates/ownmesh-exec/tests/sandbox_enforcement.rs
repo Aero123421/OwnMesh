@@ -204,7 +204,7 @@ mod live {
             probes["clone_newuser"], EPERM,
             "seccomp must refuse clone(CLONE_NEWUSER)"
         );
-        assert_eq!(probes["git_config_count"], "5", "git hardening env");
+        assert_eq!(probes["git_config_count"], "11", "git hardening env");
         let tmpdir = Path::new(&probes["tmpdir"]);
         assert!(tmpdir
             .file_name()

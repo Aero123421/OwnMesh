@@ -3,7 +3,8 @@
 //! The filter validates `seccomp_data.arch` (killing on mismatch and on the
 //! x86 x32 ABI), returns `EPERM` for kernel-attack-surface and
 //! sandbox-escape syscalls, refuses namespace creation through `clone(2)` and
-//! `clone3(2)`, filters `socket(2)` by [`NetworkPolicy`], and blocks terminal
+//! `clone3(2)`, filters `socket(2)` by [`NetworkPolicy`] (family, type, and
+//! protocol), and blocks terminal
 //! input injection ioctls. Only the low 32 bits of each argument are compared;
 //! both supported architectures are little-endian.
 
@@ -25,6 +26,7 @@ const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0: u32 = 16;
 const OFFSET_ARG1: u32 = 24;
+const OFFSET_ARG2: u32 = 32;
 
 pub(crate) const RET_KILL_PROCESS: u32 = 0x8000_0000;
 pub(crate) const RET_ALLOW: u32 = 0x7fff_0000;
@@ -33,6 +35,8 @@ const RET_ERRNO: u32 = 0x0005_0000;
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 10;
 const SOCK_STREAM: u32 = 1;
+const IPPROTO_IP: u32 = 0;
+const IPPROTO_TCP: u32 = 6;
 /// `socket(2)` type bits below `SOCK_NONBLOCK`/`SOCK_CLOEXEC`.
 const SOCK_TYPE_MASK: u32 = 0xf;
 /// Every `CLONE_NEW*` flag. All fit in the low 32 bits of the `clone(2)`
@@ -198,15 +202,20 @@ pub(crate) fn build_filter(arch: &ArchTable, network: NetworkPolicy) -> Vec<libc
         NetworkPolicy::LoopbackProxy { .. } => {
             // TCP reachability is narrowed to the proxy port by Landlock,
             // which governs only TCP: every other socket type (UDP, raw,
-            // SCTP via `SOCK_SEQPACKET`) is refused here.
+            // `SOCK_SEQPACKET`) and every other stream protocol (SCTP 132,
+            // MPTCP 262) is refused here. Only `IPPROTO_IP` (0, the TCP
+            // default for `SOCK_STREAM`) and `IPPROTO_TCP` pass.
             program.extend([
-                insn(JMP_JEQ_K, 0, 8, arch.socket),
+                insn(JMP_JEQ_K, 0, 11, arch.socket),
                 insn(LD_W_ABS, 0, 0, OFFSET_ARG0),
                 insn(JMP_JEQ_K, 1, 0, AF_INET),
-                insn(JMP_JEQ_K, 0, 3, AF_INET6),
+                insn(JMP_JEQ_K, 0, 6, AF_INET6),
                 insn(LD_W_ABS, 0, 0, OFFSET_ARG1),
                 insn(ALU_AND_K, 0, 0, SOCK_TYPE_MASK),
-                insn(JMP_JEQ_K, 1, 0, SOCK_STREAM),
+                insn(JMP_JEQ_K, 0, 3, SOCK_STREAM),
+                insn(LD_W_ABS, 0, 0, OFFSET_ARG2),
+                insn(JMP_JEQ_K, 2, 0, IPPROTO_IP),
+                insn(JMP_JEQ_K, 1, 0, IPPROTO_TCP),
                 insn(RET_K, 0, 0, errno(libc::EACCES)),
                 insn(RET_K, 0, 0, RET_ALLOW),
             ]);
@@ -280,12 +289,13 @@ mod tests {
     use super::*;
 
     /// Minimal classic-BPF interpreter for the opcodes this builder emits.
-    fn run(filter: &[libc::sock_filter], arch: u32, nr: u32, args: [u32; 2]) -> u32 {
+    fn run(filter: &[libc::sock_filter], arch: u32, nr: u32, args: [u32; 3]) -> u32 {
         let load = |offset: u32| match offset {
             OFFSET_NR => nr,
             OFFSET_ARCH => arch,
             OFFSET_ARG0 => args[0],
             OFFSET_ARG1 => args[1],
+            OFFSET_ARG2 => args[2],
             other => panic!("unexpected load offset {other}"),
         };
         let (mut pc, mut acc) = (0_usize, 0_u32);
@@ -368,23 +378,23 @@ mod tests {
         for table in [&X86_64, &AARCH64] {
             let filter = build_filter(table, NetworkPolicy::Unrestricted);
             assert!(filter.len() < 256);
-            assert_eq!(run(&filter, 0xdead, 0, [0, 0]), RET_KILL_PROCESS);
+            assert_eq!(run(&filter, 0xdead, 0, [0, 0, 0]), RET_KILL_PROCESS);
             for (name, nr) in table.blocked {
                 assert_eq!(
-                    run(&filter, table.audit_arch, *nr, [0, 0]),
+                    run(&filter, table.audit_arch, *nr, [0, 0, 0]),
                     errno(libc::EPERM),
                     "{name} must be denied"
                 );
             }
-            assert_eq!(run(&filter, table.audit_arch, 0, [0, 0]), RET_ALLOW);
+            assert_eq!(run(&filter, table.audit_arch, 0, [0, 0, 0]), RET_ALLOW);
             assert_eq!(
-                run(&filter, table.audit_arch, table.socket, [AF_INET, 1]),
+                run(&filter, table.audit_arch, table.socket, [AF_INET, 1, 0]),
                 RET_ALLOW
             );
         }
         let filter = build_filter(&X86_64, NetworkPolicy::None);
         assert_eq!(
-            run(&filter, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 41, [2, 1]),
+            run(&filter, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 41, [2, 1, 0]),
             RET_KILL_PROCESS
         );
     }
@@ -394,7 +404,7 @@ mod tests {
         let filter = build_filter(&X86_64, NetworkPolicy::None);
         for family in [1, AF_INET, AF_INET6, 16, 17, 40, 31] {
             assert_eq!(
-                run(&filter, AUDIT_ARCH_X86_64, X86_64.socket, [family, 1]),
+                run(&filter, AUDIT_ARCH_X86_64, X86_64.socket, [family, 1, 0]),
                 errno(libc::EACCES)
             );
         }
@@ -407,8 +417,14 @@ mod tests {
         const SOCK_SEQPACKET: u32 = 5;
         const SOCK_NONBLOCK_CLOEXEC: u32 = 0o4000 | 0o2_000_000;
         let filter = build_filter(&AARCH64, NetworkPolicy::LoopbackProxy { port: 3128 });
-        let socket =
-            |family, kind| run(&filter, AUDIT_ARCH_AARCH64, AARCH64.socket, [family, kind]);
+        let socket = |family, kind| {
+            run(
+                &filter,
+                AUDIT_ARCH_AARCH64,
+                AARCH64.socket,
+                [family, kind, IPPROTO_IP],
+            )
+        };
         for family in [AF_INET, AF_INET6] {
             assert_eq!(socket(family, SOCK_STREAM), RET_ALLOW);
             assert_eq!(
@@ -429,6 +445,36 @@ mod tests {
     }
 
     #[test]
+    fn proxy_policy_allows_only_tcp_stream_protocols() {
+        const IPPROTO_SCTP: u32 = 132;
+        const IPPROTO_MPTCP: u32 = 262;
+        for table in [&X86_64, &AARCH64] {
+            let filter = build_filter(table, NetworkPolicy::LoopbackProxy { port: 3128 });
+            for family in [AF_INET, AF_INET6] {
+                let socket = |protocol| {
+                    run(
+                        &filter,
+                        table.audit_arch,
+                        table.socket,
+                        [family, SOCK_STREAM, protocol],
+                    )
+                };
+                assert_eq!(socket(IPPROTO_IP), RET_ALLOW);
+                assert_eq!(socket(IPPROTO_TCP), RET_ALLOW);
+                for protocol in [IPPROTO_SCTP, IPPROTO_MPTCP, 17, 255] {
+                    assert_eq!(socket(protocol), errno(libc::EACCES), "{protocol}");
+                }
+            }
+            // Non-socket syscalls skip the whole socket block intact.
+            assert_eq!(run(&filter, table.audit_arch, 0, [0, 0, 0]), RET_ALLOW);
+            assert_eq!(
+                run(&filter, table.audit_arch, table.ioctl, [0, TIOCSTI, 0]),
+                errno(libc::EPERM)
+            );
+        }
+    }
+
+    #[test]
     fn namespace_clones_are_denied_but_threads_and_forks_pass() {
         // glibc pthread_create / fork / posix_spawn flag sets.
         const THREAD: u32 = 0x003d_0f00;
@@ -441,7 +487,7 @@ mod tests {
                 NetworkPolicy::Unrestricted,
             ] {
                 let filter = build_filter(table, network);
-                let clone = |flags| run(&filter, table.audit_arch, table.clone, [flags, 0]);
+                let clone = |flags| run(&filter, table.audit_arch, table.clone, [flags, 0, 0]);
                 for flags in [THREAD, FORK, VFORK] {
                     assert_eq!(clone(flags), RET_ALLOW, "{flags:#x}");
                 }
@@ -452,7 +498,7 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    run(&filter, table.audit_arch, table.clone3, [0, 0]),
+                    run(&filter, table.audit_arch, table.clone3, [0, 0, 0]),
                     errno(libc::ENOSYS)
                 );
             }
@@ -475,7 +521,7 @@ mod tests {
     #[test]
     fn terminal_injection_ioctls_are_denied_but_others_pass() {
         let filter = build_filter(&X86_64, NetworkPolicy::None);
-        let ioctl = |request| run(&filter, AUDIT_ARCH_X86_64, X86_64.ioctl, [0, request]);
+        let ioctl = |request| run(&filter, AUDIT_ARCH_X86_64, X86_64.ioctl, [0, request, 0]);
         assert_eq!(ioctl(TIOCSTI), errno(libc::EPERM));
         assert_eq!(ioctl(TIOCLINUX), errno(libc::EPERM));
         assert_eq!(ioctl(0x5401), RET_ALLOW); // TCGETS

@@ -352,6 +352,58 @@ fn resolve_repo_context(
     })
 }
 
+/// Preflight for running `git` in `cwd` outside this module (the daemon's
+/// sandboxed auto-run), where Git's own discovery and the caller's argv decide
+/// what runs. Succeeds only when discovery from `cwd`, which never climbs above
+/// `workspace_root`, finds a repository inside `workspace_root` whose own config
+/// runs no program (see [`reject_unsafe_repo_config`]) and that has no
+/// submodules. Git enters a submodule with that submodule's uninspected config,
+/// and a per-submodule `ignore` setting overrides any config default that would
+/// skip it, so a repository with a `.gitmodules`, a `modules` store, or a
+/// gitlink in its index is refused.
+pub fn preflight_repo_config(cwd: &Path, workspace_root: &Path) -> FsResult<()> {
+    let ws = WorkspaceRoot::new(workspace_root, true)?;
+    let cwd = dunce_canonicalize(cwd).map_err(|source| FsError::Io {
+        path: Some(cwd.to_path_buf()),
+        source,
+    })?;
+    let rel = strip_workspace_root(&cwd, ws.root())
+        .ok_or_else(|| FsError::EscapesWorkspace(cwd.clone()))?;
+    let repo = resolve_repo_context(&ws, rel, false)?;
+    for marker in [
+        repo.root.join(".gitmodules"),
+        repo.common_dir.join("modules"),
+    ] {
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => return Err(FsError::GitSubmodules),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FsError::Io {
+                    path: Some(marker),
+                    source,
+                })
+            }
+        }
+    }
+    // A gitlink can exist without `.gitmodules` (`git add` of a nested
+    // repository). Listing only modes keeps the scan small; an index too large
+    // to list fails closed.
+    let (modes, truncated) = run_git_capped_in_context(
+        &repo,
+        &["ls-files", "-z", "--format=%(objectmode)"],
+        GIT_STDOUT_HARD_CAP,
+    )?;
+    if truncated {
+        return Err(FsError::UnsafeGitConfig(
+            "(index exceeds the inspection limit)".into(),
+        ));
+    }
+    if modes.split(|&byte| byte == 0).any(|mode| mode == b"160000") {
+        return Err(FsError::GitSubmodules);
+    }
+    Ok(())
+}
+
 fn invalid_head() -> FsError {
     FsError::InvalidPath("invalid bounded git HEAD object id".into())
 }
@@ -567,6 +619,140 @@ mod tests {
             .output()
             .unwrap();
         assert!(marker.exists(), "control: plain git runs the clean filter");
+    }
+
+    /// A symlinked repository config is refused: Git would follow it to a
+    /// file the inspection did not choose.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_repository_config_is_refused() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path());
+        let config = dir.path().join(".git").join("config");
+        let real = dir.path().join(".git").join("config.real");
+        fs::rename(&config, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &config).unwrap();
+        let ws = WorkspaceRoot::new(dir.path(), true).unwrap();
+        let status = git_status(
+            &ws,
+            &GitStatusOpts {
+                path: PathBuf::new(),
+                cursor: None,
+                limit: 10,
+            },
+        );
+        assert!(
+            matches!(&status, Err(FsError::UnsafeGitConfig(key)) if key.contains("symlinked")),
+            "{status:?}"
+        );
+        assert!(matches!(
+            preflight_repo_config(dir.path(), dir.path()),
+            Err(FsError::UnsafeGitConfig(_))
+        ));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    fn append_config(repo: &Path, text: &str) {
+        let path = repo.join(".git").join("config");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config.push_str(text);
+        fs::write(path, config).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_accepts_a_plain_repository_from_any_cwd_inside_it() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path());
+        fs::create_dir(dir.path().join("src")).unwrap();
+        preflight_repo_config(dir.path(), dir.path()).unwrap();
+        preflight_repo_config(&dir.path().join("src"), dir.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_refuses_program_running_config() {
+        for (expected, config) in [
+            ("filter.pwn.clean", "[filter \"pwn\"]\n\tclean = false\n"),
+            ("log.showsignature", "[log]\n\tshowSignature = true\n"),
+            ("gpg.program", "[gpg]\n\tprogram = false\n"),
+        ] {
+            let dir = tempdir().unwrap();
+            init_repo(dir.path());
+            append_config(dir.path(), config);
+            let result = preflight_repo_config(dir.path(), dir.path());
+            assert!(
+                matches!(&result, Err(FsError::UnsafeGitConfig(key)) if key == expected),
+                "{expected}: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_refuses_submodules_and_bare_gitlinks() {
+        let base = tempdir().unwrap();
+        let inner = base.path().join("inner");
+        let outer = base.path().join("outer");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&outer).unwrap();
+        init_repo(&inner);
+        init_repo(&outer);
+        git(
+            &outer,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                inner.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        assert!(matches!(
+            preflight_repo_config(&outer, &outer),
+            Err(FsError::GitSubmodules)
+        ));
+
+        // `git add` of a nested repository records a gitlink with no
+        // `.gitmodules` and no `modules` store.
+        let embedded = base.path().join("embedded");
+        fs::create_dir_all(embedded.join("nested")).unwrap();
+        init_repo(&embedded);
+        init_repo(&embedded.join("nested"));
+        preflight_repo_config(&embedded, &embedded).unwrap();
+        git(&embedded, &["add", "nested"]);
+        assert!(!embedded.join(".gitmodules").exists());
+        assert!(matches!(
+            preflight_repo_config(&embedded, &embedded),
+            Err(FsError::GitSubmodules)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_never_resolves_a_repository_outside_the_workspace() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path());
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        // Discovery would climb to the outer repository.
+        assert!(preflight_repo_config(&nested, &nested).is_err());
+        // A cwd outside the workspace is refused outright.
+        let other = tempdir().unwrap();
+        assert!(matches!(
+            preflight_repo_config(other.path(), &nested),
+            Err(FsError::EscapesWorkspace(_))
+        ));
     }
 
     /// A submodule's own config is not inspected, so Git must never enter it:

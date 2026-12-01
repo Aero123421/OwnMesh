@@ -68,8 +68,9 @@ pub(super) fn run_git_capped(
 
 /// True for repository config that makes Git run a program (`filter.*`
 /// clean/smudge/process, textconv and external diff drivers, fsmonitor, hooks,
-/// SSH, credential helpers) or load config Git would read from elsewhere
-/// (`include`, `includeIf`), where these keys could hide.
+/// SSH, credential helpers, `gpg.*` signing programs and the
+/// `log.showSignature` that invokes them) or load config Git would read from
+/// elsewhere (`include`, `includeIf`), where these keys could hide.
 fn is_unsafe_repo_config_key(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let (section, rest) = name.split_once('.').unwrap_or((name.as_str(), ""));
@@ -78,7 +79,8 @@ fn is_unsafe_repo_config_key(name: &str) -> bool {
         .rsplit_once('.')
         .map_or((None, rest), |(sub, key)| (Some(sub), key));
     match section {
-        "filter" | "include" | "includeif" => true,
+        "filter" | "include" | "includeif" | "gpg" => true,
+        "log" => key == "showsignature",
         "core" => matches!(key, "fsmonitor" | "sshcommand" | "hookspath"),
         "diff" => match subsection {
             None => key == "external",
@@ -95,6 +97,8 @@ fn is_unsafe_repo_config_key(name: &str) -> bool {
 /// arbitrarily named filter or diff drivers, so the check fails closed before
 /// any Git command that could reach them runs. `git config --file` lists the
 /// file without following includes, so an `include` is reported, not loaded.
+/// A symlinked config file is refused: Git would follow it to a file this
+/// check did not choose, and its target can be swapped after inspection.
 pub(super) fn reject_unsafe_repo_config(git_dir: &Path, common_dir: &Path) -> FsResult<()> {
     let mut files = vec![common_dir.join("config"), git_dir.join("config.worktree")];
     if git_dir != common_dir {
@@ -102,6 +106,12 @@ pub(super) fn reject_unsafe_repo_config(git_dir: &Path, common_dir: &Path) -> Fs
     }
     for file in files {
         match std::fs::symlink_metadata(&file) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(FsError::UnsafeGitConfig(format!(
+                    "(symlinked config file {})",
+                    file.display()
+                )));
+            }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(source) => {
@@ -394,6 +404,14 @@ mod config_tests {
             "diff.my.dotted.driver.textconv",
             "credential.helper",
             "credential.https://example.com.helper",
+            "gpg.program",
+            "gpg.openpgp.program",
+            "gpg.ssh.program",
+            "gpg.x509.program",
+            "gpg.ssh.defaultKeyCommand",
+            "gpg.format",
+            "log.showSignature",
+            "log.showsignature",
         ] {
             assert!(is_unsafe_repo_config_key(key), "{key}");
         }
@@ -408,6 +426,9 @@ mod config_tests {
             "diff.algorithm",
             "credential.username",
             "filterx.a.b",
+            "log.decorate",
+            "log.date",
+            "gpgx.program",
         ] {
             assert!(!is_unsafe_repo_config_key(key), "{key}");
         }

@@ -164,7 +164,11 @@ impl SandboxReport {
     pub fn describe(profile: &SandboxProfile, capabilities: &SandboxCapabilities) -> Self {
         let mut gaps = capabilities.gaps.clone();
         if matches!(profile.network, NetworkPolicy::LoopbackProxy { .. }) {
-            gaps.push("loopback proxy mode permits UDP and is TCP-port (not address) bound".into());
+            gaps.push(
+                "loopback proxy mode is TCP-port (not address) bound: any host on the proxy \
+port is reachable"
+                    .into(),
+            );
         }
         Self {
             tier: capabilities.tier,
@@ -290,14 +294,23 @@ impl Drop for PrivateTmp {
     }
 }
 
-/// Git configuration forced on every sandboxed launch, with the precedence of
-/// `git -c` (above repository config). Vetted auto-run `git` must not execute
-/// a workspace-planted fsmonitor, hook, pager, or external diff, nor reach the
-/// `ext::` transport. The caller overlay can never set `GIT_CONFIG_*`.
+/// Git environment forced on every sandboxed launch. The `GIT_CONFIG_*`
+/// entries have the precedence of `git -c` (above repository config). Vetted
+/// auto-run `git` must not execute a workspace-planted fsmonitor, hook, pager,
+/// external diff, SSH command, or signature program, load global or system
+/// config, enter submodules, prompt, or reach any transport. Arbitrarily named
+/// filter and diff drivers cannot be neutralized here; the daemon refuses the
+/// lift for repositories that define them. The caller overlay can never set
+/// `GIT_CONFIG_*`.
 #[cfg(target_os = "linux")]
 pub(crate) const SANDBOX_GIT_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_CONFIG_COUNT", "5"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", ""),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_CONFIG_COUNT", "11"),
     ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
     ("GIT_CONFIG_VALUE_0", "false"),
     ("GIT_CONFIG_KEY_1", "core.hooksPath"),
@@ -308,6 +321,18 @@ pub(crate) const SANDBOX_GIT_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_VALUE_3", ""),
     ("GIT_CONFIG_KEY_4", "protocol.ext.allow"),
     ("GIT_CONFIG_VALUE_4", "never"),
+    ("GIT_CONFIG_KEY_5", "core.attributesFile"),
+    ("GIT_CONFIG_VALUE_5", "/dev/null"),
+    ("GIT_CONFIG_KEY_6", "core.sshCommand"),
+    ("GIT_CONFIG_VALUE_6", "/bin/false"),
+    ("GIT_CONFIG_KEY_7", "log.showSignature"),
+    ("GIT_CONFIG_VALUE_7", "false"),
+    ("GIT_CONFIG_KEY_8", "gpg.program"),
+    ("GIT_CONFIG_VALUE_8", "/bin/false"),
+    ("GIT_CONFIG_KEY_9", "status.submoduleSummary"),
+    ("GIT_CONFIG_VALUE_9", "false"),
+    ("GIT_CONFIG_KEY_10", "diff.ignoreSubmodules"),
+    ("GIT_CONFIG_VALUE_10", "all"),
 ];
 
 /// Build the parent-side sandbox state (ruleset fd, BPF program, `TMPDIR`)
@@ -452,12 +477,46 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_git_config_count_matches_its_entries() {
+        let value = |name: &str| {
+            SANDBOX_GIT_ENV
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value)
+        };
+        let count: usize = value("GIT_CONFIG_COUNT").unwrap().parse().unwrap();
+        let keys = SANDBOX_GIT_ENV
+            .iter()
+            .filter(|(key, _)| key.starts_with("GIT_CONFIG_KEY_"))
+            .count();
+        assert_eq!(count, keys);
+        for index in 0..count {
+            assert!(value(&format!("GIT_CONFIG_KEY_{index}")).is_some());
+            assert!(value(&format!("GIT_CONFIG_VALUE_{index}")).is_some());
+        }
+        for (key, expected) in [
+            ("log.showSignature", "false"),
+            ("gpg.program", "/bin/false"),
+            ("diff.ignoreSubmodules", "all"),
+        ] {
+            let index = (0..count)
+                .find(|index| value(&format!("GIT_CONFIG_KEY_{index}")) == Some(key))
+                .unwrap();
+            assert_eq!(value(&format!("GIT_CONFIG_VALUE_{index}")), Some(expected));
+        }
+    }
+
+    #[test]
     fn report_records_proxy_gap() {
         let caps = linux_capabilities(Some(4), true);
         let mut profile = SandboxProfile::workspace("/srv/ws");
         profile.network = NetworkPolicy::LoopbackProxy { port: 3128 };
         let report = SandboxReport::describe(&profile, &caps);
-        assert!(report.gaps.iter().any(|gap| gap.contains("UDP")));
+        assert!(report
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("TCP-port (not address) bound")));
+        assert!(!report.gaps.iter().any(|gap| gap.contains("UDP")));
         assert_eq!(report.workspace_root, Path::new("/srv/ws"));
     }
 }

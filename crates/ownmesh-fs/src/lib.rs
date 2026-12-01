@@ -23,8 +23,8 @@ mod git_spool;
 mod windows_path;
 
 pub use git::{
-    git_diff, git_head_oid, git_status, GitDiffOpts, GitDiffPage, GitStatusEntry, GitStatusOpts,
-    GitStatusPage,
+    git_diff, git_head_oid, git_status, preflight_repo_config, GitDiffOpts, GitDiffPage,
+    GitStatusEntry, GitStatusOpts, GitStatusPage,
 };
 
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,10 @@ pub enum FsError {
     /// not run against it.
     #[error("repository git config sets `{0}`, which can run programs; refusing to run git")]
     UnsafeGitConfig(String),
+    /// The repository has submodules, which Git would enter with their own
+    /// (uninspected) config.
+    #[error("repository has submodules, whose git config is not inspected; refusing to run git")]
+    GitSubmodules,
     #[error("path not found: {0}")]
     NotFound(PathBuf),
     #[error("expected hash mismatch for {path}: expected {expected}, got {actual}")]
@@ -97,7 +101,7 @@ impl FsError {
     pub fn is_policy_refusal(&self) -> bool {
         matches!(
             self,
-            Self::GitWorktreeOutsideWorkspace | Self::UnsafeGitConfig(_)
+            Self::GitWorktreeOutsideWorkspace | Self::UnsafeGitConfig(_) | Self::GitSubmodules
         )
     }
 }
