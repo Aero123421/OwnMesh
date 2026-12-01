@@ -58,24 +58,24 @@ fn rows(state: &AppState) -> Vec<Block> {
     let mut blocks: Vec<Block> = editable
         .into_iter()
         .enumerate()
-        .map(|(index, (label, value))| Block::Choice {
-            line: Line::from(vec![
-                Span::styled(
-                    pad_to_width(t(lang, label), label_cols, theme.glyphs.ellipsis),
-                    theme.subtle,
-                ),
-                Span::styled(value, theme.text),
-            ]),
-            selected: index == state.settings.cursor,
-            hint: None,
+        .map(|(index, (label, value))| {
+            let selected = index == state.settings.cursor;
+            Block::Choice {
+                line: Line::from(vec![
+                    Span::styled(
+                        pad_to_width(t(lang, label), label_cols, theme.glyphs.ellipsis),
+                        theme.subtle,
+                    ),
+                    Span::styled(value, theme.text),
+                ]),
+                selected,
+                hint: selected.then(|| Line::styled(theme.glyphs.enter, theme.accent)),
+            }
         })
         .collect();
     blocks.extend([
         Block::Gap,
-        Block::Rule,
-        Block::Gap,
-        Block::Text(Line::styled(t(lang, Msg::SettingsFromEnv), theme.muted)),
-        Block::Gap,
+        Block::Section(t(lang, Msg::SettingsFromEnv).to_owned(), None),
     ]);
     let glyphs = if theme.env.ascii {
         Msg::GlyphsAscii
@@ -119,22 +119,24 @@ fn save_status(state: &AppState) -> String {
     }
 }
 
-fn explanation(state: &AppState) -> Vec<Block> {
+fn explanation(state: &AppState, include_error: bool) -> Vec<Block> {
     let theme = &state.theme;
     let lang = state.lang;
     let mut blocks = Vec::new();
     match SettingsRow::ALL.get(state.settings.cursor) {
         Some(SettingsRow::Language) => {
             for candidate in Lang::ALL {
-                let style = if candidate == lang {
-                    theme.accent.add_modifier(Modifier::BOLD)
+                let (mark, mark_style, style) = if candidate == lang {
+                    let strong = theme.accent.add_modifier(Modifier::BOLD);
+                    (theme.glyphs.online, theme.accent, strong)
                 } else {
-                    theme.subtle
+                    (theme.glyphs.offline, theme.muted, theme.subtle)
                 };
-                blocks.push(Block::Text(Line::styled(
-                    format!("{} ({})", candidate.native_name(), candidate.bcp47()),
-                    style,
-                )));
+                blocks.push(Block::Text(Line::from(vec![
+                    Span::styled(mark, mark_style),
+                    Span::styled(format!(" {}", candidate.native_name()), style),
+                    Span::styled(format!("  {}", candidate.bcp47()), theme.muted),
+                ])));
             }
             blocks.push(Block::Gap);
         }
@@ -176,23 +178,32 @@ fn explanation(state: &AppState) -> Vec<Block> {
             blocks.extend([Block::Gap, Block::Inset(detail.to_string())]);
         }
     }
-    if let Some(error) = &state.settings.error {
-        blocks.extend([
-            Block::Gap,
-            Block::Note(Tone::Err, t(lang, Msg::SettingsNotSaved).to_owned()),
-            Block::Inset(error.to_string()),
-        ]);
+    if include_error {
+        if let Some(error) = &state.settings.error {
+            blocks.extend([
+                Block::Gap,
+                Block::Note(Tone::Err, t(lang, Msg::SettingsNotSaved).to_owned()),
+                Block::Inset(error.to_string()),
+            ]);
+        }
     }
     blocks
 }
 
-fn panel(frame: &mut Frame<'_>, state: &AppState, area: Rect, title: Msg, blocks: &[Block]) {
+fn panel(
+    frame: &mut Frame<'_>,
+    state: &AppState,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    blocks: &[Block],
+) {
     let theme = &state.theme;
     let band = Panel {
         theme,
-        title: Some(t(state.lang, title)),
+        title: Some(title),
         meta: None,
-        focused: true,
+        focused,
     }
     .render(area, frame.buffer_mut());
     let rows = layout(theme, blocks, usize::from(band.width.saturating_sub(4)));
@@ -200,17 +211,42 @@ fn panel(frame: &mut Frame<'_>, state: &AppState, area: Rect, title: Msg, blocks
 }
 
 pub(super) fn draw_settings(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
+    let lang = state.lang;
+    let title = t(lang, Msg::NavSettings);
     match PaneLayout::split(area, 50) {
         PaneLayout::Two { master, detail } => {
-            panel(frame, state, master, Msg::NavSettings, &rows(state));
-            panel(frame, state, detail, Msg::FieldDetail, &explanation(state));
+            let detail_title = format!(
+                "{title} {} {}",
+                state.theme.glyphs.pointer,
+                t(lang, Msg::FieldDetail)
+            );
+            panel(frame, state, master, title, true, &rows(state));
+            panel(
+                frame,
+                state,
+                detail,
+                &detail_title,
+                false,
+                &explanation(state, true),
+            );
             divider(frame.buffer_mut(), &state.theme, master, detail);
         }
         PaneLayout::One(rect) => {
-            let mut blocks = rows(state);
-            blocks.extend([Block::Gap, Block::Rule, Block::Gap]);
-            blocks.extend(explanation(state));
-            panel(frame, state, rect, Msg::NavSettings, &blocks);
+            let mut blocks = Vec::new();
+            if let Some(error) = &state.settings.error {
+                blocks.extend([
+                    Block::Note(Tone::Err, t(lang, Msg::SettingsNotSaved).to_owned()),
+                    Block::Inset(error.to_string()),
+                    Block::Gap,
+                ]);
+            }
+            blocks.extend(rows(state));
+            blocks.extend([
+                Block::Gap,
+                Block::Section(t(lang, Msg::FieldDetail).to_owned(), None),
+            ]);
+            blocks.extend(explanation(state, false));
+            panel(frame, state, rect, title, true, &blocks);
         }
     }
 }
@@ -225,7 +261,14 @@ pub(super) fn draw_activity(frame: &mut Frame<'_>, state: &AppState, area: Rect)
         Block::Gap,
         Block::Text(Line::styled(t(state.lang, hint), theme.muted)),
     ];
-    panel(frame, state, area, Msg::NavActivity, &blocks);
+    panel(
+        frame,
+        state,
+        area,
+        t(state.lang, Msg::NavActivity),
+        true,
+        &blocks,
+    );
 }
 
 pub(super) fn draw_passkeys(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
@@ -253,5 +296,5 @@ pub(super) fn draw_passkeys(frame: &mut Frame<'_>, state: &AppState, area: Rect)
         Block::Gap,
         Block::Text(Line::styled(t(lang, Msg::PasskeysHint), theme.muted)),
     ];
-    panel(frame, state, area, Msg::NavPasskeys, &blocks);
+    panel(frame, state, area, t(lang, Msg::NavPasskeys), true, &blocks);
 }

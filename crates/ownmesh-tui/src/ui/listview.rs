@@ -6,7 +6,7 @@ use crate::i18n::{t, Msg};
 use crate::model::{CheckLevel, DoctorVerdict};
 use crate::state::{AppState, Fault, FaultKind, ListView, Pane, Phase};
 use crate::widgets::{
-    divider, layout, render_rows, window, Block, PaneLayout, Panel, Spinner, Tone,
+    divider, layout, render_rows, scrollbar, window, Block, PaneLayout, Panel, Spinner, Tone,
 };
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -50,6 +50,7 @@ fn ctx(state: &AppState) -> Ctx<'_> {
             .snapshot()
             .and_then(|s| s.device_id.as_ref())
             .map(crate::sanitize::SafeText::as_str),
+        can_decide: state.can_decide(),
     }
 }
 
@@ -162,21 +163,30 @@ fn draw_master<R: RowView, M>(
     blocks.extend(status_blocks(state, view, spec));
     let mut rows = layout(theme, &blocks, width);
     rows.truncate(usize::from(band.height));
+    let mut track = None;
     if let Some(listing) = listing {
         let ctx = ctx(state);
         let items = listing.list.items();
         let room = usize::from(band.height).saturating_sub(rows.len());
         let shown = window(items.len(), listing.list.cursor(), room);
         let choices: Vec<Block> = shown
+            .clone()
             .map(|index| Block::Choice {
                 line: items[index].summary(&ctx),
                 selected: index == listing.list.cursor(),
                 hint: None,
             })
             .collect();
+        // The scrollbar sits in the right gutter, beside the rows it tracks.
+        let top = band.y + u16::try_from(rows.len()).unwrap_or(band.height);
+        let rect = Rect::new(band.right().saturating_sub(1), top, 1, band.bottom() - top);
+        track = Some((rect, items.len(), shown));
         rows.extend(layout(theme, &choices, width));
     }
     render_rows(frame.buffer_mut(), band, 2, &rows, theme);
+    if let Some((rect, total, shown)) = track {
+        scrollbar(frame.buffer_mut(), theme, rect, total, shown);
+    }
 }
 
 fn draw_detail<R: RowView, M>(
@@ -280,18 +290,20 @@ pub(super) fn devices(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     let mut notes = Vec::new();
     if let Some(meta) = state.devices.slot.data().map(|listing| listing.meta) {
         if meta.truncated {
-            notes.push(Block::Note(
-                Tone::Warn,
-                t(state.lang, Msg::DevicesTruncated).to_owned(),
-            ));
+            notes.extend([
+                Block::Note(Tone::Warn, t(state.lang, Msg::DevicesTruncated).to_owned()),
+                Block::Gap,
+            ]);
         }
         if meta.token_not_saved {
-            notes.push(Block::Note(
-                Tone::Err,
-                t(state.lang, Msg::DevicesTokenNotSaved).to_owned(),
-            ));
+            notes.extend([
+                Block::Note(
+                    Tone::Err,
+                    t(state.lang, Msg::DevicesTokenNotSaved).to_owned(),
+                ),
+                Block::Gap,
+            ]);
         }
-        notes.push(Block::Gap);
     }
     notes.push(Block::Text(Line::styled(
         t(state.lang, Msg::DevicesHint),

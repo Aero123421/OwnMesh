@@ -84,13 +84,21 @@ fn wide_terminals_center_a_144_column_content_column() {
     assert!(lines[49].contains(&format!("q {}", t(Lang::EnUs, Msg::HintQuit))));
 }
 
-/// Rows covered by the dialog surface, read from the center column.
+/// Rows the dialog spans, from its top border to its bottom border. The
+/// left border column is followed down from the first top-left corner, so
+/// frames drawn inside the dialog (inputs) never end the count early.
 fn dialog_rows(buf: &Buffer) -> usize {
-    let surface = Theme::new(UiEnv::default()).elevated.bg;
-    let x = buf.area.width / 2;
-    (0..buf.area.height)
-        .filter(|y| buf[(x, *y)].bg == surface.unwrap_or_default())
-        .count()
+    let [top_left, _, bottom_left, _] = Theme::new(UiEnv::default()).glyphs.corners;
+    let area = buf.area;
+    let corner = (0..area.height)
+        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+        .find(|pos| buf[*pos].symbol() == top_left);
+    let Some((x, top)) = corner else {
+        return 0;
+    };
+    (top..area.height)
+        .find(|y| buf[(x, *y)].symbol() == bottom_left)
+        .map_or(0, |bottom| usize::from(bottom - top + 1))
 }
 
 #[test]

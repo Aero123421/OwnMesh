@@ -402,6 +402,12 @@ fn unicode_symbols() -> Vec<char> {
     chars
 }
 
+/// Whole symbol blocks, so a literal glyph written outside `Glyphs` is
+/// caught too: arrows, box drawing through dingbats, and braille.
+fn is_symbol(ch: char) -> bool {
+    matches!(ch, '\u{2190}'..='\u{21ff}' | '\u{2500}'..='\u{27bf}' | '\u{2800}'..='\u{28ff}')
+}
+
 #[test]
 fn ascii_mode_draws_no_box_or_unicode_glyphs() {
     let env = UiEnv {
@@ -413,14 +419,15 @@ fn ascii_mode_draws_no_box_or_unicode_glyphs() {
         for state in scenes(lang, env) {
             for (width, height) in SIZES {
                 let text = screen(&render(&state, width, height));
-                for glyph in &banned {
-                    assert!(
-                        !text.contains(*glyph),
-                        "{lang:?} {:?} {:?} {width}x{height} drew {glyph}\n{text}",
-                        state.view,
-                        state.overlay
-                    );
-                }
+                let drawn = text
+                    .chars()
+                    .find(|ch| banned.contains(ch) || is_symbol(*ch));
+                assert!(
+                    drawn.is_none(),
+                    "{lang:?} {:?} {:?} {width}x{height} drew {drawn:?}\n{text}",
+                    state.view,
+                    state.overlay
+                );
             }
         }
     }
@@ -562,12 +569,15 @@ fn long_lists_keep_the_selection_visible() {
 #[test]
 fn a_failed_agent_hides_its_old_endpoint_and_never_confirms_setup() {
     let mut state = populated(Lang::EnUs, UiEnv::default());
+    let live = screen(&render(&state, 120, 40));
+    assert!(live.contains(t(Lang::EnUs, Msg::FieldUptime)), "{live}");
     state.agent.begin(ReqId(90));
     let fault = Fault::new(FaultKind::AgentOffline, "socket gone");
     state.agent.resolve(ReqId(90), Err(fault));
     state.agent.begin(ReqId(91));
     let text = screen(&render(&state, 120, 40));
-    assert!(!text.contains(t(Lang::EnUs, Msg::AgentConnected)), "{text}");
+    // Only the live runtime card draws the Agent's uptime.
+    assert!(!text.contains(t(Lang::EnUs, Msg::FieldUptime)), "{text}");
     assert!(
         !text.contains("daemon.sock"),
         "a dead Agent's endpoint must not show\n{text}"

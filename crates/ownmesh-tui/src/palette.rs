@@ -49,6 +49,16 @@ pub fn label(lang: Lang, command: Command) -> String {
     }
 }
 
+/// Title shown in the grouped palette: navigation entries sit under their
+/// own heading, so they drop the "Go to" prefix that `label` keeps for search.
+#[must_use]
+pub fn title(lang: Lang, command: Command) -> String {
+    match command {
+        Command::Goto(view) => t(lang, view.title()).to_owned(),
+        other => label(lang, other),
+    }
+}
+
 /// The key that runs `command` outside the palette, when there is one.
 #[must_use]
 pub fn shortcut(command: Command) -> Option<&'static str> {
@@ -119,6 +129,18 @@ mod tests {
         assert!(filter(Lang::RuRu, "устрой").contains(&Command::Goto(View::Devices)));
         assert!(filter(Lang::JaJp, "approve").contains(&Command::Approve));
         assert!(filter(Lang::EnUs, "zzzz-no-match").is_empty());
+    }
+
+    #[test]
+    fn grouped_titles_drop_the_goto_prefix_but_search_keeps_it() {
+        let goto = Command::Goto(View::Devices);
+        assert_eq!(title(Lang::JaJp, goto), t(Lang::JaJp, Msg::NavDevices));
+        assert!(label(Lang::JaJp, goto).starts_with(t(Lang::JaJp, Msg::CmdGoto)));
+        assert!(filter(Lang::EnUs, "go to").contains(&goto));
+        assert_eq!(
+            title(Lang::EnUs, Command::Quit),
+            label(Lang::EnUs, Command::Quit)
+        );
     }
 
     #[test]

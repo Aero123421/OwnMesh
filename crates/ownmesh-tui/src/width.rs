@@ -34,6 +34,15 @@ pub fn display_width(text: &str) -> usize {
     total
 }
 
+/// Terminal columns occupied by a styled line, measured like [`display_width`].
+#[must_use]
+pub fn line_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| display_width(&span.content))
+        .sum()
+}
+
 /// Cut `text` to at most `max_cols` columns, ending with `ellipsis` when cut.
 ///
 /// A wide grapheme that would straddle the limit is dropped rather than split,
@@ -59,6 +68,40 @@ pub fn truncate(text: &str, max_cols: usize, ellipsis: &str) -> String {
         true
     });
     out.push_str(ellipsis);
+    out
+}
+
+/// Keep the trailing columns of `text` up to `max_cols`, prefixing `ellipsis`
+/// when cut so the active typing end stays visible.
+#[must_use]
+pub fn truncate_tail(text: &str, max_cols: usize, ellipsis: &str) -> String {
+    if display_width(text) <= max_cols {
+        return rendered(text);
+    }
+    let ellipsis_cols = display_width(ellipsis);
+    if ellipsis_cols > max_cols {
+        return String::new();
+    }
+    let budget = max_cols - ellipsis_cols;
+    let mut cells = Vec::new();
+    for_each_cell(text, |symbol, width| {
+        cells.push((symbol.to_owned(), width));
+        true
+    });
+    let mut used = 0usize;
+    let mut keep = Vec::new();
+    for (symbol, width) in cells.into_iter().rev() {
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        keep.push(symbol);
+    }
+    keep.reverse();
+    let mut out = String::from(ellipsis);
+    for symbol in keep {
+        out.push_str(&symbol);
+    }
     out
 }
 

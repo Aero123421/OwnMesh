@@ -7,12 +7,15 @@ use crate::sanitize::SafeText;
 use crate::state::wizard::PRESET_CHOICES;
 use crate::state::{AgentLink, AppState, SetupOutcome, WizardState, WizardStep};
 use crate::widgets::{Block, Modal, Spinner, Tone};
-use crate::width::truncate;
+use crate::width::truncate_tail;
 use ownmesh_policy::AccessPreset;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
+use std::cmp::Ordering;
 
-/// Columns of the URL shown in the server field.
-const URL_COLS: usize = 60;
+/// Columns of the URL shown in the server field (leaves room for cursor inside
+/// the framed input).
+const URL_COLS: usize = 56;
 
 fn preset_desc(preset: AccessPreset) -> Msg {
     match preset {
@@ -25,17 +28,50 @@ fn preset_desc(preset: AccessPreset) -> Msg {
     }
 }
 
-/// `(n, of)` for the steps the user walks through.
-fn progress(step: WizardStep) -> Option<(u64, u64)> {
-    let n = match step {
-        WizardStep::Welcome => 1,
-        WizardStep::Server => 2,
-        WizardStep::Language => 3,
-        WizardStep::Preset => 4,
-        WizardStep::Confirm => 5,
-        WizardStep::Preparing | WizardStep::Done => return None,
-    };
-    Some((n, 5))
+/// The steps the user walks through, with their short trail names.
+const TRAIL: [(WizardStep, Msg); 5] = [
+    (WizardStep::Welcome, Msg::StepStart),
+    (WizardStep::Server, Msg::StepServer),
+    (WizardStep::Language, Msg::StepLanguage),
+    (WizardStep::Preset, Msg::StepAccess),
+    (WizardStep::Confirm, Msg::StepReview),
+];
+
+/// Done steps carry a check, the current one is an accent chip, the rest
+/// wait in muted text. `None` once the user is past the walk-through.
+fn trail(state: &AppState, lang: Lang, step: WizardStep) -> Option<(usize, Line<'static>)> {
+    let theme = &state.theme;
+    let current = TRAIL.iter().position(|(s, _)| *s == step)?;
+    let mut spans = Vec::new();
+    for (index, (_, msg)) in TRAIL.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(theme.glyphs.separator, theme.rule));
+        }
+        let name = t(lang, *msg);
+        let number = index + 1;
+        match index.cmp(&current) {
+            Ordering::Less => {
+                spans.push(Span::styled(theme.glyphs.done, theme.ok));
+                spans.push(Span::styled(format!(" {name}"), theme.subtle));
+            }
+            Ordering::Equal if theme.is_tonal() => {
+                spans.push(Span::styled(
+                    format!(" {number} {name} "),
+                    theme.chips.accent,
+                ));
+            }
+            Ordering::Equal => {
+                let style = theme
+                    .accent
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                spans.push(Span::styled(format!("{number} {name}"), style));
+            }
+            Ordering::Greater => {
+                spans.push(Span::styled(format!("{number} {name}"), theme.muted));
+            }
+        }
+    }
+    Some((current + 1, Line::from(spans)))
 }
 
 fn waiting(state: &AppState, lang: Lang, msg: Msg) -> Block {
@@ -118,14 +154,17 @@ fn step_blocks(state: &AppState, wizard: &WizardState) -> Vec<Block> {
         ],
         WizardStep::Server => {
             let shown = SafeText::new(&wizard.url);
-            let input = truncate(shown.as_str(), URL_COLS, theme.glyphs.ellipsis);
+            let input = truncate_tail(shown.as_str(), URL_COLS, theme.glyphs.ellipsis);
             vec![
                 heading(Msg::WizardServer),
                 Block::Gap,
-                Block::Input(Line::from(vec![
-                    Span::styled(input, theme.text),
-                    Span::styled(" ", theme.cursor),
-                ])),
+                Block::Input(
+                    Line::from(vec![
+                        Span::styled(input, theme.text),
+                        Span::styled(" ", theme.cursor),
+                    ]),
+                    None,
+                ),
                 Block::Gap,
                 muted(Msg::WizardServerHelp),
             ]
@@ -210,16 +249,9 @@ pub(super) fn modal<'a>(state: &'a AppState, wizard: &WizardState) -> Modal<'a> 
     let theme = &state.theme;
     let lang = wizard.lang;
     let mut body = Vec::new();
-    let meta = progress(wizard.step).map(|(n, of)| {
-        body.extend([
-            Block::Meter {
-                done: n,
-                total: of,
-                caption: None,
-            },
-            Block::Gap,
-        ]);
-        format!("{n} / {of}")
+    let meta = trail(state, lang, wizard.step).map(|(n, line)| {
+        body.extend([Block::Text(line), Block::Gap]);
+        format!("{n} / {}", TRAIL.len())
     });
     body.extend(step_blocks(state, wizard));
     if let Some(error) = wizard

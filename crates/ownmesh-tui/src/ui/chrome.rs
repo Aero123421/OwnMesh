@@ -1,11 +1,14 @@
 //! Header bar, tab strip, and key-hint bar.
 
 use crate::i18n::{t, Lang, Msg};
+use crate::palette::{self, Command};
 use crate::state::{AgentLink, AppState, Overlay, Pane, SettingsRow, ToastTone, View, WizardStep};
-use crate::widgets::{column, KeyHintBar, StatusBar, Tone};
-use crate::width::{display_width, truncate};
+use crate::theme::Theme;
+use crate::widgets::{column, key_hint, Badge, KeyHintBar, StatusBar, Tone};
+use crate::width::{display_width, line_width, truncate};
 use ownmesh_policy::AccessPreset;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
@@ -36,7 +39,6 @@ fn bar_area(area: Rect) -> Rect {
 pub(super) fn header(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     let theme = &state.theme;
     let lang = state.lang;
-    frame.buffer_mut().set_style(area, theme.surface);
     let glyphs = &theme.glyphs;
     let (mark, tone, agent) = match state.agent_link() {
         AgentLink::Connected if state.needs_onboarding() == Some(true) => {
@@ -64,13 +66,14 @@ pub(super) fn header(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
         let device = truncate(&device, DEVICE_COLS, glyphs.ellipsis);
         segments.push(Span::styled(device, theme.muted));
     }
-    if let Some(preset) = state.effective_preset() {
-        let name = t(lang, preset_name(preset));
-        segments.push(if theme.is_tonal() {
-            Span::styled(format!(" {name} "), theme.elevated.patch(theme.subtle))
+    if let Some(preset) = state.saved_preset() {
+        // Full Access never asks, so its chip carries the warning tone.
+        let tone = if preset == AccessPreset::FullAccess {
+            Tone::Warn
         } else {
-            Span::styled(name.to_owned(), theme.subtle)
-        });
+            Tone::Muted
+        };
+        segments.push(Badge::new(t(lang, preset_name(preset)), tone).span(theme));
     }
     // Only a known queue produces a count; unknown is never shown as zero.
     let badge = state.pending_count().filter(|n| *n > 0).map(|pending| {
@@ -83,89 +86,147 @@ pub(super) fn header(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
             mark: Span::styled(mark, tone.style(theme)),
             segments,
             badge,
+            aside: Some(Line::from(Vec::from(key_hint(
+                theme,
+                "Ctrl+K",
+                t(lang, Msg::HintCommands),
+            )))),
             tail: Span::styled(format!("v{}", env!("CARGO_PKG_VERSION")), theme.muted),
         },
         bar_area(area),
     );
 }
 
-/// Tab labels shrink evenly when the strip is too narrow; the active tab
-/// always keeps its full label.
+/// Secondary views offered at the right of the tab strip when it has room.
+const QUICK: [View; 2] = [View::Diagnostics, View::Settings];
+/// Columns between tabs.
+const TAB_GAP: usize = 1;
+
+/// One tab: its digit, label, and the pending count on Approvals.
+struct Tab {
+    key: &'static str,
+    label: &'static str,
+    active: bool,
+    badge: Option<String>,
+}
+
+impl Tab {
+    /// ` 1 label ` plus ` n` for a badge.
+    fn width(&self, label_cols: usize) -> usize {
+        display_width(self.key)
+            + label_cols
+            + 3
+            + self.badge.as_ref().map_or(0, |b| display_width(b) + 1)
+    }
+
+    fn spans(&self, theme: &Theme, label: &str, quiet: bool) -> Vec<Span<'static>> {
+        let pill = if theme.is_tonal() {
+            theme.selection.patch(theme.title)
+        } else {
+            theme.selection
+        };
+        let (key, text) = match (self.active, theme.is_tonal()) {
+            (true, true) => (pill.patch(theme.accent), pill),
+            (true, false) => (pill, pill),
+            (false, _) if quiet => (theme.muted, theme.muted),
+            (false, _) => (theme.muted, theme.subtle),
+        };
+        let mut spans = vec![Span::styled(format!(" {}", self.key), key)];
+        if let Some(badge) = &self.badge {
+            if self.active {
+                let badge_style = if theme.is_tonal() {
+                    pill.patch(theme.warn).add_modifier(Modifier::BOLD)
+                } else {
+                    pill
+                };
+                spans.push(Span::styled(format!(" {label}"), text));
+                spans.push(Span::styled(format!(" {badge} "), badge_style));
+            } else {
+                spans.push(Span::styled(format!(" {label} "), text));
+                spans.push(Span::styled(
+                    format!("{badge} "),
+                    theme.warn.add_modifier(Modifier::BOLD),
+                ));
+            }
+        } else {
+            spans.push(Span::styled(format!(" {label} "), text));
+        }
+        spans
+    }
+}
+
+/// Primary tabs on the left, secondary views on the right. Inactive labels
+/// shrink evenly when the strip is too narrow; the active tab always keeps
+/// its full label, and quick secondary tabs only take surplus width.
 pub(super) fn tabs(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     let theme = &state.theme;
     let area = bar_area(area);
     let pending = state.pending_count().filter(|n| *n > 0);
-    let mut tabs: Vec<(String, &str, bool, Option<String>)> = View::ALL[..View::PRIMARY]
-        .iter()
-        .enumerate()
-        .map(|(i, view)| {
-            let badge = pending
-                .filter(|_| *view == View::Approvals)
-                .map(|n| n.to_string());
-            (
-                (i + 1).to_string(),
-                t(state.lang, view.title()),
-                *view == state.view,
-                badge,
-            )
-        })
-        .collect();
-    if state.view.index() >= View::PRIMARY {
-        tabs.push(("+".into(), t(state.lang, state.view.title()), true, None));
-    }
-    let width = usize::from(area.width);
-    let extra = |badge: &Option<String>| badge.as_ref().map_or(0, |b| display_width(b) + 1);
-    let tab_width = |key: &str, label: &str| display_width(key) + display_width(label) + 4;
-    let full: usize = tabs
-        .iter()
-        .map(|(k, l, _, b)| tab_width(k, l) + extra(b))
-        .sum();
-    let inactive = tabs.iter().filter(|tab| !tab.2).count().max(1);
-    let fixed: usize = tabs
-        .iter()
-        .map(|(k, l, active, b)| {
-            extra(b)
-                + if *active {
-                    tab_width(k, l)
-                } else {
-                    display_width(k) + 4
-                }
-        })
-        .sum();
-    let label_budget = width.saturating_sub(fixed) / inactive;
-    let pill = if theme.is_tonal() {
-        theme.elevated.patch(theme.title)
-    } else {
-        theme.selection
+    let tab = |view: View| Tab {
+        key: palette::shortcut(Command::Goto(view)).unwrap_or_default(),
+        label: t(state.lang, view.title()),
+        active: view == state.view,
+        badge: pending
+            .filter(|_| view == View::Approvals)
+            .map(|n| n.to_string()),
     };
-    let mut spans = Vec::new();
-    for (key, label, active, badge) in &tabs {
-        let label = if *active || full <= width {
-            (*label).to_owned()
-        } else {
-            truncate(label, label_budget, theme.glyphs.ellipsis)
-        };
-        let (key_style, label_style) = if *active && theme.is_tonal() {
-            (pill.patch(theme.accent), pill)
-        } else if *active {
-            (pill, pill)
-        } else {
-            (theme.muted, theme.subtle)
-        };
-        spans.push(Span::styled(format!(" {key}"), key_style));
-        spans.push(Span::styled(format!(" {label} "), label_style));
-        if let Some(badge) = badge {
-            spans.push(Span::styled(badge.clone(), theme.warn));
-            spans.push(Span::raw(" "));
-        }
-        spans.push(Span::raw(" "));
+    let primary: Vec<Tab> = View::ALL[..View::PRIMARY].iter().map(|v| tab(*v)).collect();
+    let mut secondary: Vec<Tab> = View::ALL[View::PRIMARY..]
+        .iter()
+        .filter(|view| **view == state.view || QUICK.contains(view))
+        .map(|v| tab(*v))
+        .collect();
+    let width = usize::from(area.width);
+    let full = |tabs: &[Tab]| {
+        tabs.iter()
+            .map(|tab| tab.width(display_width(tab.label)) + TAB_GAP)
+            .sum::<usize>()
+    };
+    if full(&primary) + full(&secondary) + 2 > width {
+        secondary.retain(|tab| tab.active);
     }
-    frame.render_widget(Line::from(spans), area);
+    let right_cols = full(&secondary);
+    let room = width.saturating_sub(right_cols + usize::from(right_cols > 0) * 2);
+    let inactive = primary.iter().filter(|tab| !tab.active).count().max(1);
+    let fixed: usize = primary
+        .iter()
+        .map(|tab| {
+            TAB_GAP
+                + tab.width(if tab.active {
+                    display_width(tab.label)
+                } else {
+                    0
+                })
+        })
+        .sum();
+    let budget = room.saturating_sub(fixed) / inactive;
+    let mut left = Vec::new();
+    for tab in &primary {
+        let label = if tab.active || full(&primary) <= room {
+            tab.label.to_owned()
+        } else {
+            truncate(tab.label, budget, theme.glyphs.ellipsis)
+        };
+        left.extend(tab.spans(theme, &label, false));
+        left.push(Span::raw(" ".repeat(TAB_GAP)));
+    }
+    frame.render_widget(Line::from(left), area);
+    let mut right = Vec::new();
+    for tab in &secondary {
+        right.push(Span::raw(" ".repeat(TAB_GAP)));
+        right.extend(tab.spans(theme, tab.label, true));
+    }
+    let right = Line::from(right);
+    let cols = u16::try_from(line_width(&right))
+        .unwrap_or(0)
+        .min(area.width);
+    frame
+        .buffer_mut()
+        .set_line(area.right() - cols, area.y, &right, cols);
 }
 
 pub(super) fn hints(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     let theme = &state.theme;
-    frame.buffer_mut().set_style(area, theme.surface);
     let notice = state.toast.as_ref().map(|toast| {
         let tone = match toast.tone {
             ToastTone::Success => Tone::Ok,
@@ -243,9 +304,8 @@ pub(super) fn wizard_hints(lang: Lang, step: WizardStep, up_down: &'static str) 
         ],
         WizardStep::Confirm => vec![("Enter", m(Msg::HintRun)), ("Esc", m(Msg::HintBack))],
         WizardStep::Preparing => vec![("Ctrl+C", m(Msg::HintQuit))],
-        WizardStep::Welcome | WizardStep::Done => {
-            vec![("Enter", m(Msg::HintNext)), ("Esc", m(Msg::HintClose))]
-        }
+        WizardStep::Welcome => vec![("Enter", m(Msg::HintNext)), ("Esc", m(Msg::HintClose))],
+        WizardStep::Done => vec![("Enter", m(Msg::HintClose)), ("Esc", m(Msg::HintClose))],
     }
 }
 
@@ -255,7 +315,7 @@ fn view_hints(state: &AppState, up_down: &'static str) -> Pairs {
         View::Overview => vec![
             (up_down, m(Msg::HintMove)),
             ("Enter", m(Msg::HintRun)),
-            ("[ ]", m(Msg::HintTabs)),
+            ("Tab", m(Msg::HintTabs)),
         ],
         View::Settings => {
             let mut pairs = vec![(up_down, m(Msg::HintMove))];
@@ -268,7 +328,7 @@ fn view_hints(state: &AppState, up_down: &'static str) -> Pairs {
             pairs
         }
         View::Activity | View::Passkeys => {
-            vec![("[ ]", m(Msg::HintTabs)), ("Esc", m(Msg::HintBack))]
+            vec![("Tab", m(Msg::HintTabs)), ("Esc", m(Msg::HintBack))]
         }
         view => {
             let detail = list_focus(state, view) == Pane::Detail;
@@ -278,10 +338,10 @@ fn view_hints(state: &AppState, up_down: &'static str) -> Pairs {
             } else {
                 pairs.push(("Enter", m(Msg::HintOpen)));
             }
-            if view == View::Approvals {
+            if view == View::Approvals && state.can_decide() {
                 pairs.extend([("a", m(Msg::HintApprove)), ("d", m(Msg::HintDeny))]);
             }
-            pairs.extend([("r", m(Msg::HintRefresh)), ("[ ]", m(Msg::HintTabs))]);
+            pairs.extend([("r", m(Msg::HintRefresh)), ("Tab", m(Msg::HintTabs))]);
             pairs
         }
     }

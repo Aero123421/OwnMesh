@@ -36,22 +36,24 @@ input thread / timers / signals / worker results ──Action──▶ reducer::
 ## Views
 
 `1` Overview · `2` Approvals · `3` Devices · `4` Workspaces · `5` Sessions ·
-`6` Transfers. `[` and `]` cycle through the remaining views: Activity,
-Diagnostics, Settings, Passkeys.
+`6` Transfers. `7`–`0` open the remaining views (Activity, Diagnostics,
+Settings, Passkeys), and `Tab` / `Shift+Tab` (or `]` / `[`) cycle through
+all of them. When the tab strip has room it also lists Diagnostics and
+Settings on the right.
 
-From 108 columns, list views show master (42 %) and detail (58 %) side by
-side. Between 80 and 107 columns there is one pane: `Enter` opens the
-detail, `Esc` goes back. Past 144 columns the content stays 144 columns
-wide and is centered.
+From 110 terminal columns (108-column body), list views show master (42 %)
+and detail (58 %) side by side. Between 80 and 109 columns there is one pane:
+`Enter` opens the detail, `Esc` goes back. Past 144 columns the content stays
+144 columns wide and is centered.
 
 ## Keys
 
 | Key | Action |
 |-----|--------|
 | `q` / `Ctrl+C` | Quit (`Ctrl+C` works in every view and overlay) |
-| `Ctrl+K`, `:` | Command palette |
+| `Ctrl+K`, `:`, `/` | Command palette |
 | `?` / `F1` | Keys |
-| `1`–`6`, `[` `]` | Switch views |
+| `1`–`0`, `Tab` / `Shift+Tab`, `[` `]` | Switch views |
 | `↑↓` / `j k`, `Enter` / `l`, `Esc` / `h` | Move, open detail, back |
 | `r` | Refresh the current view |
 | `a` / `d` | Approve / deny (confirmation, then a browser passkey check) |
@@ -81,8 +83,9 @@ wide and is centered.
 | `OWNMESH_REDUCED_MOTION=1` | No spinner animation |
 
 Truecolor and 256-color terminals get painted surfaces (canvas, panels,
-dialogs). 16-color, high-contrast, and `NO_COLOR` modes paint no
-background and use rules and bars for structure instead.
+cards, framed dialogs, tinted status chips). 16-color, high-contrast, and
+`NO_COLOR` modes paint no background and use rules, frames, and bars for
+structure instead.
 
 While the UI is open, logs go to `$OWNMESH_RUNTIME_DIR/tui.log` (mode 0600),
 never to the terminal.

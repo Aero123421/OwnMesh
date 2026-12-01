@@ -439,3 +439,27 @@ fn a_dead_agent_is_never_shown_connected_while_retrying() {
     );
     assert!(state.agent.current().is_none());
 }
+
+#[test]
+fn offline_or_stale_approvals_never_open_confirm_dialog() {
+    // Connected Agent but stale approvals list.
+    let mut state = with_approvals(vec![approval("apr_1", ApprovalStatus::Pending)]);
+    state
+        .approvals
+        .slot
+        .fail_now(Fault::new(FaultKind::Other, "timeout"));
+    assert!(state.approvals.slot.is_stale());
+    assert!(reduce(&mut state, ch('a')).is_empty());
+    assert!(state.overlay.is_none());
+    assert_eq!(state.toast.as_ref().map(|t| t.msg), Some(Msg::StateStale));
+
+    // Offline Agent with previously loaded pending row.
+    let mut state = with_approvals(vec![approval("apr_1", ApprovalStatus::Pending)]);
+    state.agent.fail_now(Fault::bare(FaultKind::AgentOffline));
+    assert!(reduce(&mut state, ch('a')).is_empty());
+    assert!(state.overlay.is_none());
+    assert_eq!(
+        state.toast.as_ref().map(|t| t.msg),
+        Some(Msg::BlockAgentOffline)
+    );
+}

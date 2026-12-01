@@ -2,13 +2,14 @@
 //!
 //! Layout: a 1-line header bar, a 1-line tab strip, the body, and a 1-line
 //! key-hint bar. Content sits in a centered column at most 144 columns wide.
-//! Bodies switch between two panes (>= 108 columns) and one pane with
-//! Enter / Esc drill-down (80-107 columns).
+//! Bodies switch between two panes (>= 110 terminal columns, 108-column body)
+//! and one pane with Enter / Esc drill-down (80-109 columns).
 
 mod chrome;
 mod listview;
 mod overlays;
 mod overview;
+mod overview_side;
 mod rows;
 mod settings;
 mod wizard;
@@ -107,6 +108,8 @@ fn draw_too_small(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), rect);
 }
 
+#[cfg(test)]
+mod craft_tests;
 #[cfg(test)]
 mod design_tests;
 #[cfg(test)]
