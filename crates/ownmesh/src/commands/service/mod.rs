@@ -5,12 +5,19 @@
 //! Linux = systemd --user.
 
 mod descriptor;
+#[cfg(any(test, target_os = "macos"))]
+mod macos;
 mod platform;
+mod record;
 mod security;
 
 pub use descriptor::{ServicePaths, SERVICE_LABEL};
 pub use platform::{
     resolve_ownmeshd_path, ProcessRunner, RealProcessRunner, ServiceManager, ServiceStatusSnapshot,
+};
+pub use record::{
+    descriptor_digest, read_service_record, remove_service_record, write_service_record,
+    UserServiceRecord, DESCRIPTOR_SCHEMA_VERSION,
 };
 pub use security::{canonicalize_executable, validate_service_path};
 
@@ -18,9 +25,8 @@ use crate::cli::{Cli, ServiceActionArgs, ServiceCmd};
 use ownmesh_config::{load_config, OwnMeshPaths};
 use ownmesh_domain::ExitCode;
 use ownmesh_ipc::{ClientIdentity, ClientOptions, Endpoint, IpcClient};
-use ownmesh_persist::write_atomically;
-use serde::Serialize;
 use serde_json::json;
+#[cfg(test)]
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -49,83 +55,6 @@ const fn lifecycle_timeout(action: Lifecycle) -> Duration {
 #[cfg(test)]
 const fn lifecycle_timeout(_action: Lifecycle) -> Duration {
     Duration::from_millis(750)
-}
-
-/// Bump whenever a descriptor renderer changes in a behaviorally relevant way.
-/// A record written by an older version is drift: existing installations are
-/// migrated instead of being reported as idempotently current (#153).
-pub const DESCRIPTOR_SCHEMA_VERSION: u32 = 2;
-
-/// Persisted install record under the user state directory (not secrets).
-#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct UserServiceRecord {
-    pub schema_version: u32,
-    pub installed: bool,
-    pub platform: String,
-    pub executable: String,
-    pub unit_path: Option<String>,
-    pub installed_at_unix: i64,
-    pub label: String,
-    /// Descriptor renderer generation this install was produced by.
-    /// Absent in records written before #153; treated as drift.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub descriptor_version: Option<u32>,
-    /// SHA-256 of the generated descriptor body, so a changed renderer or a
-    /// changed bound path is detectable without re-reading the OS descriptor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub descriptor_digest: Option<String>,
-}
-
-/// Digest of a rendered descriptor body, line-ending normalized.
-#[must_use]
-pub fn descriptor_digest(body: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(body.replace("\r\n", "\n").as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .fold(String::new(), |mut acc, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(acc, "{byte:02x}");
-            acc
-        })
-}
-
-impl UserServiceRecord {
-    fn record_path(paths: &OwnMeshPaths) -> PathBuf {
-        paths.state_dir.join("service").join("user-service.json")
-    }
-}
-
-/// Write install record atomically under state_dir/service/.
-pub fn write_service_record(
-    paths: &OwnMeshPaths,
-    record: &UserServiceRecord,
-) -> Result<(), String> {
-    let path = UserServiceRecord::record_path(paths);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create service state dir: {e}"))?;
-    }
-    let bytes = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
-    write_atomically(&path, &bytes).map_err(|e| format!("write service record: {e}"))
-}
-
-/// Read install record if present.
-pub fn read_service_record(paths: &OwnMeshPaths) -> Option<UserServiceRecord> {
-    let path = UserServiceRecord::record_path(paths);
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-/// Remove install record (idempotent).
-pub fn remove_service_record(paths: &OwnMeshPaths) -> Result<(), String> {
-    let path = UserServiceRecord::record_path(paths);
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("remove service record: {e}")),
-    }
 }
 
 /// Build validated service paths for install.
@@ -205,6 +134,16 @@ fn run_install(
                 std::env::consts::OS
             ),
         );
+    }
+
+    if !args.dry_run {
+        // Ensure config/state/runtime directories exist before path validation
+        // so standalone `ownmesh service install` works even if macOS cleared
+        // ~/Library/Caches/OwnMesh/run or before `setup` has run.
+        paths.ensure_layout().map_err(|e| {
+            eprintln!("service install: layout error: {e}");
+            ExitCode::UsageConfig
+        })?;
     }
 
     let service_paths = build_service_paths(args.executable.as_deref(), paths).map_err(|e| {

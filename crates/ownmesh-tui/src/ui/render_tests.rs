@@ -259,7 +259,7 @@ pub(super) fn overlays(lang: Lang) -> Vec<Overlay> {
     }
     for outcome in [
         SetupOutcome::Complete,
-        SetupOutcome::AgentUnavailable,
+        SetupOutcome::AgentUnavailable(safe("ownmesh service start: launchctl bootstrap failed")),
         SetupOutcome::Failed(safe("ownmesh login failed")),
         SetupOutcome::Cancelled,
     ] {
@@ -425,7 +425,9 @@ fn failed_wizard_never_shows_the_success_message() {
         for outcome in [
             SetupOutcome::Failed(safe("x")),
             SetupOutcome::Cancelled,
-            SetupOutcome::AgentUnavailable,
+            SetupOutcome::AgentUnavailable(safe(
+                "ownmesh service start: launchctl bootstrap failed",
+            )),
         ] {
             let mut state = AppState::new(StartOptions {
                 lang: Some(lang),

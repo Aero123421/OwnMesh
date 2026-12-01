@@ -99,6 +99,9 @@ WINDOWS_SENSITIVE = (
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
     "crates/ownmesh-notify/",
+    "crates/ownmesh/src/commands/service/",
+    "crates/ownmesh/src/commands/privileged",
+    "crates/ownmesh-tui/",
     "installers/",
     "packaging/",
 )
@@ -111,6 +114,10 @@ MACOS_SENSITIVE = (
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
     "crates/ownmesh-notify/",
+    "crates/ownmesh/src/commands/service/",
+    "crates/ownmesh/src/commands/privileged",
+    "crates/ownmesh-tui/",
+    "scripts/tests/test_macos_service_lifecycle.py",
     "installers/",
     "packaging/",
 )

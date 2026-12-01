@@ -60,11 +60,15 @@ fn done_lines(state: &AppState, wizard: &WizardState) -> Vec<Line<'static>> {
                 line(Msg::WizardDoneAgentDown, theme.warn),
             ],
         },
-        Some(SetupOutcome::AgentUnavailable) => {
-            vec![
+        Some(SetupOutcome::AgentUnavailable(detail)) => {
+            let mut lines = vec![
                 line(Msg::WizardDone, theme.warn),
                 line(Msg::WizardDoneAgentDown, theme.warn),
-            ]
+            ];
+            if !detail.is_empty() {
+                lines.push(Line::styled(detail.as_str().to_owned(), theme.muted));
+            }
+            lines
         }
         Some(SetupOutcome::Failed(detail)) => {
             let mut lines = vec![

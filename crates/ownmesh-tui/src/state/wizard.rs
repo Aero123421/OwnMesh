@@ -58,7 +58,8 @@ pub enum SetupOutcome {
     /// Every requested step exited successfully.
     Complete,
     /// Login/enrollment succeeded but the Agent service could not start.
-    AgentUnavailable,
+    /// Carries sanitized stderr/diagnostic detail when available.
+    AgentUnavailable(SafeText),
     /// A step failed; nothing is claimed as done.
     Failed(SafeText),
     /// Interrupted by the user (Ctrl+C) or a signal.
