@@ -4,7 +4,7 @@ use crate::error::{IdentityError, IdentityResult};
 use crate::secret::{SecretBytes, SecretPurpose, SecretString};
 use crate::store::SecretStore;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -27,7 +27,10 @@ impl DeviceKeyPair {
     /// Generate a fresh device key.
     #[must_use]
     pub fn generate() -> Self {
-        let signing = SigningKey::generate(&mut OsRng);
+        // 32 OS-CSPRNG bytes are an Ed25519 secret key (as `SigningKey::generate`).
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        OsRng.fill_bytes(seed.as_mut_slice());
+        let signing = SigningKey::from_bytes(&seed);
         Self { signing }
     }
 

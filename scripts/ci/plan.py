@@ -85,6 +85,8 @@ SECURITY_PREFIXES = (
     "packages/control-plane/src/device-room.ts",
     "packages/control-plane/src/store.ts",
     "packages/control-plane/src/auth-ui.ts",
+    # Release signing trust root embedded by installers and self-update.
+    "docs/release-keys/",
 )
 
 # Windows/macOS native boundaries needing affected link/run evidence.
@@ -133,6 +135,7 @@ RELEASE_PREFIXES = (
     "release/",
     "docs/adr/0001-release-signing-sbom-provenance.md",
     "docs/adr/0022-",
+    "docs/release-keys/",
 )
 
 INSTALLER_PREFIXES = ("installers/", "packaging/", "scripts/tests/test_installers.py")

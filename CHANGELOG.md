@@ -1,7 +1,26 @@
 # Changelog
 
-## Unreleased
+## v2.0.0 — 2026-12-01
 
+OwnMesh v2 is a clean break from v1: no v1 compatibility shims. The shipped
+contract is `release/SUPPORTED_SURFACES.json`; release evidence keeps
+`completeness_claim: false`. See `docs/RELEASE_NOTES_v2.0.0.md`.
+
+- Release pipeline (#326): the release SBOM artifact is now `release-sbom`,
+  so publish's `release-*` download actually stages
+  `sbom-rust.cdx.json`/`sbom-control-plane.cdx.json`; eligibility evidence is
+  uploaded as `eligibility-proof` and never lands in `dist/`.
+  `check_release_quality.py` fails when the SBOM upload is not downloaded by
+  publish or eligibility evidence is. Changes under `docs/release-keys/` now
+  run the release-policy and security gates instead of the docs-only path.
+- Security dependency updates (RustSec and GHSA): `ed25519-dalek` 3.0.0
+  (`curve25519-dalek` 5.1.0, RUSTSEC-2026-0620), `zip` 9.9.0
+  (RUSTSEC-2026-0367/0368/0369/0429/0545/0546/0547/0548), `rustls` 0.23.46,
+  `rustls-webpki` 0.103.17, `webpki-roots` 1.0.12, `url` 2.5.9,
+  `quinn-proto` 0.11.19, `quinn-udp` 0.5.16, `ctutils` 0.4.8, and `wrangler`
+  4.169.1 (`miniflare` with `undici` 7.30.2). Zip members whose names cannot
+  be decoded are refused. Ed25519 keys are generated from 32 OS-CSPRNG bytes,
+  and the broker capability key seed copy is zeroized.
 - Desktop approval notifications (#390): new `ownmesh-notify` crate (fail-open bounded actor; Linux D-Bus, verified macOS helper, Windows reported unavailable) wired into `ownmeshd`; content is a closed lock-screen-safe template. Off by default via `[notify]`.
 - Shared client primitives (#352): new `ownmesh-client` crate (terminal-safe sanitization, redirect-free bounded HTTP, human durations). The CLI auth session now persists through `ownmesh_persist::write_atomically`.
 - CLI v2 (#349, #353, #356, #390): `sandbox doctor`, `notify`, `passkey`, `cp`, `transfers`, `up`, `audit verify`, and `tui`. Policy preset, rule decision, and update channel are strict values (invalid input is a usage error, also under `--json`). `--ttl`/`--timeout`/`--grant-ttl` accept `30s`/`15m`/`1h`/`2d`. `setup --quickstart --json` prints one JSON object, recoverable daemon calls no longer print a failure twice, and the admin hint names `ownmesh device enroll`.
