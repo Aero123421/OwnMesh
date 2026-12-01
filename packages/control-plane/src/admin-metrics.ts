@@ -6,7 +6,7 @@
  */
 import { lockdownActive, type LockdownRecord } from "./lockdown-coordinator.ts";
 import { peekBudget, quotaDiagnostics } from "./quota-guard.ts";
-import type { ControlPlaneStore } from "./store.ts";
+import { SqlStore, type ControlPlaneStore } from "./store.ts";
 import { SERVICE_NAME, SERVICE_VERSION } from "./util.ts";
 
 export type MetricsEnv = {
@@ -39,6 +39,7 @@ export async function adminMetrics(
     version: SERVICE_VERSION,
     generated_at: new Date(nowMs).toISOString(),
     quota,
+    d1_telemetry: store instanceof SqlStore ? store.getD1TelemetrySnapshot() : null,
     budget: { mode: budget.mode, source: budget.source, reset_at: budget.resetAt, probe_category: budget.probeCategory ?? null },
     lockdown,
     bindings: {

@@ -280,7 +280,7 @@ test("approval and manage presence never stand in for each other", async () => {
 
 test("return_to accepts only same-origin paths, checked after URL normalization", () => {
   for (const raw of ["/.//evil.example", "/..//evil.example", "/a/../..//evil.example", "//evil.example", "/\\evil.example", "https://evil.example/", "/ok\nx"]) {
-    assert.equal(safeReturnTo(raw, ISSUER), "/connect/chatgpt", raw);
+    assert.equal(safeReturnTo(raw, ISSUER), "/approve", raw);
   }
   assert.equal(safeReturnTo("/approve?operation_id=op_a", ISSUER), "/approve?operation_id=op_a");
   assert.equal(safeReturnTo("/settings/./passkeys", ISSUER), "/settings/passkeys");
@@ -318,6 +318,9 @@ test("ordinary owner login reuses its session but fresh approval forces passkey 
   );
   assert.equal(ordinary.status, 302);
   assert.equal(new URL(ordinary.headers.get("location")!, ISSUER).pathname, "/connect/chatgpt");
+
+  const defaultLogin = await handleOwnerLogin(new Request(`${ISSUER}/login`, { headers: { cookie } }), store, ISSUER, authEnv);
+  assert.equal(defaultLogin.headers.get("location"), "/approve");
 
   const fresh = await handleOwnerLogin(
     new Request(

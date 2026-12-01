@@ -1,8 +1,8 @@
 /** Device enroll / proof / revoke server contract (cli-auth-09 consumes this). */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { handleDevices } from "./oauth.ts";
-import { MemoryStore } from "./store.ts";
+import { handleDeviceAuthorization, handleDevices } from "./oauth.ts";
+import { MemoryStore, type DeviceRecord } from "./store.ts";
 
 async function authedStore() {
   const store = new MemoryStore();
@@ -282,4 +282,66 @@ test("device list keeps enrollment active while attaching best-effort live prese
   };
   assert.equal(unavailableBody.devices[0]?.status, "active");
   assert.equal(unavailableBody.devices[0]?.connection_status, "unknown");
+});
+
+test("device enroll, proof, and revoke enforce object JSON and byte bounds", async () => {
+  const { store, token } = await authedStore();
+  const post = (path: string, body: string) => {
+    const url = new URL(path, "https://cp.test");
+    return handleDevices(new Request(url, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body,
+    }), store, url);
+  };
+  for (const path of ["/v1/devices/enroll", "/v1/devices/enroll/proof", "/v1/devices/revoke"]) {
+    assert.equal((await post(path, JSON.stringify({ extra: "x".repeat(16 * 1024) }))).status, 413);
+    assert.equal((await post(path, "null")).status, 400);
+  }
+  for (const field of ["hostname", "os", "arch", "agent_version", "protocol_version"]) {
+    for (const value of ["newline\n", "x".repeat(256), false]) {
+      const result = await post("/v1/devices/enroll", JSON.stringify({ public_key: "a".repeat(64), [field]: value }));
+      assert.equal(result.status, 400);
+      assert.equal((await result.json() as { field: string }).field, field);
+    }
+  }
+  assert.deepEqual(await store.listDevices("prin_dev"), []);
+});
+
+test("device list coalesces presence work into six concurrent probes and preserves order", async () => {
+  const { store, token } = await authedStore();
+  const devices = Array.from({ length: 13 }, (_, index): DeviceRecord => ({
+    id: `dev_${index}`, name: `device-${index}`, tenant_id: "ten_default", principal_id: "prin_dev",
+    hostname: "host", os: "linux", arch: "x64", agent_version: "2.0.0", protocol_version: "ownmesh.device/1.0",
+    public_key: "b".repeat(64), revoked: false, status: "active", created_at: new Date().toISOString(),
+  }));
+  for (const device of devices) await store.putDevice(device);
+  const orderedIds = (await store.listDevices("prin_dev")).map((device) => device.id);
+  let active = 0;
+  let peak = 0;
+  const url = new URL("https://cp.test/v1/devices");
+  const response = await handleDevices(new Request(url, { headers: { authorization: `Bearer ${token}` } }), store, url, {
+    presenceForDevice: async (device) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      active -= 1;
+      if (device.id === "dev_4") throw new Error("room unavailable");
+      return "online";
+    },
+  });
+  const body = await response.json() as { devices: Array<{ id: string; connection_status: string }> };
+  assert.equal(peak, 6);
+  assert.deepEqual(body.devices.map((device) => device.id), orderedIds);
+  assert.equal(body.devices.find((device) => device.id === "dev_4")?.connection_status, "unknown");
+});
+
+test("device authorization stores deduplicated normalized scopes", async () => {
+  const store = new MemoryStore();
+  const response = await handleDeviceAuthorization(new Request("https://cp.test/oauth/device_authorization", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: "client_ownmesh_cli", scope: `ownmesh.exec ${"ownmesh.read  ".repeat(80)}ownmesh.exec` }),
+  }), store, "https://cp.test");
+  assert.equal(response.status, 200);
+  const { device_code } = await response.json() as { device_code: string };
+  assert.equal((await store.getDeviceCode(device_code))?.scope, "ownmesh.exec ownmesh.read");
 });

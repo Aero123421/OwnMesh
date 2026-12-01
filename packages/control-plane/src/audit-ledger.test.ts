@@ -7,14 +7,16 @@ import test from "node:test";
 import {
   AUDIT_GENESIS,
   AuditLedgerDO,
+  appendAuditLedger,
   buildAuditEntry,
   verifyAuditChain,
   verifyAuditExport,
   type AuditLedgerEntry,
 } from "./audit-ledger.ts";
-import { kvState } from "./__tests__/sre-harness.ts";
+import { kvState, namespaceOf } from "./__tests__/sre-harness.ts";
 import { sqliteStore } from "./__tests__/owner-harness.ts";
-import type { SqlDatabase } from "./store.ts";
+import worker, { __setTestStore } from "./index.ts";
+import { MemoryStore, createStore, type SqlDatabase } from "./store.ts";
 
 const SECRET = "audit-ledger-test-secret-000000000000";
 
@@ -103,6 +105,12 @@ test("AuditLedgerDO appends a monotonic chain and exports sealed NDJSON that det
     assert.deepEqual(await verifyAuditExport(SECRET, forged), { ok: false, error: "manifest_signature" });
   }
 
+  const partial = await ledger.fetch(new Request("https://audit-ledger/export?from_seq=3"));
+  const suffix = await verifyAuditExport(SECRET, await partial.text());
+  assert.equal(suffix.ok && suffix.manifest.first_seq, 3);
+  assert.equal(suffix.ok && suffix.manifest.last_seq, 4);
+  assert.equal(partial.headers.get("x-ownmesh-audit-archive"), null);
+  assert.equal(archived.length, 1, "the partial export does not overwrite the R2 export");
   const checkpoint = db.prepare("SELECT seq, entry_hash, entry_count, r2_key FROM audit_chain_checkpoints").get() as Record<string, unknown>;
   assert.equal(checkpoint.seq, 4);
   assert.equal(checkpoint.entry_count, 4);
@@ -119,4 +127,63 @@ test("AuditLedgerDO export works with no archive bucket and no D1", async () => 
   const verdict = await verifyAuditExport(SECRET, one.body);
   assert.equal(verdict.ok && verdict.entries.length, 1);
   assert.equal(one.headers.get("x-ownmesh-audit-archive"), null);
+});
+
+test("audit exports only the bearer's tenant chain and challenges mismatched audiences", async () => {
+  const store = new MemoryStore();
+  const issuer = "https://audit.example";
+  const ledgers = new Map<string, AuditLedgerDO>();
+  const env = {
+    SESSION_SECRET: SECRET, OAUTH_ISSUER: issuer,
+    AUDIT_LEDGER: namespaceOf((scope) => {
+      let ledger = ledgers.get(scope);
+      if (!ledger) {
+        ledger = new AuditLedgerDO(kvState(), { SESSION_SECRET: SECRET });
+        ledgers.set(scope, ledger);
+      }
+      return ledger;
+    }),
+  };
+  const scopes = ["ten_first", "ten_second"];
+  __setTestStore(store);
+  try {
+    for (const tenant of scopes) {
+      await store.ensurePrincipal(`prin_${tenant}`, tenant, "human", tenant);
+      assert.equal(await appendAuditLedger(env, { kind: "device.contained", actor: "owner", subject: `dev_${tenant}` }, tenant), true);
+    }
+    const ctx = {} as ExecutionContext;
+    const first = await store.issueTokens("client_a", "prin_ten_first", "ownmesh.admin", undefined, undefined, undefined, `${issuer}/mcp`);
+    const request = (token: string, query = "") => worker.fetch(new Request(`${issuer}/v2/admin/audit/export${query}`, {
+      headers: { authorization: `Bearer ${token}` },
+    }), env, ctx);
+    const result = await request(first.access_token, "?tenant_id=ten_second");
+    assert.equal(result.status, 200);
+    const verified = await verifyAuditExport(SECRET, await result.text());
+    assert.deepEqual(verified.ok && verified.entries.map(({ subject }) => subject), ["dev_ten_first"]);
+
+    const deployment = await request(first.access_token, "?scope=deployment");
+    assert.equal(deployment.status, 403);
+    assert.equal(deployment.headers.get("www-authenticate"), "Bearer");
+    const mismatch = await store.issueTokens("client_a", "prin_ten_first", "ownmesh.admin", undefined, undefined, undefined, "https://other.example/mcp");
+    const unauthorized = await request(mismatch.access_token);
+    assert.equal(unauthorized.status, 401);
+    assert.equal(unauthorized.headers.get("www-authenticate"), "Bearer");
+  } finally {
+    __setTestStore(null);
+  }
+});
+
+test("admin metrics reports observed D1 fingerprints across request stores", async () => {
+  const { store } = sqliteStore();
+  const db = (store as unknown as { db: SqlDatabase }).db as unknown as D1Database;
+  const env = { DB: db, SESSION_SECRET: SECRET };
+  const writer = createStore(env);
+  await writer.ensureBootstrap();
+  const token = await writer.issueTokens("client_ownmesh_cli", "prin_dev", "ownmesh.admin");
+  const response = await worker.fetch(new Request("https://audit.example/v2/admin/metrics", {
+    headers: { authorization: `Bearer ${token.access_token}` },
+  }), env, {} as ExecutionContext);
+  assert.equal(response.status, 200);
+  const result = await response.json() as { d1_telemetry: { fingerprints: Array<{ fingerprint: string }> } };
+  assert.ok(result.d1_telemetry.fingerprints.some(({ fingerprint }) => fingerprint === "oauth.token.issue"));
 });

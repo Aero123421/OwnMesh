@@ -128,7 +128,7 @@ export async function revokeIssuedBefore(db: SqlDatabase, cutoffMs: number, reco
     ).bind(now, cutoff),
     db.prepare(
       `UPDATE oauth_tokens SET revoked = 1 WHERE revoked = 0
-       AND refresh_family IN (SELECT DISTINCT refresh_family FROM oauth_tokens WHERE created_at < ?)`,
+       AND refresh_family IN (SELECT refresh_family FROM oauth_tokens WHERE created_at < ?)`,
     ).bind(cutoff),
     db.prepare(`UPDATE owner_sessions SET revoked_at = ? WHERE revoked_at IS NULL AND created_at < ?`).bind(now, cutoff),
     // Lift repeats the token/session sweep for the propagation window. The

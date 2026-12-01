@@ -21,6 +21,7 @@
 import type { ControlPlaneStore, DeviceRecord, McpOperationRecord, McpOperationQuotaSnapshot, McpOperationTransition, TokenRecord } from "./store.ts";
 import {
   D1OperationStore,
+  isD1OnlyOperationTool,
   type OperationStore,
   type ResolvedOperationStores,
 } from "./operation-store.ts";
@@ -36,6 +37,7 @@ import {
   type ApprovalView,
 } from "./approve-ui.ts";
 import { authLocale } from "./auth-i18n.ts";
+import { presentBrowserError } from "./auth-ui.ts";
 import {
   approvalSelectionReturnTo,
   issueApproveListCsrf,
@@ -4083,21 +4085,6 @@ function d1ops(store: ControlPlaneStore): OperationStore {
   return ops;
 }
 
-/**
- * Issue #224 (P2): transfer tools always keep the D1 audit row — their
- * multi-operation orchestration stays D1-authoritative, so no room receipt
- * can double as their trail. (Polls and cancel resolve authority by tenant
- * and are covered like other device-routed calls.)
- */
-const TRANSFER_AUDIT_TOOLS = new Set([
-  "ownmesh_transfer_plan",
-  "ownmesh_transfer_status",
-  "ownmesh_transfer_get",
-  "ownmesh_transfer_send",
-  "ownmesh_transfer_cancel",
-  "ownmesh_transfer_list",
-]);
-
 function mintApprovalUrl(issuer: string | undefined, operationId: string): string | undefined {
   const base = (issuer || "").replace(/\/$/, "");
   if (!base || !/^https?:\/\//i.test(base)) return undefined;
@@ -6072,7 +6059,7 @@ async function handleMcpCore(
     const needsAuthority = Boolean(deviceId) ||
       name === "ownmesh_get_operation" ||
       name === "ownmesh_cancel_operation";
-    if (opStores && needsAuthority && !injectionAttempt && !TRANSFER_AUDIT_TOOLS.has(name)) {
+    if (opStores && needsAuthority && !injectionAttempt && !isD1OnlyOperationTool(name)) {
       resolvedOps = await opStores.forTenant(rec.tenant_id, rec.principal);
     }
     // Issue #224 (P4) + #227: degraded-mode admission first. auth_only is transient
@@ -8925,6 +8912,14 @@ async function completeApprovalPost(
 }
 
 export async function handleApprove(
+  req: Request,
+  store: ControlPlaneStore,
+  opts: ApproveHandleOptions,
+): Promise<Response> {
+  return presentBrowserError(req, await approve(req, store, opts));
+}
+
+async function approve(
   req: Request,
   store: ControlPlaneStore,
   opts: ApproveHandleOptions,

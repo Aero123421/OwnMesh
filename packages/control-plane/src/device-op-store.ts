@@ -39,7 +39,7 @@ export interface DeviceOpStorage {
   get<T = unknown>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<boolean | void>;
-  list?(prefix: string, limit?: number): Promise<string[]>;
+  list(prefix: string, limit: number, startAfter?: string): Promise<string[]>;
 }
 
 const OP_PREFIX = "dxop:v1:";
@@ -276,6 +276,17 @@ export class DeviceOperationLog {
     await this.storage.put(countKey(op.tenant_id), Math.max(0, occupancy - 1));
   }
 
+  private async scanPage(prefix: string, limit: number, visit: (key: string) => Promise<void>): Promise<boolean> {
+    const cursorKey = `dxprune:v1:${prefix}`;
+    const startAfter = await this.storage.get<string>(cursorKey);
+    const keys = await this.storage.list(prefix, limit, startAfter);
+    for (const key of keys) await visit(key);
+    const last = keys.at(-1);
+    if (last && keys.length === limit) await this.storage.put(cursorKey, last);
+    else if (startAfter !== undefined) await this.storage.delete(cursorKey);
+    return keys.length > 0 || startAfter !== undefined;
+  }
+
   /**
    * Bounded TTL prune for the room alarm. Mirrors D1 retention semantics:
    * expired tombstones and keyless terminals are deleted, expired keyed
@@ -286,28 +297,24 @@ export class DeviceOperationLog {
     tenantId: string,
     now = Date.now(),
     limit = MCP_OPS_MAINTENANCE_BATCH,
-  ): Promise<{ deleted: number; compacted: number; indexesReaped: number }> {
-    const stats = { deleted: 0, compacted: 0, indexesReaped: 0 };
-    if (!this.storage.list) return stats;
-    const keys = await this.storage.list(`${OP_PREFIX}${tenantId}:`, Math.max(1, Math.min(512, limit * 2)));
-    let examined = 0;
-    for (const key of keys) {
-      if (examined >= limit) break;
-      examined += 1;
+  ): Promise<{ deleted: number; compacted: number; indexesReaped: number; needsFollowup: boolean }> {
+    const stats = { deleted: 0, compacted: 0, indexesReaped: 0, needsFollowup: false };
+    const pageSize = Math.max(1, Math.min(512, Math.floor(limit)));
+    stats.needsFollowup = await this.scanPage(`${OP_PREFIX}${tenantId}:`, pageSize, async (key) => {
       const op = await this.storage.get<McpOperationRecord>(key);
-      if (!op || op.tenant_id !== tenantId) continue;
+      if (!op || op.tenant_id !== tenantId) return;
       const age = mcpOpAgeMs(op, now);
       const keyed = hasMcpIdempotencyReceipt(op);
       if (op.status === "tombstone" && (!keyed || age > MCP_OPS_TOMBSTONE_TTL_MS)) {
         await this.deleteRow(op);
         stats.deleted += 1;
-        continue;
+        return;
       }
       if (TERMINAL_STATUSES.has(op.status) && isTerminalMcpStatus(op.status) && age > MCP_OPS_RESULT_TTL_MS) {
         if (!keyed) {
           await this.deleteRow(op);
           stats.deleted += 1;
-          continue;
+          return;
         }
         await this.storage.put(
           opKey(tenantId, op.operation_id),
@@ -323,27 +330,16 @@ export class DeviceOperationLog {
         );
         stats.compacted += 1;
       }
-    }
-    // Reap dangling index entries left by interrupted multi-key writes.
-    // Bounded: at most 64 index checks per prune pass.
-    let indexBudget = 64;
+    });
+    // Reserve half of the bounded index budget for each index.
     for (const prefix of [`${IDEM_PREFIX}${tenantId}${SEP}`, `${CORR_PREFIX}${tenantId}:`]) {
-      if (indexBudget <= 0) break;
-      const indexKeys = await this.storage.list(prefix, Math.min(64, indexBudget));
-      for (const indexKey of indexKeys) {
-        if (indexBudget-- <= 0) break;
+      const scanned = await this.scanPage(prefix, 32, async (indexKey) => {
         const operationId = await this.storage.get<string>(indexKey);
-        if (typeof operationId !== "string" || !operationId) {
-          await this.storage.delete(indexKey);
-          stats.indexesReaped += 1;
-          continue;
-        }
-        const row = await this.storage.get<McpOperationRecord>(opKey(tenantId, operationId));
-        if (!row) {
-          await this.storage.delete(indexKey);
-          stats.indexesReaped += 1;
-        }
-      }
+        if (typeof operationId === "string" && operationId && await this.storage.get(opKey(tenantId, operationId))) return;
+        await this.storage.delete(indexKey);
+        stats.indexesReaped += 1;
+      });
+      stats.needsFollowup ||= scanned;
     }
     return stats;
   }
@@ -365,14 +361,10 @@ export class InMemoryDeviceOpStorage implements DeviceOpStorage {
     return this.rows.delete(key);
   }
 
-  async list(prefix: string, limit = 128): Promise<string[]> {
-    const out: string[] = [];
-    for (const key of this.rows.keys()) {
-      if (key.startsWith(prefix)) {
-        out.push(key);
-        if (out.length >= limit) break;
-      }
-    }
-    return out.sort();
+  async list(prefix: string, limit: number, startAfter?: string): Promise<string[]> {
+    return [...this.rows.keys()]
+      .filter((key) => key.startsWith(prefix) && (startAfter === undefined || key > startAfter))
+      .sort()
+      .slice(0, limit);
   }
 }

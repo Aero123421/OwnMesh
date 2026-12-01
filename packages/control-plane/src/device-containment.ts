@@ -22,7 +22,7 @@
  * receives 410 Gone with its tombstone; anyone else gets the plain 403.
  */
 import { appendAuditLedger } from "./audit-ledger.ts";
-import { authenticateAdmin, type AdminAuthOptions } from "./sre-auth.ts";
+import { adminAuthError, authenticateAdmin, type AdminAuthOptions } from "./sre-auth.ts";
 import type { ControlPlaneStore, SqlDatabase } from "./store.ts";
 import { isContainmentMode, signTombstone, wipeAckMessage, type ContainmentMode, type Tombstone } from "./tombstone.ts";
 import {
@@ -51,6 +51,7 @@ type ContainmentRow = {
   contained_at_ms: number;
   tombstone_sig: string;
   wipe_acked_at_ms: number | null;
+  reason: string | null;
 };
 
 const WIPE_ACK_FUTURE_SKEW_MS = 5 * 60_000;
@@ -66,7 +67,7 @@ function tombstoneOf(row: ContainmentRow): Tombstone {
 
 async function containmentRow(db: SqlDatabase, deviceId: string): Promise<ContainmentRow | null> {
   return db.prepare(
-    `SELECT device_id, tenant_id, mode, contained_at_ms, tombstone_sig, wipe_acked_at_ms FROM device_containment WHERE device_id = ?`,
+    `SELECT device_id, tenant_id, mode, contained_at_ms, tombstone_sig, wipe_acked_at_ms, reason FROM device_containment WHERE device_id = ?`,
   ).bind(deviceId).first<ContainmentRow>();
 }
 
@@ -91,12 +92,15 @@ function changes(result: unknown): number {
 }
 
 /** The single atomic revocation + tombstone batch. */
-async function commitContainment(db: SqlDatabase, tombstone: Tombstone, reason: string | null): Promise<Record<string, number>> {
+async function commitContainment(db: SqlDatabase, tombstone: Tombstone, reason: string | null) {
   if (!db.batch) throw new Error("containment_requires_batch");
   const { device_id: id, tenant_id: tenant } = tombstone;
   const now = nowIso();
   const results = await db.batch([
-    db.prepare(`UPDATE devices SET revoked = 1, status = 'revoked' WHERE id = ? AND tenant_id = ?`).bind(id, tenant),
+    db.prepare(
+      `UPDATE devices SET revoked = 1, status = 'revoked'
+       WHERE id = ? AND tenant_id = ? AND (revoked = 0 OR status <> 'revoked')`,
+    ).bind(id, tenant),
     db.prepare(`UPDATE device_credentials SET revoked = 1 WHERE device_id = ? AND revoked = 0`).bind(id),
     db.prepare(`DELETE FROM grants WHERE tenant_id = ? AND (resource = ? OR resource = ?)`).bind(tenant, id, `device:${id}`),
     db.prepare(
@@ -111,14 +115,17 @@ async function commitContainment(db: SqlDatabase, tombstone: Tombstone, reason: 
       `INSERT INTO device_containment (device_id, tenant_id, mode, contained_at_ms, tombstone_sig, wipe_acked_at_ms, reason)
        VALUES (?, ?, ?, ?, ?, NULL, ?)
        ON CONFLICT(device_id) DO UPDATE SET mode = excluded.mode, contained_at_ms = excluded.contained_at_ms,
-         tombstone_sig = excluded.tombstone_sig, reason = excluded.reason`,
+         tombstone_sig = excluded.tombstone_sig, reason = excluded.reason
+       WHERE device_containment.tenant_id = excluded.tenant_id
+         AND device_containment.mode = 'revoke' AND excluded.mode = 'wipe'`,
     ).bind(id, tenant, tombstone.mode, tombstone.contained_at_ms, tombstone.sig, reason),
   ]);
   return {
-    devices: changes(results[0]),
-    device_credentials: changes(results[1]),
-    grants: changes(results[2]),
-    oauth_tokens: changes(results[4]),
+    created: changes(results[5]) === 1,
+    revoked: {
+      devices: changes(results[0]), device_credentials: changes(results[1]),
+      grants: changes(results[2]), oauth_tokens: changes(results[4]),
+    },
   };
 }
 
@@ -139,8 +146,8 @@ async function containRoom(
     const stub = env.DEVICE_ROOM.get(env.DEVICE_ROOM.idFromName(device.id));
     const res = await stub.fetch(new Request(`https://device-room/contain?device_id=${encodeURIComponent(device.id)}`, { method: "POST", headers, body }));
     if (!res.ok) return { delivered: false };
-    const out = (await res.json()) as { sockets_closed?: unknown };
-    return { delivered: true, sockets_closed: typeof out.sockets_closed === "number" ? out.sockets_closed : 0 };
+    const out = await res.json<{ sockets_closed?: unknown; tombstone_persisted?: unknown }>();
+    return { delivered: out.tombstone_persisted !== false, sockets_closed: typeof out.sockets_closed === "number" ? out.sockets_closed : 0 };
   } catch {
     return { delivered: false };
   }
@@ -161,8 +168,6 @@ export async function handleContain(
   deviceId: string,
   auth: AdminAuthOptions = {},
 ): Promise<Response> {
-  const actor = await authenticateAdmin(request, store, env, issuer, { ...auth, mutating: true, requireFresh: true });
-  if (actor instanceof Response) return actor;
   let body: { mode?: unknown; reason?: unknown };
   try {
     body = await readRequestJsonLimited(request, 4096);
@@ -170,6 +175,10 @@ export async function handleContain(
     return json({ error: "invalid_request", field: "body" }, { status: 400, noStore: true });
   }
   if (!isContainmentMode(body.mode)) return json({ error: "invalid_request", field: "mode" }, { status: 400, noStore: true });
+  const actor = await authenticateAdmin(request, store, env, issuer, {
+    ...auth, mutating: true, requireFresh: true, ownerOnly: body.mode === "wipe" || auth.ownerOnly,
+  });
+  if (actor instanceof Response) return actor;
   const reason = cleanReason(body.reason);
   if (reason === undefined) return json({ error: "invalid_request", field: "reason" }, { status: 400, noStore: true });
   const db = sqlDb(env);
@@ -180,37 +189,44 @@ export async function handleContain(
     || device.principal_id === actor.principal_id || (await store.canOperateDevice(device.id, actor.principal_id, actor.tenant_id)));
   if (!device || !allowed) return json({ error: "not_found" }, { status: 404, noStore: true });
 
-  const existing = await containmentRow(db, deviceId);
-  const reuse = existing && (existing.mode === "wipe" || existing.mode === body.mode);
-  let tombstone: Tombstone;
-  let revoked: Record<string, number> = {};
-  if (existing && reuse) {
-    tombstone = tombstoneOf(existing);
-  } else {
-    tombstone = await signTombstone(env.SESSION_SECRET, {
-      device_id: device.id, tenant_id: device.tenant_id, mode: body.mode, contained_at_ms: Date.now(),
-    });
-    try {
-      revoked = await commitContainment(db, tombstone, reason);
-    } catch {
-      // The batch is all-or-nothing: nothing was revoked, so the caller may retry.
-      return json({ error: "storage_unavailable", contained: false }, { status: 503, noStore: true });
+  let committed: ContainmentRow | null;
+  let outcome: Awaited<ReturnType<typeof commitContainment>> | undefined;
+  try {
+    const existing = await containmentRow(db, deviceId);
+    if (!existing || (existing.mode === "revoke" && body.mode === "wipe")) {
+      const proposed = await signTombstone(env.SESSION_SECRET, {
+        device_id: device.id, tenant_id: device.tenant_id, mode: body.mode, contained_at_ms: Date.now(),
+      });
+      outcome = await commitContainment(db, proposed, reason).catch(() => undefined);
     }
+    committed = await containmentRow(db, deviceId);
+  } catch {
+    return json({ error: "storage_unavailable" }, { status: 503, noStore: true });
   }
-  const room = await containRoom(env, device, tombstone, reason);
+  if (committed && committed.tenant_id !== device.tenant_id) {
+    return json({ error: "storage_unavailable" }, { status: 503, noStore: true });
+  }
+  if (!committed || (body.mode === "wipe" && committed.mode !== "wipe")) {
+    return json({ error: "storage_unavailable", contained: Boolean(committed) }, { status: 503, noStore: true });
+  }
+  if (committed.mode === "wipe" && actor.kind !== "owner") {
+    return adminAuthError(403, { error: "owner_fresh_passkey_required" });
+  }
+  const tombstone = tombstoneOf(committed);
+  const room = await containRoom(env, device, tombstone, committed.reason);
   const facts = { mode: tombstone.mode, room_delivered: room.delivered, actor: actor.kind };
   await store.appendAudit({
     id: randomId("aud_"), tenant_id: device.tenant_id, principal_id: actor.principal_id, device_id: device.id,
     kind: "device.contained", summary: `device contained (${tombstone.mode})`, created_at: nowIso(), meta: facts,
   }).catch(() => undefined);
-  await appendAuditLedger(env, { kind: "device.contained", actor: actor.kind, subject: device.id, detail: facts });
+  await appendAuditLedger(env, { kind: "device.contained", actor: actor.kind, subject: device.id, detail: facts }, device.tenant_id);
   return json({
     ok: room.delivered,
     device_id: device.id,
     mode: tombstone.mode,
     tombstone,
-    already_contained: Boolean(reuse),
-    revoked,
+    already_contained: !outcome?.created,
+    revoked: outcome?.revoked ?? {},
     room,
     ...(room.delivered ? {} : { next_action: "retry_contain" }),
   }, { status: room.delivered ? 200 : 202, noStore: true });
@@ -246,10 +262,18 @@ export async function handleWipeAck(
   if (row.wipe_acked_at_ms !== null) {
     return json({ ok: true, device_id: deviceId, wipe_acked_at_ms: Number(row.wipe_acked_at_ms), already_acked: true }, { noStore: true });
   }
-  await db.prepare(
-    `UPDATE device_containment SET wipe_acked_at_ms = ? WHERE device_id = ? AND mode = 'wipe' AND wipe_acked_at_ms IS NULL`,
-  ).bind(acked, deviceId).run();
-  await appendAuditLedger(env, { kind: "device.wipe_acked", actor: "device", subject: deviceId, detail: { acked_at_ms: acked as number } });
+  const updated = await db.prepare(
+    `UPDATE device_containment SET wipe_acked_at_ms = ?
+     WHERE device_id = ? AND mode = 'wipe' AND tombstone_sig = ? AND wipe_acked_at_ms IS NULL`,
+  ).bind(acked, deviceId, row.tombstone_sig).run();
+  if (changes(updated) === 0) {
+    const committed = await containmentRow(db, deviceId);
+    if (!committed || committed.tombstone_sig !== row.tombstone_sig || committed.wipe_acked_at_ms === null) {
+      return json({ error: "invalid_wipe_ack" }, { status: 409, noStore: true });
+    }
+    return json({ ok: true, device_id: deviceId, wipe_acked_at_ms: Number(committed.wipe_acked_at_ms), already_acked: true }, { noStore: true });
+  }
+  await appendAuditLedger(env, { kind: "device.wipe_acked", actor: "device", subject: deviceId, detail: { acked_at_ms: acked as number } }, row.tenant_id);
   return json({ ok: true, device_id: deviceId, wipe_acked_at_ms: acked, already_acked: false }, { noStore: true });
 }
 

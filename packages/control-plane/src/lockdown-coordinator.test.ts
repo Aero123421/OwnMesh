@@ -170,7 +170,7 @@ test("break-glass rejects expired, forged, action-swapped, cross-audience, and u
     assert.equal(bearer.status, 403);
     // Nothing above changed the lockdown state.
     const mcp = await worker.fetch(new Request(`${ISSUER}/health/ready`), f.env as never, ctx);
-    assert.notEqual(((await mcp.text()).includes("lockdown_active")), true);
+    assert.equal((await mcp.json() as { lockdown_active: boolean }).lockdown_active, false);
   } finally {
     __setTestStore(null);
   }

@@ -12,7 +12,7 @@ import {
   type Fetch,
 } from "./__tests__/owner-harness.ts";
 import worker, { __setTestStore } from "./index.ts";
-import { MAX_OWNER_PASSKEYS, type OwnerPasskeyRecord } from "./owner-store.ts";
+import { MAX_OWNER_CHALLENGES, MAX_OWNER_PASSKEYS, type OwnerAuthChallenge, type OwnerPasskeyRecord } from "./owner-store.ts";
 import { MemoryStore, type ControlPlaneStore } from "./store.ts";
 
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
@@ -113,23 +113,64 @@ for (const [kind, makeStore] of STORES) {
     }
   });
 
-  test(`${kind}: the passkey cap holds at ${MAX_OWNER_PASSKEYS}`, async () => {
+  test(`${kind}: authentication challenge eviction preserves the other challenge kinds`, async () => {
+    const { owner } = makeStore();
+    const protectedKinds = ["register", "add_passkey", "step_up_manage", "recover_register"] as const;
+    const challenge = (kind: OwnerAuthChallenge["kind"], id: string): OwnerAuthChallenge => ({
+      kind, id, challenge: "challenge-value-with-length", return_to: "/approve",
+      expires_at: Date.now() + 60_000, created_at: new Date().toISOString(),
+    });
+    for (const protectedKind of protectedKinds) {
+      assert.equal(await owner.putChallenge(challenge(protectedKind, `protected_${protectedKind}`)), true);
+    }
+    for (let index = 0; index <= MAX_OWNER_CHALLENGES; index += 1) {
+      assert.equal(await owner.putChallenge(challenge("authenticate", `authenticate_${index}`)), true);
+    }
+    assert.equal(await owner.takeChallenge("authenticate_0", "authenticate"), null);
+    assert.ok(await owner.takeChallenge("authenticate_1", "authenticate"));
+    for (const protectedKind of protectedKinds) {
+      assert.ok(await owner.takeChallenge(`protected_${protectedKind}`, protectedKind));
+      assert.equal(await owner.putChallenge(challenge(protectedKind, `new_${protectedKind}`)), true);
+    }
+  });
+
+  test(`${kind}: recovery replaces the least-recently-used passkey at the ${MAX_OWNER_PASSKEYS}-passkey cap`, async () => {
     const store = makeStore();
     const { fetcher } = await harness(store);
     try {
       const jar = new CookieJar();
       const first = await SoftAuthenticator.create();
       await bootstrap(fetcher, jar, first);
-      const handle = (await store.owner.webauthnUserId("prin_owner"))!;
-      for (let index = 2; index <= MAX_OWNER_PASSKEYS; index += 1) {
-        assert.equal(await store.owner.addPasskey(passkey(index, handle)), true);
-      }
-      assert.equal(await store.owner.addPasskey(passkey(99, handle)), false);
-      assert.equal(await store.owner.addPasskey(passkey(98, "d3Jvbmdfb3duZXJfaGFuZGxl")), false);
       await stepUp(fetcher, jar, first);
+      const generated = await postJson(fetcher, jar, "/auth/passkey/recovery/generate", {});
+      const { codes } = await generated.json() as { codes: string[] };
+      const registered: string[] = [first.id];
+      for (let index = 2; index <= MAX_OWNER_PASSKEYS; index += 1) {
+        const key = await SoftAuthenticator.create();
+        const added = await ceremony(fetcher, jar, key, "/auth/passkey/manage/add", "register", { label: `Key ${index}` });
+        assert.equal(added.status, 200, await added.clone().text());
+        registered.push(key.id);
+      }
       const full = await postJson(fetcher, jar, "/auth/passkey/manage/add/options", {});
       assert.equal(full.status, 409);
       assert.equal((await full.json() as { error: string }).error, "passkey_limit");
+
+      // Refresh the first key's last use so the least-recently-used key is the first added key.
+      await stepUp(fetcher, jar, first);
+      const recoveredJar = new CookieJar();
+      const replacement = await SoftAuthenticator.create();
+      const recovered = await ceremony(fetcher, recoveredJar, replacement, "/auth/passkey/recover", "register", {
+        recovery_code: codes[0]!,
+        label: "Replacement",
+      });
+      assert.equal(recovered.status, 200, await recovered.clone().text());
+      const surviving = (await store.owner.listPasskeys("prin_owner")).map((item) => item.credential_id);
+      assert.equal(surviving.length, MAX_OWNER_PASSKEYS);
+      assert.ok(surviving.includes(replacement.id));
+      assert.ok(surviving.includes(first.id));
+      assert.ok(!surviving.includes(registered[1]!));
+      assert.equal((await get(fetcher, recoveredJar, "/settings/passkeys")).status, 200);
+      assert.equal((await get(fetcher, jar, "/settings/passkeys")).status, 302);
     } finally {
       __setTestStore(null);
     }

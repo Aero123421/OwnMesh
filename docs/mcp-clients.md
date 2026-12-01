@@ -1,8 +1,8 @@
 # Connecting MCP clients other than ChatGPT
 
-OwnMesh exposes one Streamable HTTP MCP endpoint at `https://<your-worker>/mcp`,
-protected by OAuth 2.1 with PKCE S256. Any MCP client that speaks that
-combination can drive your devices — the endpoint is not ChatGPT-specific.
+OwnMesh v2 serves its compact tool catalog at `https://<your-worker>/mcp`.
+Use Streamable HTTP with OAuth 2.1 and PKCE S256. The `/mcp/v2` path serves
+the same catalog. Use the canonical `/mcp` URL for the client and its OAuth resource.
 
 What *is* ChatGPT-specific is the zero-configuration onboarding path. ChatGPT
 discovers `/oauth/register` from OAuth metadata and registers itself before it
@@ -58,29 +58,18 @@ are not configurable:
 
 | Scope | Grants |
 | --- | --- |
-| `ownmesh.read` | Read and discovery: `ownmesh_list_devices`, `ownmesh_get_device`, `ownmesh_fs_list` / `_read` / `_stat`, `ownmesh_git_status` / `_diff`, `ownmesh_workspace_list` / `_show`, `ownmesh_review_show` / `_page`, `ownmesh_transfer_get` / `_list` / `_status`, `ownmesh_get_operation` |
-| `ownmesh.write` | Content and resource mutation: `ownmesh_fs_write` / `_patch` / `_delete`, `ownmesh_workspace_add` / `_update` / `_remove`, `ownmesh_review_start`, `ownmesh_transfer_plan` / `_send` / `_cancel` |
-| `ownmesh.exec` | Command execution: `ownmesh_command_run`, `ownmesh_command_shell`, `ownmesh_cancel_operation` |
-| `ownmesh.session` | Interactive sessions: `ownmesh_session_open` / `_attach` / `_write` / `_resize` / `_replay` / `_list` / `_show` / `_claim` / `_renew` / `_detach` / `_release` / `_give` / `_close` / `_terminate` |
-| `ownmesh.device` | Device addressing, dynamic client registration, and typed security administration: `ownmesh_policy_preset`, `ownmesh_policy_rule_add` / `_remove`, `ownmesh_daemon_unlock`, `ownmesh_token_revoke`, `ownmesh_request_approval` |
-| `offline_access` | Rotating refresh tokens |
+| `ownmesh.read` | Discovery and reads through tools such as `ownmesh_inspect`, `ownmesh_fs_read`, `ownmesh_git_read`, `ownmesh_query`, and `ownmesh_ops_read`. |
+| `ownmesh.write` | File changes through `ownmesh_fs_write` and `ownmesh_fs_delete`, and copy mutations through `ownmesh_copy`. |
+| `ownmesh.exec` | `ownmesh_exec` for commands and cancellation. |
+| `ownmesh.session` | `ownmesh_session_control` for interactive sessions. |
+| `ownmesh.device` | Device enrollment, device endpoints, and authenticated dynamic client registration. |
+| `ownmesh.admin` | Opt-in administration through `ownmesh_admin`. Each action also enforces its scope and device authority. |
+| `offline_access` | Rotating refresh tokens. |
 
-Session tools require `ownmesh.session`, not `ownmesh.exec`; filesystem writes
-require `ownmesh.write`, not `ownmesh.read`. A client configured with too narrow
-a set gets an authorization failure rather than a silent downgrade.
-
-Request the narrowest set your client needs. Your device policy is still the
-final authority: a token with `ownmesh.exec` cannot run commands on a device
-whose preset denies `command.run`, and `ownmesh.session` cannot open a PTY on a
-device whose preset denies `session.open` (see
-[ADR 0007](./adr/0007-restricted-presets-deny-command-execution.md) and the
-access preset table in [`onboarding.md`](./onboarding.md)).
-
-The `ownmesh_<family>_<verb>` names above are the canonical catalog. Verb-first
-names from the specification (`ownmesh_read_file`, `ownmesh_run_command`,
-`ownmesh_open_session`, …) remain callable through `tools/call` as aliases but
-are withheld from `tools/list` — see
-[ADR 0004](./adr/0004-mcp-tool-naming-and-aliases.md).
+Use `tools/list` to discover published tools and their selectors. For example,
+call `ownmesh_inspect` with `target: "devices"`, or `ownmesh_ops_read` with
+`mode: "get"` and the operation ID. Some actions need more than one scope.
+Device policy still governs each request. See the [access presets](./onboarding.md).
 
 ## Route 1: owner-provisioned client (recommended)
 
@@ -96,7 +85,7 @@ client you are adding.
 
    ```bash
    cd packages/control-plane
-   pnpm exec wrangler d1 execute ownmesh --remote --command \
+   pnpm exec wrangler d1 execute DB --remote --command \
      "INSERT INTO oauth_clients (client_id, tenant_id, client_name, redirect_uris, created_at)
       VALUES ('client_mydesktop', 'ten_default', 'My MCP client',
               '[\"http://127.0.0.1:7777/callback\"]', datetime('now'));"
@@ -174,11 +163,9 @@ curl -s https://<your-worker>/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 400
 ```
 
-A healthy response lists the published tools. Alias tools
-(`ownmesh_read_file` and friends) stay callable through `tools/call` for
-compatibility but are deliberately withheld from `tools/list`, because
-publishing two entries with identical schemas gave the model no basis to choose
-between them.
+The response lists the v2 tools available to the bearer. `ownmesh_admin`
+appears only with `ownmesh.admin`. Use the names and argument schemas returned
+by `tools/list` for calls on this endpoint.
 
 ## Troubleshooting
 

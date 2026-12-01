@@ -1977,10 +1977,9 @@ test("cancel_requested durably fences a pending operation before Agent redeliver
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
   });
-  const room = new DeviceRoom(mockDOState(), {
-    DB: adapter as unknown as D1Database,
-    SESSION_SECRET,
-  });
+  const state = mockDOState();
+  const env = { DB: adapter as unknown as D1Database, SESSION_SECRET };
+  const room = new DeviceRoom(state, env);
   await room.ready;
   room.deviceId = deviceId;
   room.router.deviceId = deviceId;
@@ -2020,9 +2019,10 @@ test("cancel_requested durably fences a pending operation before Agent redeliver
     nonterminalId,
     "op_unconfirmed_missing_01",
   ]);
-  assert.equal(sends.length, 1);
-  assert.equal(sends[0]?.type, "operation.reconcile");
-  assert.deepEqual(sends[0]?.payload.terminal_correlations, [operationId]);
+  assert.deepEqual(sends.map(({ type, payload }) => [type, payload.terminal_correlations]), [["operation.reconcile", [operationId]]]);
+  const woken = new DeviceRoom(state, env);
+  await woken.ready;
+  assert.equal(woken.router.seqOut, sends[0]?.seq);
 });
 
 test("DeviceRoom refuses a newly routed operation after the control-plane cancel fence wins", async () => {

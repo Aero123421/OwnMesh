@@ -10,7 +10,7 @@
  */
 import type { SqlDatabase, SqlStatement } from "./store.ts";
 
-/** Cheap structural readiness of required tables/columns/indexes (0002–0027). */
+/** Cheap structural readiness of required tables/columns/indexes (0002–0029). */
 export type SchemaReadiness = {
   schema_ready: boolean;
   checks: {
@@ -65,6 +65,7 @@ export type SchemaReadiness = {
     lockdown_state: boolean;
     audit_chain_checkpoints: boolean;
     device_token_bindings: boolean;
+    audit_ledger_checkpoints: boolean;
   };
 };
 
@@ -392,6 +393,10 @@ export const SCHEMA_READINESS_OBJECTS: Record<
   lockdown_state: {
     table: "lockdown_state",
     columns: ["id", "epoch", "active", "reason", "triggered_by", "triggered_at_ms", "expires_at_ms"],
+  },
+  audit_ledger_checkpoints: {
+    table: "audit_ledger_checkpoints",
+    columns: ["scope", "seq", "prev_hash", "entry_hash", "manifest_sig", "entry_count", "created_at_ms", "r2_key"],
   },
   audit_chain_checkpoints: {
     table: "audit_chain_checkpoints",

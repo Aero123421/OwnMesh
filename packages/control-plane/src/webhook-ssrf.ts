@@ -95,6 +95,7 @@ function v4Forbidden([a, b, c]: number[]): boolean {
     (a === 169 && b === 254) || // link-local incl. 169.254.169.254 metadata
     (a === 172 && b! >= 16 && b! <= 31) ||
     (a === 192 && b === 168) ||
+    (a === 192 && b === 88 && c === 99) ||
     (a === 192 && b === 0 && (c === 0 || c === 2)) ||
     (a === 198 && (b === 18 || b === 19)) ||
     (a === 198 && b === 51 && c === 100) ||
@@ -102,21 +103,13 @@ function v4Forbidden([a, b, c]: number[]): boolean {
   );
 }
 
-function v6Forbidden(w: number[]): boolean {
-  const zeroPrefix = (n: number) => w.slice(0, n).every((x) => x === 0);
-  if (zeroPrefix(5) && (w[5] === 0 || w[5] === 0xffff)) return true; // ::, ::1, ::/96, ::ffff:0:0/96
-  if (zeroPrefix(4) && w[4] === 0xffff && w[5] === 0) return true; // IPv4-translated ::ffff:0:0:0/96
-  const first = w[0]!;
+function v6Forbidden([first = 0, second = 0, third = 0]: number[]): boolean {
   return (
-    (first & 0xfe00) === 0xfc00 || // ULA fc00::/7
-    (first & 0xffc0) === 0xfe80 || // link-local fe80::/10
-    (first & 0xffc0) === 0xfec0 || // deprecated site-local fec0::/10
-    (first & 0xff00) === 0xff00 || // multicast
-    first === 0x2002 || // 6to4 embeds IPv4
-    (first === 0x0064 && w[1] === 0xff9b) || // NAT64 64:ff9b::/96
-    (first === 0x0100 && w.slice(1, 4).every((x) => x === 0)) || // discard 100::/64
-    (first === 0x2001 && w[1] === 0x0db8) || // documentation
-    (first === 0x2001 && w[1]! < 0x0200) // 2001::/23 IETF special purpose (Teredo etc.)
+    (first & 0xe000) !== 0x2000 || // global unicast 2000::/3
+    first === 0x2002 || // 6to4
+    (first === 0x2001 && (second < 0x0200 || second === 0x0db8)) || // IETF special-purpose and documentation
+    (first === 0x2620 && second === 0x004f && third === 0x8000) || // AS112
+    (first === 0x3fff && second < 0x1000) // documentation 3fff::/20
   );
 }
 
@@ -133,7 +126,7 @@ function isIpLiteral(hostname: string): boolean {
 }
 
 /** Synchronous URL checks; vendor adapters are fully decided here. */
-export function checkWebhookUrl(adapter: WebhookAdapter, raw: unknown): SsrfVerdict {
+export function checkWebhookUrl(adapter: WebhookAdapter, raw: unknown, issuer?: string): SsrfVerdict {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_WEBHOOK_URL_LENGTH) {
     return { ok: false, reason: "invalid_url" };
   }
@@ -149,6 +142,13 @@ export function checkWebhookUrl(adapter: WebhookAdapter, raw: unknown): SsrfVerd
   if (url.hash) return { ok: false, reason: "fragment_forbidden" };
   // WHATWG parsing already canonicalized decimal/hex IPv4 forms to dotted quads.
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (issuer !== undefined) {
+    try {
+      if (host === new URL(issuer).hostname.toLowerCase().replace(/\.$/, "")) return { ok: false, reason: "issuer_host_forbidden" };
+    } catch {
+      return { ok: false, reason: "invalid_issuer" };
+    }
+  }
   if (isIpLiteral(host)) return { ok: false, reason: "ip_literal_forbidden" };
   if (!host.includes(".") || host === "localhost" || LOCAL_SUFFIXES.some((s) => host.endsWith(s))) {
     return { ok: false, reason: "local_host_forbidden" };
@@ -167,8 +167,9 @@ export async function guardWebhookUrl(
   adapter: WebhookAdapter,
   raw: unknown,
   resolve: DnsResolver,
+  issuer?: string,
 ): Promise<SsrfVerdict> {
-  const verdict = checkWebhookUrl(adapter, raw);
+  const verdict = checkWebhookUrl(adapter, raw, issuer);
   if (!verdict.ok || PINNED[adapter]) return verdict;
   const host = verdict.url.hostname.toLowerCase().replace(/\.$/, "");
   let answers: DnsAnswer[];

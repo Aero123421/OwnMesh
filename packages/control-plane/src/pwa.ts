@@ -26,6 +26,33 @@ const text = () => TEXT[String(self.navigator.language || "en").slice(0, 2).toLo
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
+const OFFLINE = {
+  en: ["OwnMesh is offline", "Check your internet connection and try again.", "Retry"],
+  ja: ["OwnMesh はオフラインです", "インターネット接続を確認して再試行してください。", "再試行"],
+  zh: ["OwnMesh 已离线", "请检查网络连接并重试。", "重试"],
+  ru: ["OwnMesh не в сети", "Проверьте подключение к интернету и попробуйте снова.", "Повторить"],
+};
+
+self.addEventListener("fetch", (event) => {
+  if (event.request.mode !== "navigate" || event.request.method !== "GET") return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin || !["/approve", "/login", "/recover", "/settings/passkeys"].includes(url.pathname)) return;
+  event.respondWith(fetch(event.request).catch(() => {
+    const preferred = String(self.navigator.language || "en").slice(0, 2).toLowerCase();
+    const lang = Object.hasOwn(OFFLINE, preferred) ? preferred : "en";
+    const [title, body, retry] = OFFLINE[lang];
+    // The retry target follows the current navigation. No signed-in pages enter a cache.
+    const markup = '<!doctype html><html lang="' + lang + '"><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1"><title>' + title +
+      '</title><main id="main" tabindex="-1"><h1>' + title + '</h1><p>' + body +
+      '</p><a href="">'+ retry + '</a></main></html>';
+    return new Response(markup, {
+      status: 503,
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'" },
+    });
+  }));
+});
+
 self.addEventListener("push", (event) => {
   let message = {};
   try {
@@ -89,14 +116,17 @@ function serveManifest(): Response {
     display: "standalone",
     background_color: "#f5f6f8",
     theme_color: "#2b44c7",
-    icons: [{ src: assetPath("wordmark.svg"), sizes: "any", type: "image/svg+xml", purpose: "any" }],
+    icons: [
+      { src: assetPath("wordmark.svg"), sizes: "any", type: "image/svg+xml", purpose: "any" },
+      { src: assetPath("apple.png"), sizes: "180x180", type: "image/png", purpose: "any" },
+    ],
   };
   return new Response(JSON.stringify(manifest), { headers: staticHeaders("application/manifest+json; charset=utf-8") });
 }
 
 function serveServiceWorker(): Response {
   return new Response(SERVICE_WORKER_JS, {
-    headers: staticHeaders("text/javascript; charset=utf-8", "default-src 'none'; img-src 'self'"),
+    headers: staticHeaders("text/javascript; charset=utf-8", "default-src 'none'; img-src 'self'; connect-src 'self'"),
   });
 }
 

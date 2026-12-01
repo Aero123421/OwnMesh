@@ -55,7 +55,7 @@ export type ApprovalSelection =
  * A same-origin path to return to after sign-in. The normalized result is
  * checked, not the raw input: `/.//evil.example` normalizes to `//evil.example`.
  */
-export function safeReturnTo(raw: string | null, issuer: string, fallback = "/connect/chatgpt"): string {
+export function safeReturnTo(raw: string | null, issuer: string, fallback = "/approve"): string {
   if (!raw || raw.length > 4096 || !raw.startsWith("/") || /[\u0000-\u001F\u007F\\]/.test(raw)) return fallback;
   try {
     const base = new URL(issuer);

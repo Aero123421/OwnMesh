@@ -110,6 +110,12 @@ export type OperationRoomEnv = {
   MCP_OPS_MAX_PER_TENANT?: string;
 };
 
+class OperationStoreUnavailableError extends Error {}
+
+export function operationStoreUnavailable(error: unknown): boolean {
+  return error instanceof OperationStoreUnavailableError;
+}
+
 const OP_STORE_TIMEOUT_MS = 10_000;
 const OP_STORE_MAX_BODY_BYTES = 1_000_000;
 
@@ -149,20 +155,26 @@ export async function fetchOperationRoom(
     path,
     body_sha256: await sha256Hex(raw),
   });
-  const res = await stub.fetch(
-    new Request(`https://operation-room${path}?tenant_id=${encodeURIComponent(tenantId)}`, {
-      method: "POST",
-      headers,
-      body: raw,
-    }),
-  );
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`operation_room_${res.status}:${text.slice(0, 200)}`);
+  let response: Response;
+  let text: string;
+  try {
+    response = await stub.fetch(new Request(`https://operation-room${path}?tenant_id=${encodeURIComponent(tenantId)}`, {
+      method: "POST", headers, body: raw,
+    }));
+    text = await response.text();
+  } catch (cause) {
+    throw new OperationStoreUnavailableError("operation_room_unavailable", { cause });
   }
-  const parsed = JSON.parse(text) as unknown;
+  if (response.status >= 500) throw new OperationStoreUnavailableError(`operation_room_${response.status}`);
+  if (!response.ok) throw new Error(`operation_room_${response.status}:${text.slice(0, 200)}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (cause) {
+    throw new OperationStoreUnavailableError("operation_room_malformed_response", { cause });
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("operation_room_malformed_response");
+    throw new OperationStoreUnavailableError("operation_room_malformed_response");
   }
   return parsed as Record<string, unknown>;
 }
@@ -180,20 +192,16 @@ export class OperationRoomStore implements OperationStore {
     this.principalId = principalId;
   }
 
-  private call(action: string, body: Record<string, unknown>) {
-    const started = Date.now();
-    return Promise.race([
-      fetchOperationRoom(this.env, this.tenantId, this.principalId, action, body),
-      new Promise<never>((_, reject) => {
-        setTimeout(() => {
-          reject(
-            new Error(
-              `operation_room_timeout:action=${action}:elapsed_ms=${Date.now() - started}`,
-            ),
-          );
-        }, OP_STORE_TIMEOUT_MS);
-      }),
-    ]);
+  private async call(action: string, body: Record<string, unknown>) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new OperationStoreUnavailableError(`operation_room_timeout:action=${action}`)), OP_STORE_TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([fetchOperationRoom(this.env, this.tenantId, this.principalId, action, body), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private static op(value: unknown): McpOperationRecord {
@@ -261,43 +269,76 @@ export class OperationRoomStore implements OperationStore {
   }
 }
 
+/** Transfer orchestration and local metadata operations are always D1-owned. */
+const D1_ONLY_TOOLS = new Set([
+  "ownmesh_list_devices",
+  "ownmesh_get_device",
+  "ownmesh_list_operations",
+  "ownmesh_transfer_plan",
+  "ownmesh_transfer_status",
+  "ownmesh_transfer_get",
+  "ownmesh_transfer_send",
+  "ownmesh_transfer_cancel",
+  "ownmesh_transfer_list",
+  "__transfer_preflight_source",
+  "__transfer_preflight_source_final",
+  "__transfer_preflight_source_send",
+  "__transfer_preflight_destination",
+  "__transfer_start_source",
+  "__transfer_start_destination",
+  "__transfer_artifact_get",
+  "__transfer_cancel_control",
+  "__transfer_source_cleanup",
+]);
+
+export function isD1OnlyOperationTool(tool: string): boolean {
+  return D1_ONLY_TOOLS.has(tool);
+}
+
 /**
- * Primary (room) with D1 fallback for pre-cutover rows: reads fall back on a
- * miss, claim consults D1 for an idempotency owner before creating, and a
- * transition miss retries once against D1 (in-flight ops at cutover time).
- * Writes never fan out to both authorities.
+ * Room authority for device-routed rows after cutover. A successful miss can
+ * resolve an in-flight pre-cutover row or a receipt from a D1-only tool.
+ * A room error propagates without changing authority.
  */
 export class HybridOperationStore implements OperationStore {
   readonly backend = "operation-room" as const;
   private readonly primary: OperationStore;
   private readonly fallback: OperationStore;
+  private readonly tenantId: string;
+  private readonly cutoverMs: number;
 
-  constructor(primary: OperationStore, fallback: OperationStore) {
+  constructor(primary: OperationStore, fallback: OperationStore, tenantId: string, cutoverMs: number) {
     this.primary = primary;
     this.fallback = fallback;
+    this.tenantId = tenantId;
+    this.cutoverMs = cutoverMs;
+  }
+
+  private d1Owned(op: McpOperationRecord | null): McpOperationRecord | null {
+    if (op?.tenant_id !== this.tenantId) return null;
+    return Date.parse(op.created_at) < this.cutoverMs || isD1OnlyOperationTool(op.tool) ? op : null;
   }
 
   async claim(op: McpOperationRecord) {
     if (op.idempotency_key) {
-      const owner = await this.fallback.getByIdempotency({
+      const owner = this.d1Owned(await this.fallback.getByIdempotency({
         principalId: op.principal_id,
         tenantId: op.tenant_id,
         deviceId: op.device_id || "",
         idempotencyKey: op.idempotency_key,
-      });
+      }));
       if (owner) return { outcome: "existing" as const, op: owner };
     } else {
-      const byId = await this.fallback.get(op.operation_id);
+      const byId = this.d1Owned(await this.fallback.get(op.operation_id));
       if (byId) return { outcome: "existing" as const, op: byId };
     }
     return this.primary.claim(op);
   }
 
   async get(operationId: string) {
-    // Post-cutover rows live only in the room; pre-cutover rows only in D1.
     const primary = await this.primary.get(operationId);
     if (primary) return primary;
-    return this.fallback.get(operationId);
+    return this.d1Owned(await this.fallback.get(operationId));
   }
 
   async getByIdempotency(opts: {
@@ -308,27 +349,27 @@ export class HybridOperationStore implements OperationStore {
   }) {
     const primary = await this.primary.getByIdempotency(opts);
     if (primary) return primary;
-    return this.fallback.getByIdempotency(opts);
+    return this.d1Owned(await this.fallback.getByIdempotency(opts));
   }
 
   async getByCorrelation(correlationId: string) {
-    // Post-cutover rows live only in the room; pre-cutover rows only in D1.
     const primary = await this.primary.getByCorrelation(correlationId);
     if (primary) return primary;
-    return this.fallback.getByCorrelation(correlationId);
+    return this.d1Owned(await this.fallback.getByCorrelation(correlationId));
   }
 
   async put(op: McpOperationRecord) {
     // Create-only across both authorities: a D1-owned id keeps the hybrid
     // from shadowing it with a room duplicate.
     const existing = await this.fallback.get(op.operation_id);
-    if (existing) throw new Error(`mcp_operation_exists:${op.operation_id}`);
+    if (this.d1Owned(existing)) throw new Error(`mcp_operation_exists:${op.operation_id}`);
     return this.primary.put(op);
   }
 
   async transition(operationId: string, transition: McpOperationTransition, fromStatuses?: string[]) {
     const primary = await this.primary.transition(operationId, transition, fromStatuses);
     if (primary) return primary;
+    if (!this.d1Owned(await this.fallback.get(operationId))) return null;
     return this.fallback.transition(operationId, transition, fromStatuses);
   }
 
@@ -338,9 +379,9 @@ export class HybridOperationStore implements OperationStore {
     fromStatuses?: string[],
     expectedData?: Record<string, unknown>,
   ) {
-    // Like transition: in-flight pre-cutover rows still terminalize on D1.
     const primary = await this.primary.update(operationId, patch, fromStatuses, expectedData);
     if (primary) return primary;
+    if (!this.d1Owned(await this.fallback.get(operationId))) return null;
     return this.fallback.update(operationId, patch, fromStatuses, expectedData);
   }
 }
@@ -363,38 +404,26 @@ export type ResolvedOperationStores = {
   forTenant(tenantId: string, principalId: string): Promise<{ ops: OperationStore; auditCovered: boolean }>;
 };
 
-const CUTOVER_CACHE_TTL_MS = 60_000;
-
 export function createOperationStoreResolver(
   env: OperationRoomEnv & { OWNMESH_OPERATION_STORE?: string },
   base: ControlPlaneStore,
 ): ResolvedOperationStores {
   const mode = resolveOperationStoreMode(env);
   const d1 = new D1OperationStore(base);
-  const cutoverCache = new Map<string, { at: number; value: string | null }>();
   return {
     mode,
     async forTenant(tenantId: string, principalId: string) {
-      if (mode !== "device_do" || !env.OPERATION_ROOM || !env.SESSION_SECRET) {
-        return { ops: d1, auditCovered: false };
-      }
-      const now = Date.now();
-      const cached = cutoverCache.get(tenantId);
-      let cutover: string | null | undefined = cached && now - cached.at < CUTOVER_CACHE_TTL_MS
-        ? cached.value
-        : undefined;
-      if (cutover === undefined) {
-        try {
-          cutover = await base.getOperationStoreCutover(tenantId);
-        } catch {
-          return { ops: d1, auditCovered: false };
-        }
-        cutoverCache.set(tenantId, { at: now, value: cutover });
-      }
-      // Explicit per-tenant escape hatch back to D1.
-      if (!cutover || cutover === "d1") return { ops: d1, auditCovered: false };
+      if (mode !== "device_do") return { ops: d1, auditCovered: false };
+      const cutover = await base.getOperationStoreCutover(tenantId).catch((cause) => {
+        throw new OperationStoreUnavailableError("operation_store_cutover_unavailable", { cause });
+      });
+      if (cutover === null || cutover === "d1") return { ops: d1, auditCovered: false };
+      const cutoverMs = Date.parse(cutover);
+      if (!Number.isFinite(cutoverMs)) throw new OperationStoreUnavailableError("invalid_operation_store_cutover");
+      if (cutoverMs > Date.now()) return { ops: d1, auditCovered: false };
+      if (!env.OPERATION_ROOM || !env.SESSION_SECRET) throw new OperationStoreUnavailableError("operation_room_unavailable");
       const room = new OperationRoomStore(env, tenantId, principalId);
-      return { ops: new HybridOperationStore(room, d1), auditCovered: true };
+      return { ops: new HybridOperationStore(room, d1, tenantId, cutoverMs), auditCovered: true };
     },
   };
 }

@@ -14,11 +14,12 @@
  * A break-glass request never touches the store or D1: it is verified and
  * replay-checked inside the coordinator Durable Object.
  */
+import { auditLedgerScope } from "./audit-ledger.ts";
 import { adminMetrics } from "./admin-metrics.ts";
 import { routeContainment, type ContainmentEnv } from "./device-containment.ts";
 import { LOCKDOWN_GATE_CACHE_MS, lockdownActive, lockdownCutoffMs, verifyBreakGlassSignature, type LockdownRecord } from "./lockdown-coordinator.ts";
 import { ownerSessionFromRequest } from "./owner-session.ts";
-import { authenticateAdmin, sessionPostdates, type AdminAuthOptions } from "./sre-auth.ts";
+import { adminAuthError, authenticateAdmin, sessionPostdates, type AdminActor, type AdminAuthOptions } from "./sre-auth.ts";
 import type { ControlPlaneStore } from "./store.ts";
 import { json, readRequestJsonLimited } from "./util.ts";
 
@@ -99,7 +100,7 @@ export async function lockdownState(env: SreEnv, opts: { fresh?: boolean } = {})
 }
 
 const stateUnavailable = () => json({ error: "lockdown_state_unavailable" }, { status: 503, noStore: true, headers: { "retry-after": "5" } });
-const sessionPredates = () => json({ error: "session_predates_lockdown", next_action: "sign_in_again_with_passkey" }, { status: 403, noStore: true });
+const sessionPredates = () => adminAuthError(403, { error: "session_predates_lockdown", next_action: "sign_in_again_with_passkey" });
 
 /** Routes that stay reachable during lockdown: sign in, step up, revoke sessions, manage lockdown. */
 const GATE_EXEMPT = new Set([
@@ -228,10 +229,10 @@ async function readAuthorized(
   issuer: string,
   lazyStore: () => ControlPlaneStore,
   auth: AdminAuthOptions,
-): Promise<{ store: ControlPlaneStore } | Response> {
+): Promise<{ store: ControlPlaneStore; actor: AdminActor } | Response> {
   const store = lazyStore();
   const actor = await authenticateAdmin(request, store, env, issuer, auth);
-  return actor instanceof Response ? actor : { store };
+  return actor instanceof Response ? actor : { store, actor };
 }
 
 async function currentAdminAuth(env: SreEnv): Promise<AdminAuthOptions> {
@@ -271,9 +272,22 @@ export async function routeSre(
     const authorized = await readAuthorized(request, env, issuer, lazyStore, auth);
     if (authorized instanceof Response) return authorized;
     if (!env.AUDIT_LEDGER) return json({ error: "audit_ledger_unbound" }, { status: 503, noStore: true });
+    const requestedScope = url.searchParams.get("scope") ?? "tenant";
+    if (requestedScope !== "tenant" && requestedScope !== "deployment") {
+      return json({ error: "invalid_scope" }, { status: 400, noStore: true });
+    }
+    if (requestedScope === "deployment" && authorized.actor.kind !== "owner") {
+      return adminAuthError(403, { error: "owner_required" });
+    }
+    const scope = auditLedgerScope(requestedScope === "tenant" ? authorized.actor.tenant_id : undefined);
+    const target = new URL("https://audit-ledger/export");
+    target.searchParams.set("scope", scope);
     const from = url.searchParams.get("from_seq");
-    const target = `https://audit-ledger/export${from && /^[0-9]{1,15}$/.test(from) ? `?from_seq=${from}` : ""}`;
-    return env.AUDIT_LEDGER.get(env.AUDIT_LEDGER.idFromName("global")).fetch(new Request(target));
+    if (from !== null) {
+      if (!/^[0-9]{1,15}$/.test(from)) return json({ error: "invalid_from_seq" }, { status: 400, noStore: true });
+      target.searchParams.set("from_seq", from);
+    }
+    return env.AUDIT_LEDGER.get(env.AUDIT_LEDGER.idFromName(scope)).fetch(new Request(target));
   }
   if (path === "/v2/admin/metrics") {
     const authorized = await readAuthorized(request, env, issuer, lazyStore, auth);

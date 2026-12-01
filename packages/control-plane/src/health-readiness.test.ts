@@ -490,8 +490,8 @@ test("missing 0005 MCP objects → schema_ready:false while 0003/0004 retained",
       !f.startsWith("0008") &&
       !f.startsWith("0009") &&
       !f.startsWith("0019") &&
-      // 0026 indexes mcp_operations, so it depends on 0005 like 0006-0009.
-      !f.startsWith("0026"),
+      !f.startsWith("0026") &&
+      !f.startsWith("0029"),
   );
   const { store } = openStoreWith(files);
   const readiness = await store.schemaReadiness();
@@ -795,4 +795,26 @@ test("#158: /health mcp_catalog self-consistency (health自己整合性)", async
   assert.ok(typeof body.mcp_catalog?.version === "number" && body.mcp_catalog?.version === MCP_V2_CATALOG_VERSION);
   assert.equal(body.mcp_catalog?.tools, MCP_V2_TOOLS.length);
   assert.equal(body.mcp_catalog?.revision, await mcpV2CatalogRevision());
+});
+
+test("migration status coalesces requests and reuses the applied list for five seconds", async () => {
+  const store = new MemoryStore();
+  await store.markMigration("0028");
+  const originalNow = Date.now;
+  const now = originalNow();
+  __setTestStore(store);
+  const read = () => worker.fetch(new Request("https://cp.test/v1/migrations/status"), {}, ctx)
+    .then((response) => response.json() as Promise<{ applied: string[] }>);
+  try {
+    const first = await Promise.all([read(), read()]);
+    assert.deepEqual(first.map(({ applied }) => applied), [["0028"], ["0028"]]);
+    await store.markMigration("0029");
+    Date.now = () => now + 4_000;
+    assert.deepEqual((await read()).applied, ["0028"]);
+    Date.now = () => now + 5_100;
+    assert.deepEqual((await read()).applied, ["0028", "0029"]);
+  } finally {
+    Date.now = originalNow;
+    __setTestStore(null);
+  }
 });

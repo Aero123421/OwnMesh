@@ -93,11 +93,7 @@ export class DeviceAuthLease {
     this.revokedAtMs = this.now();
     this.verifiedAtMs = null;
     this.persistedAtMs = 0;
-    try {
-      await this.storage.delete(LEASE_KEY);
-    } catch {
-      /* revokedAtMs already rejects any stored anchor */
-    }
+    await this.storage.delete(LEASE_KEY);
   }
 
   /** Write buffered degraded passes as one audit event; re-buffer on failure. */
