@@ -10,18 +10,21 @@ central service, and no default telemetry or cloud file relay.
 
 The machine-checked shipped contract is
 [`release/SUPPORTED_SURFACES.json`](../release/SUPPORTED_SURFACES.json).
-A surface that is not listed there is not supported. The release evidence
-(`ownmesh-release-evidence.json`) keeps `completeness_claim: false` and lists
-the open external blockers below.
+The manifest lists the supported surfaces and open release evidence waivers.
+Both the manifest and `ownmesh-release-evidence.json` record
+`completeness_claim: false` while the external blockers below remain open.
 
 ## Devices and execution
 
-- Host OS sandboxing: Linux Landlock and seccomp, macOS Seatbelt, and tiered
-  Windows restrictions. `ownmesh sandbox doctor` reports the live mechanism,
-  tier, and gaps; `--strict` exits non-zero when the sandbox cannot be
-  enforced or was not tested. A workspace or cwd binding alone is not an OS
-  sandbox.
-- Policy v2: a Developer preset, ScopedGrant v2, and ApprovalChallenge.
+- Per-command OS sandbox enforcement is available on Linux with Landlock
+  and seccomp. On macOS and Windows, `ownmesh sandbox doctor` probes Seatbelt
+  and Windows restrictions, respectively. It reports the live mechanism,
+  tier, and gaps on each platform. `--strict` exits non-zero when enforcement
+  is unavailable or untested. A workspace or cwd binding alone does not
+  enforce OS sandbox restrictions.
+- Policy v2 ships the Developer preset and the `ScopedGrant` and
+  `ApprovalChallenge` library primitives. The daemon evaluates v1 grants
+  in v2.0.0. Runtime adoption of v2 grants is planned for v2.1.
   Bounded tool grants lift Ask decisions only.
 - Hardened execution, filesystem custody, IPC, and the networkless
   privileged broker (Linux systemd, macOS launchd, Windows SCM lifecycle).

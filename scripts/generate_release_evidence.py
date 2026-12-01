@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+SURFACES = Path(__file__).resolve().parents[1] / "release/SUPPORTED_SURFACES.json"
 
 
 def read_checksums(path: Path) -> list[dict[str, str]]:
@@ -63,12 +64,7 @@ def main() -> int:
     if baseline_version != catalog_version:
         raise ValueError("catalog baseline/current major mismatch")
 
-    blockers = [
-        "W-E8-RECEIPTS: macOS/Windows native broker and full public-route receipts incomplete",
-        "W-E10-AUTO: external published-ChatGPT canary requires operator infrastructure",
-        "W-EXT-SEC: independent security review incomplete",
-        "W-SIGN/W-PACKAGING: Authenticode, Apple notarization, and native packages incomplete",
-    ]
+    surfaces = json.loads(SURFACES.read_text(encoding="utf-8"))
     receipt = {
         "schema_version": 1,
         "release": args.version,
@@ -91,8 +87,8 @@ def main() -> int:
             "device_restart_and_recovery": True,
             "resumable_two_agent_transfer": True,
         },
-        "external_blockers": blockers,
-        "completeness_claim": False,
+        "external_blockers": surfaces["release_evidence_waivers"],
+        "completeness_claim": surfaces["completeness_claim"],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")

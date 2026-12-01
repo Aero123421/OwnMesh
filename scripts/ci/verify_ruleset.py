@@ -44,38 +44,26 @@ def ruleset_targets_main(detail: object) -> bool:
         return False
     if detail.get("target") != "branch":
         return False
-    if str(detail.get("enforcement", "active")).lower() == "disabled":
+    if detail.get("enforcement") != "active":
         return False
     conditions = detail.get("conditions", {})
     if not isinstance(conditions, dict):
-        # Fail-closed: unparseable conditions cannot prove main is excluded, so treat as targeting main.
-        return True
+        return False
     ref = conditions.get("ref_name", {})
     if not isinstance(ref, dict):
-        # Fail-closed: unparseable ref filter cannot prove main is excluded, so treat as targeting main.
-        return True
+        return False
     includes = ref.get("include", [])
     excludes = ref.get("exclude", [])
-    if not isinstance(includes, list) or not includes:
-        # Fail-closed: missing/empty include cannot prove main is excluded, so treat as targeting main.
-        return True
-    covered = any(
-        isinstance(pat, str) and (
-            pat in ("refs/heads/main", "~DEFAULT_BRANCH", "~ALL")
-            or fnmatch.fnmatch("refs/heads/main", pat)
-        )
-        for pat in includes
-    )
-    if not covered:
+    if not isinstance(includes, list) or not any(
+        pat in ("refs/heads/main", "~DEFAULT_BRANCH") for pat in includes
+    ):
         return False
-    if isinstance(excludes, list):
-        for pat in excludes:
-            if not isinstance(pat, str):
-                continue
-            # "~ALL" excludes every branch including main (fail-closed).
-            if pat == "~ALL" or fnmatch.fnmatch("refs/heads/main", pat):
-                return False
-    return True
+    return isinstance(excludes, list) and all(
+        isinstance(pat, str)
+        and pat not in ("~ALL", "~DEFAULT_BRANCH")
+        and not fnmatch.fnmatchcase("refs/heads/main", pat)
+        for pat in excludes
+    )
 
 
 def collect_required_contexts(ruleset_details: list[object]) -> set[str]:

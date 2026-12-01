@@ -2,10 +2,19 @@
   "permissions": {
     "deny": [
       "Read(.dev.vars)",
-      "Read(.env)",
-      "Read(.env.local)",
-      "Read(.env.*)",
-      "Read(docs/release-keys/**/*.key)"
+      "Grep(.dev.vars)",
+      "Read(.dev.vars.*)",
+      "Grep(.dev.vars.*)",
+      "Read(.env*)",
+      "Grep(.env*)",
+      "Read(**/*.key)",
+      "Grep(**/*.key)",
+      "Read(**/*.pem)",
+      "Grep(**/*.pem)",
+      "Read(**/*.p12)",
+      "Grep(**/*.p12)",
+      "Read(**/*.pfx)",
+      "Grep(**/*.pfx)"
     ]
   }
 }
