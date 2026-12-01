@@ -2136,7 +2136,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "ownmesh"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-broker"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "clap",
  "fs2",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-broker-client"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-client"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "reqwest",
  "thiserror 2.0.20",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-config"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ownmesh-domain",
  "ownmesh-persist",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-diagnostics"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ownmesh-persist",
  "serde",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-domain"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "jsonschema",
  "serde",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-exec"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "hex",
  "nix 0.28.0",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-fs"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "hex",
  "libc",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-identity"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-ipc"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "bytes",
  "libc",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-logs"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2358,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-net"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-notify"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ownmesh-client",
  "rustix 1.1.6",
@@ -2385,14 +2385,14 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-persist"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "ownmesh-policy"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ownmesh-domain",
  "serde",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-protocol"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "jsonschema",
  "ownmesh-domain",
@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-session"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ownmesh-domain",
  "ownmesh-persist",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-session-host"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "clap",
  "crossterm 0.28.1",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-transfer"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "fs2",
  "hex",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-transition-journal"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ownmesh-ipc",
  "ownmesh-session",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-tui"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "ownmesh-update"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "ownmeshd"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "clap",
  "futures-util",
