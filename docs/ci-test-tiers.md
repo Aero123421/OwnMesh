@@ -69,11 +69,10 @@ Manual `@coderabbitai` calls are no longer required (kept as a fallback):
 |---|---|---|
 | `plan` | always | source ratchet, CI script tests, and fail-closed tier booleans and labels in `ci-plan.json` |
 | `coderabbit-call` | PR opened, synchronized, marked ready, or labeled `review-ready` | auto-posts `@coderabbitai review` (star-limit bypass, idempotent) |
-| `rust-linux` | Rust changes | sole full correctness (fmt/clippy/test/bins) |
-| `rust-linux-stateful` | Rust changes | daemon/PTY phases, no test-binary rerun |
-| `typescript` | TS/schema changes | test/typecheck/lint/dry-run, typecheck once |
-| `platform-windows` / `platform-macos` | Rust changes | `cargo check` compat + affected native link/run |
-| `security-fast` | always (fast subset) | changed-range gitleaks + affected boundary tests |
+| `rust-linux` | Rust changes | sole full correctness (fmt/clippy/`cargo-nextest`+doctests/stateful/TUI i18n, `OWNMESH_REQUIRE_LINUX_SANDBOX=1`) |
+| `typescript` | TS/schema changes | test/typecheck (`tsconfig.e2e.json` included)/lint/dry-run |
+| `platform-windows` / `platform-macos` | Rust changes | `cargo check` compat + affected native link/run + live service lifecycle |
+| `security-fast` | always (fast subset) | changed-range gitleaks + affected Rust boundary subset when `rust-linux` is skipped (`security-required` aggregates `rust-linux` on Rust/full PRs) |
 | `release-policy` | workflow/release/integration changes | checker + mutation + installer + compatibility/bundle/probe suites |
 | `workerd-smoke` | daemon / control-plane / remote CLI / schema changes | fast PR real-binary `ownmesh` + `ownmeshd` × local `workerd` smoke |
 | `required` / `security-required` | always | fixed aggregators; required checks for branch ruleset (`required` also aggregates `coderabbit-gate` + `do-not-merge` block; no new contexts) |

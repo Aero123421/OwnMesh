@@ -162,18 +162,14 @@ jobs:
           corepack prepare pnpm@9.15.0 --activate
       - name: pnpm install (frozen lockfile)
         run: pnpm install --frozen-lockfile
-      - name: Full Rust privacy / redaction invariants
-        run: >-
-          cargo test --locked
-          -p ownmesh-diagnostics -p ownmesh-config -p ownmesh-update
-          -p ownmesh-transfer -p ownmesh-policy -p ownmesh-identity
-          -- --nocapture
+      - name: Full Rust privacy / redaction / policy / identity invariants
+        run: python3 scripts/ci/run.py security-boundary
+      - name: Protocol parser property & adversarial corpus
+        run: cargo test --locked -p ownmesh-protocol --all-targets
+      - name: Daemon adversarial & broker capability forgery suites
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ownmeshd --test adversarial_security -- --skip runtime:: --test-threads=1
+          cargo test --locked -p ownmeshd --test broker_capability_forgery --test platform_endpoint_security -- --test-threads=1
       - name: Full control-plane hardening tests
         run: pnpm --filter @ownmesh/control-plane test
-      - name: Confirm telemetry/relay/update-network defaults remain OFF
-        run: >-
-          cargo test --locked
-          -p ownmesh-config --test privacy_defaults
-          -p ownmesh-update --test privacy_defaults
-          -p ownmesh-diagnostics --test privacy_and_redaction
-          -- --nocapture

@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import argparse
 import shlex
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 try:
@@ -44,13 +46,70 @@ def load_suites() -> dict:
         return tomllib.load(fh)
 
 
-def run_command(cmd: str) -> int:
-    print(f"+ {cmd}", flush=True)
+def expand_command_argvs(cmd: str, *, has_nextest: bool | None = None) -> list[list[str]]:
+    """Expand a canonical suite command into one or more executable argvs.
+
+    - Substitutes `sys.executable` for leading `python3` (portable on Windows).
+    - When `cargo-nextest` is available, upgrades the ordinary workspace
+      `cargo test --workspace --all-targets --locked ...` command to
+      `cargo nextest run --profile ci ...` plus `cargo test --doc --workspace --locked`
+      (preserving 100% doctest parity while honoring `.config/nextest.toml`).
+    """
     argv = shlex.split(cmd)
     if argv and argv[0] == "python3":
         argv[0] = sys.executable
-    proc = subprocess.run(argv, cwd=str(ROOT), check=False)
-    return proc.returncode
+        return [argv]
+    nextest_ready = (shutil.which("cargo-nextest") is not None) if has_nextest is None else has_nextest
+    if (
+        nextest_ready
+        and len(argv) >= 5
+        and argv[:5] == ["cargo", "test", "--workspace", "--all-targets", "--locked"]
+        and "--" not in argv
+    ):
+        rest = argv[5:]
+        nextest_argv = ["cargo", "nextest", "run", "--profile", "ci", "--workspace", "--all-targets", "--locked", *rest]
+        doctest_argv = ["cargo", "test", "--doc", "--workspace", "--locked", *rest]
+        return [nextest_argv, doctest_argv]
+    return [argv]
+
+
+def run_command(cmd: str, *, timeout_seconds: float | None = None) -> int:
+    deadline = None if timeout_seconds is None else (time.monotonic() + timeout_seconds)
+    for argv in expand_command_argvs(cmd):
+        print(f"+ {' '.join(argv)}", flush=True)
+        remaining: float | None = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(f"timeout exceeded before starting: {' '.join(argv)}", file=sys.stderr)
+                return 124
+        try:
+            proc = subprocess.run(argv, cwd=str(ROOT), check=False, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            print(f"command timed out after {timeout_seconds}s: {' '.join(argv)}", file=sys.stderr)
+            return 124
+        if proc.returncode != 0:
+            return proc.returncode
+    return 0
+
+
+def run_suite_commands(
+    suite_name: str,
+    commands: list[str],
+    *,
+    timeout_seconds: float | None = None,
+) -> int:
+    deadline = None if timeout_seconds is None else (time.monotonic() + timeout_seconds)
+    for cmd in commands:
+        remaining = None if deadline is None else (deadline - time.monotonic())
+        if remaining is not None and remaining <= 0:
+            print(f"suite {suite_name} timed out before: {cmd}", file=sys.stderr)
+            return 124
+        code = run_command(cmd, timeout_seconds=remaining)
+        if code != 0:
+            print(f"suite {suite_name} failed at: {cmd}", file=sys.stderr)
+            return code
+    return 0
 
 
 def cmd_rust_linux(suites: dict) -> list[str]:
@@ -162,14 +221,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unknown suite: {args.suite!r}", file=sys.stderr)
         return 2
 
-    rc = 0
-    for cmd in commands:
-        code = run_command(cmd)
-        if code != 0:
-            rc = code
-            print(f"suite {args.suite} failed at: {cmd}", file=sys.stderr)
-            break
-    return rc
+    suite_key = args.suite
+    if args.suite == "platform":
+        suite_key = "platform-windows" if args.os == "windows" else "platform-macos"
+    elif args.suite == "scale":
+        suite_key = "scale-filesystem"
+    timeout_minutes = suites.get(suite_key, {}).get("timeout_minutes")
+    timeout_seconds = float(timeout_minutes) * 60.0 if isinstance(timeout_minutes, (int, float)) and timeout_minutes > 0 else None
+    return run_suite_commands(args.suite, commands, timeout_seconds=timeout_seconds)
 
 
 if __name__ == "__main__":

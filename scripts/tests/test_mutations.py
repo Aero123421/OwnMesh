@@ -115,13 +115,20 @@ class _Mutation:
         self.path.write_bytes(self._original)
 
 
-def _must_fail(label: str) -> None:
+def _must_fail(label: str, expected: str | None = None) -> None:
     result = _run_checker()
     if result.returncode == 0:
         raise AssertionError(
             f"mutation {label!r} was expected to fail but checker exited 0\n"
             f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
+    if expected is not None:
+        combined = f"{result.stdout}\n{result.stderr}"
+        if expected not in combined:
+            raise AssertionError(
+                f"mutation {label!r} failed, but expected diagnostic {expected!r} was absent\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
 
 
 class CheckerMutationTests(unittest.TestCase):
@@ -129,8 +136,8 @@ class CheckerMutationTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         baseline = _run_checker()
         if baseline.returncode != 0:
-            raise unittest.SkipTest(
-                "baseline checker must pass before mutations:\n"
+            raise AssertionError(
+                "baseline checker must pass before mutations (fail-closed):\n"
                 f"{baseline.stderr or baseline.stdout}"
             )
 
@@ -242,13 +249,13 @@ class CheckerMutationTests(unittest.TestCase):
     def test_mutation_publish_always_fails(self) -> None:
         def mutate(text: str) -> str:
             return text.replace(
-                "needs: [release-eligibility, release-gate-integrity, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]",
-                "needs: [release-eligibility, release-gate-integrity, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]\n    if: always()",
+                "needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]",
+                "needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]\n    if: always()",
                 1,
             )
 
         with _Mutation(".github/workflows/release.yml", mutate):
-            _must_fail("publish if: always()")
+            _must_fail("publish if: always()", "publish must not run after failed prerequisites")
 
     def test_mutation_sbom_artifact_not_downloaded_by_publish_fails(self) -> None:
         # Issue #326: an SBOM artifact outside publish's `release-*` pattern
@@ -481,12 +488,12 @@ class CheckerMutationTests(unittest.TestCase):
     # --- label-driven CI / CodeRabbit gate ---------------------------------
     def test_mutation_coderabbit_gate_removed_fails(self) -> None:
         def mutate(text: str) -> str:
-            needle = "tui-i18n, coderabbit-gate]"
+            needle = "workerd-smoke, coderabbit-gate]"
             self.assertIn(needle, text)
-            return text.replace(needle, "tui-i18n]", 1)
+            return text.replace(needle, "workerd-smoke]", 1)
 
         with _Mutation(".github/workflows/ci.yml", mutate):
-            _must_fail("coderabbit-gate removed from required")
+            _must_fail("coderabbit-gate removed from required", "coderabbit-gate")
 
     def test_mutation_label_branch_broken_fails(self) -> None:
         def mutate(text: str) -> str:
@@ -495,7 +502,7 @@ class CheckerMutationTests(unittest.TestCase):
             return text.replace(needle, "def broken_branch(raw", 1)
 
         with _Mutation("scripts/ci/plan.py", mutate):
-            _must_fail("plan label branch removed")
+            _must_fail("plan label branch removed", "def parse_labels")
 
     def test_mutation_coderabbit_permission_escalation_fails(self) -> None:
         def mutate(text: str) -> str:
@@ -504,14 +511,14 @@ class CheckerMutationTests(unittest.TestCase):
             return text.replace(needle, "contents: write", 1)
 
         with _Mutation(".github/workflows/ci.yml", mutate):
-            _must_fail("coderabbit-call permission escalation")
+            _must_fail("coderabbit-call permission escalation", "contents:write")
 
     def test_mutation_exec_local_fallback_ad_fails(self) -> None:
         def mutate(text: str) -> str:
             return text + '\n// probe "using local daemon"\n'
 
         with _Mutation("crates/ownmesh/src/commands/exec.rs", mutate):
-            _must_fail("exec local daemon ad")
+            _must_fail("exec local daemon ad", "exec --device still advertises local fallback")
 
     def test_mutation_missing_suite_section_fails(self) -> None:
         def mutate(text: str) -> str:
@@ -520,7 +527,7 @@ class CheckerMutationTests(unittest.TestCase):
             return text.replace(needle, "[platform-windows-removed]", 1)
 
         with _Mutation("scripts/ci/suites.toml", mutate):
-            _must_fail("missing platform-windows suite section")
+            _must_fail("missing platform-windows suite section", "platform-windows")
 
     def test_mutation_typescript_typecheck_removed_fails(self) -> None:
         def mutate(text: str) -> str:

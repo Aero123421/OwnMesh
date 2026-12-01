@@ -307,19 +307,20 @@ def main() -> int:
         "run: python3 scripts/tests/run_release_quality_tests.py",
     ):
         require(direct not in ci, f"CI must invoke via run.py, not direct {direct!r}")
-    # TUI snapshot duplication removed (only --check-i18n remains, via runner).
-    tui_job = job_block(ci, "tui-i18n")
-    require_text(tui_job, "scripts/ci/run.py tui-i18n", "TUI via canonical runner")
+    # TUI snapshot duplication removed (only --check-i18n remains, via runner on rust-linux).
+    require_text(rust_linux_job, "scripts/ci/run.py tui-i18n", "TUI i18n via canonical runner in rust-linux")
     require_text(suites, "--check-i18n", "TUI i18n unique gate in suites.toml")
-    require("cargo test --locked -p ownmesh-tui" not in tui_job,
+    require("cargo test --locked -p ownmesh-tui" not in rust_linux_job,
             "TUI snapshot must not duplicate workspace test")
     require("cargo test --locked -p ownmesh-tui" not in suites,
             "suites.toml must not duplicate TUI snapshot test")
     # TypeScript gates are single-sourced (runner dispatches; commands live in suites.toml).
     require_text(ts_job, "scripts/ci/run.py typescript", "TypeScript via canonical runner")
     # Security-fast: pinned action wraps the canonical gitleaks scan; boundary
-    # tests run via the canonical runner (no direct cargo duplication).
+    # tests run via the canonical runner when rust-linux is skipped, and
+    # security-required aggregates rust-linux when Rust changes.
     require_text(sec_fast_job, "scripts/ci/run.py security-boundary", "security boundary via canonical runner")
+    require_text(secreq_job, "needs: [plan, security-fast, rust-linux]", "security-required aggregates rust-linux")
     require("cargo test --locked -p ownmesh-diagnostics" not in sec_fast_job,
             "security boundary must run via run.py, not direct cargo")
     require_text(suites, "cargo test --locked -p ownmesh-diagnostics", "security boundary in suites.toml")
@@ -367,7 +368,7 @@ def main() -> int:
     require_text(gate_job, "do-not-merge", "coderabbit-gate do-not-merge handling")
     require_text(gate_job, "draft", "coderabbit-gate draft handling")
     require_text(required_job, "needs.get(\"coderabbit-gate\"", "required asserts coderabbit-gate result")
-    require_text(ci, "tui-i18n, coderabbit-gate]", "required aggregates coderabbit-gate in needs")
+    require_text(ci, "workerd-smoke, coderabbit-gate]", "required aggregates coderabbit-gate in needs")
     require_text(required_job, "do_not_merge", "required blocks do-not-merge")
     require_text(required_job, "do-not-merge label blocks merge", "required do-not-merge failure")
     # Branch protection keeps exactly the two aggregators (no new context).
@@ -536,15 +537,20 @@ def main() -> int:
     ci_gate = job_block(release, "ci-gate")
     security_gate = job_block(release, "security-gate")
     require(ci_gate == "" and security_gate == "", "reusable ci-gate/security-gate must not exist")
+    build_linux_job = job_block(release, "build-linux-x64")
     build_job = job_block(release, "build")
     candidate_e2e_job = job_block(release, "release-candidate-e2e")
     dist_job = job_block(release, "distribution-metadata")
     publish_job = job_block(release, "publish")
+    require_text(build_linux_job, "needs: [release-eligibility]", "Release Linux x64 build eligibility")
     require_text(build_job, "needs: [release-eligibility]", "Release build eligibility")
-    require_text(candidate_e2e_job, "needs: [release-eligibility, build]", "Release candidate E2E")
+    require_text(candidate_e2e_job, "needs: [release-eligibility, build-linux-x64]", "Release candidate E2E")
+    require_text(dist_job, "build-linux-x64, build,", "Distribution waits for both Linux x64 and matrix builds")
+    require_text(publish_job, "build-linux-x64, build,", "Publish waits for both Linux x64 and matrix builds")
     require("if: always()" not in publish_job, "publish must not run after failed prerequisites")
     release_jobs_all = "\n".join([
         job_block(release, "release-eligibility"),
+        build_linux_job,
         build_job,
         job_block(release, "sbom-release"),
         candidate_e2e_job,
@@ -560,7 +566,7 @@ def main() -> int:
             release_jobs_all,
         )
     )
-    require(checkout_count >= 7, "Release eligibility/build/SBOM/E2E/policy/dist/publish must checkout")
+    require(checkout_count >= 8, "Release eligibility/build-linux-x64/build/SBOM/E2E/policy/dist/publish must checkout")
     require(
         secure_checkout_count == checkout_count,
         "Every release checkout must set persist-credentials: false",
@@ -579,11 +585,12 @@ def main() -> int:
             f"contents/attestations/id-token, got {sorted(perm_keys)}",
         )
     # Build and publish must cover the five required binaries.
-    require_text(
-        build_job,
-        "for binary in ownmesh ownmesh-tui ownmeshd ownmesh-session-host ownmesh-broker; do",
-        "Release archive binary packaging",
-    )
+    for label, job in (("Linux x64 release archive", build_linux_job), ("Release archive", build_job)):
+        require_text(
+            job,
+            "for binary in ownmesh ownmesh-tui ownmeshd ownmesh-session-host ownmesh-broker; do",
+            f"{label} binary packaging",
+        )
     require_text(
         publish_job,
         '"ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker"',
