@@ -119,7 +119,7 @@ fn save_status(state: &AppState) -> String {
     }
 }
 
-fn explanation(state: &AppState) -> Vec<Block> {
+fn explanation(state: &AppState, include_error: bool) -> Vec<Block> {
     let theme = &state.theme;
     let lang = state.lang;
     let mut blocks = Vec::new();
@@ -178,12 +178,14 @@ fn explanation(state: &AppState) -> Vec<Block> {
             blocks.extend([Block::Gap, Block::Inset(detail.to_string())]);
         }
     }
-    if let Some(error) = &state.settings.error {
-        blocks.extend([
-            Block::Gap,
-            Block::Note(Tone::Err, t(lang, Msg::SettingsNotSaved).to_owned()),
-            Block::Inset(error.to_string()),
-        ]);
+    if include_error {
+        if let Some(error) = &state.settings.error {
+            blocks.extend([
+                Block::Gap,
+                Block::Note(Tone::Err, t(lang, Msg::SettingsNotSaved).to_owned()),
+                Block::Inset(error.to_string()),
+            ]);
+        }
     }
     blocks
 }
@@ -225,7 +227,7 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, state: &AppState, area: Rect)
                 detail,
                 &detail_title,
                 false,
-                &explanation(state),
+                &explanation(state, true),
             );
             divider(frame.buffer_mut(), &state.theme, master, detail);
         }
@@ -243,7 +245,7 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, state: &AppState, area: Rect)
                 Block::Gap,
                 Block::Section(t(lang, Msg::FieldDetail).to_owned(), None),
             ]);
-            blocks.extend(explanation(state));
+            blocks.extend(explanation(state, false));
             panel(frame, state, rect, title, true, &blocks);
         }
     }

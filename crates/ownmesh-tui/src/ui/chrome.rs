@@ -338,7 +338,7 @@ fn view_hints(state: &AppState, up_down: &'static str) -> Pairs {
             } else {
                 pairs.push(("Enter", m(Msg::HintOpen)));
             }
-            if view == View::Approvals {
+            if view == View::Approvals && state.can_decide() {
                 pairs.extend([("a", m(Msg::HintApprove)), ("d", m(Msg::HintDeny))]);
             }
             pairs.extend([("r", m(Msg::HintRefresh)), ("Tab", m(Msg::HintTabs))]);

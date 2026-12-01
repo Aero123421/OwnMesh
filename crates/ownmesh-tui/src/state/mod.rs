@@ -342,6 +342,13 @@ impl AppState {
         })
     }
 
+    /// True when approval decisions can be initiated: Agent is answering and
+    /// the approvals snapshot is fresh (not stale).
+    #[must_use]
+    pub fn can_decide(&self) -> bool {
+        self.agent_link() == AgentLink::Connected && !self.approvals.slot.is_stale()
+    }
+
     /// The preset currently saved on disk (never unsaved Settings edits).
     #[must_use]
     pub fn saved_preset(&self) -> Option<AccessPreset> {

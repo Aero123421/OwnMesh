@@ -97,14 +97,24 @@ fn approve_and_deny_pills_show_only_for_actionable_requests() {
         "decided requests offer no action"
     );
     state.approvals.move_cursor(-1);
-    kill_agent(&mut state, FaultKind::AgentOffline, "socket gone");
+    // Connected Agent, stale approvals snapshot -> no actions in detail or footer.
     state
         .approvals
         .slot
-        .fail_now(Fault::bare(FaultKind::AgentOffline));
+        .fail_now(Fault::new(FaultKind::Other, "timeout"));
+    let stale_screen = screen(&render(&state, 120, 40));
     assert!(
-        !detail(&state).contains(approve),
-        "stale offline requests offer no action"
+        !detail(&state).contains(approve) && !stale_screen.contains(approve),
+        "stale requests offer no action in detail or footer"
+    );
+    // Offline Agent with fresh approvals snapshot -> no actions in detail or footer.
+    let mut state = populated(Lang::EnUs, UiEnv::default());
+    state.view = View::Approvals;
+    kill_agent(&mut state, FaultKind::AgentOffline, "socket gone");
+    let offline_screen = screen(&render(&state, 120, 40));
+    assert!(
+        !detail(&state).contains(approve) && !offline_screen.contains(approve),
+        "offline agent offers no approval action in detail or footer"
     );
     let mut state = populated(Lang::EnUs, UiEnv::default());
     state.view = View::Approvals;
@@ -182,6 +192,16 @@ fn long_palette_query_keeps_cursor_visible() {
         .any(|cell| cell.bg == cursor_bg.unwrap());
     assert!(has_cursor, "palette cursor dropped on long query");
     assert!(screen(&buf).contains("XYZ"), "typed tail hidden");
+}
+
+#[test]
+fn one_pane_settings_shows_save_error_once() {
+    let mut state = populated(Lang::EnUs, UiEnv::default());
+    state.view = View::Settings;
+    state.settings.error = Some(crate::sanitize::SafeText::new("disk full"));
+    let text = screen(&render(&state, 80, 34));
+    let count = text.matches(t(Lang::EnUs, Msg::SettingsNotSaved)).count();
+    assert_eq!(count, 1, "save error should appear once\n{text}");
 }
 
 #[test]

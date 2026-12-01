@@ -152,6 +152,15 @@ pub(super) fn run_overview_action(
 
 /// Open the confirmation for the selected approval, or explain why not.
 pub(super) fn queue_decision(state: &mut AppState, decision: Decision) {
+    if !state.can_decide() {
+        let msg = if state.agent_link() == crate::state::AgentLink::Connected {
+            Msg::StateStale
+        } else {
+            Msg::BlockAgentOffline
+        };
+        state.notify(msg, ToastTone::Warning, None);
+        return;
+    }
     let Some(row) = state.approvals.selected() else {
         state.notify(Msg::NoSelection, ToastTone::Warning, None);
         return;
