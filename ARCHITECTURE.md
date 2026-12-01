@@ -10,7 +10,7 @@ flowchart LR
   subgraph CP["Cloudflare Control Plane (User-Owned)"]
     Worker["Cloudflare Workers\n(OAuth 2.1 / Passkey / MCP)"]
     D1["D1 Database\n(Tenants, ACLs, Audit)"]
-    DO["Durable Objects\n(DeviceRoom / TransferRoom / OperationRoom)"]
+    DO["Durable Objects\n(DeviceRoom / TransferRoom / OperationRoom /\nLockdownCoordinatorDO / AuditLedgerDO)"]
     R2["R2 Object Storage\n(Optional; Relay Off by Default)"]
     Worker --> D1
     Worker --> DO
@@ -66,6 +66,7 @@ The local runtime ships five binaries backed by shared library crates (MSRV `1.9
 | `ownmesh-identity` | Device identity keys, OS keychain / credential-store integration, and enrollment proofs |
 | `ownmesh-policy` | Local allow/ask/deny policy engine, preset evaluation, and bounded tool grants |
 | `ownmesh-broker-client` | Authenticated client protocol (MAC + nonce + replay protection) for communicating with `ownmesh-broker` |
+| `ownmesh-client` | Shared CLI client primitives: terminal-safe sanitization of untrusted text, a redirect-free HTTP client with bounded body reads, and human duration parsing |
 
 #### Execution, filesystem, sessions & transfer
 
@@ -84,6 +85,7 @@ The local runtime ships five binaries backed by shared library crates (MSRV `1.9
 | `ownmesh-update` | Fail-closed signed release verification (`minisign` → `SHA256SUMS` → assets, channel/prerelease binding, ≤5 exact-host redirects) and atomic multi-binary upgrades. Also ships two library modules not yet wired into `ownmesh update`: `tuf_chain` (TUF §5.2–5.5 Ed25519 multi-root rotation with freeze/rollback checks) and `slot_manager` (A/B release slots: trial → committed after 120 s healthy, rollback and quarantine after 3 failed trial boots) |
 | `ownmesh-net` | Edge resilience for the Agent connection: `CalibratedClock` (monotonic control-plane time from `Date` / `server_time_ms` / `pong.t`), proxy resolution with `NO_PROXY` and HTTP `CONNECT`, and additive enterprise CA bundles |
 | `ownmesh-diagnostics` | Read-only health checks (`ownmesh doctor`) and redacted support bundle generation |
+| `ownmesh-notify` | Opt-in, fail-open desktop approval notifications with closed-template content (Linux D-Bus, bundled macOS helper; Windows reports unavailable) |
 
 ### Cloudflare control plane & shared schemas (`packages/`, `spec-bundle/`)
 
@@ -92,6 +94,8 @@ The local runtime ships five binaries backed by shared library crates (MSRV `1.9
 | `packages/control-plane` | User-deployed Cloudflare Worker (`src/index.ts`) providing OAuth 2.1 + PKCE, Dynamic Client Registration, WebAuthn Passkey owner login/approvals, MCP endpoint, and rate limiting |
 | `packages/control-plane/migrations` | Cloudflare D1 SQLite schema migrations (tenants, device registry, workspace ACLs, audit metadata) |
 | Durable Objects (`DeviceRoom`, `TransferRoom`, `OperationRoom`) | SQLite-backed, hibernation-friendly rooms for device WebSocket routing, resumable transfer coordination, and tenant-sharded durable operation logs |
+| `LockdownCoordinatorDO` | Global lockdown kill-switch whose Durable Object storage is the only authority for the lockdown record, so a trigger (owner passkey or offline Ed25519 break-glass) works while D1 is down |
+| `AuditLedgerDO` | Single global, append-only hash-chained ledger for security events (containment, wipe acks, lockdown, break-glass) with HMAC-sealed NDJSON export, a standalone verifier, best-effort D1 checkpoints, and optional `AUDIT_ARCHIVE` R2 archiving |
 | `packages/ownmesh-schema` | Shared TypeScript schema definitions and contract validation tests |
 | `spec-bundle/schemas` | Language-neutral JSON Schemas and catalogs shared across Rust and TypeScript |
 

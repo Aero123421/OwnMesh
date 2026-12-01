@@ -9,9 +9,9 @@ Signed OwnMesh release verification, download, and atomic multi-binary install.
 3. Verify **`SHA256SUMS.minisig` → `SHA256SUMS` → archive** using the embedded minisign public key
 4. Fail-closed host allow-list, size/time limits, semver downgrade refusal, protocol compatibility
 5. Stage all five binaries, persist a crash-recovery journal, backup, atomic replace, and rollback on failure
-6. Homebrew-managed installs refuse self-update (`brew upgrade ownmesh`)
+6. Installs owned by a package manager (Homebrew, WinGet, Scoop, or Nix paths) refuse self-update with generic guidance: update via that package manager, or download a signed release archive from GitHub Releases. OwnMesh itself publishes no Homebrew tap and no WinGet or Scoop package; signed release archives and the install scripts are what ship today.
 
-Automatic network checks default to **off**. The legacy shared-secret demo signature lives in `demo` and is not used by production CLI paths.
+Automatic network checks default to **off**.
 
 ## User flow
 

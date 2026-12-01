@@ -1,5 +1,7 @@
-# Local developer toolchain pins (Issues #382 / #383).
-# Rust toolchain version is pinned in rust-toolchain.toml (1.92.0).
+# Local developer toolchains (Issues #382 / #383).
+# Pinned: node, pnpm (matching package.json), and python (3.12 series).
+# Unpinned: entries set to "latest" float to the newest release on install.
+# The Rust toolchain is pinned separately in rust-toolchain.toml (1.92.0).
 
 [tools]
 node = "22.14.0"

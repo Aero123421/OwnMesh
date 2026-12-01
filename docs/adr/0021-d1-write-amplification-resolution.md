@@ -93,11 +93,12 @@ opt-in.
   `auth_only`.
 - `/health/ready` reports `auth_write_ready`, `budget_mode`,
   `budget_reset_at`, `budget_probe_category`, and is 503 while `auth_only`.
-- MCP: `read_only` rejects non-read risk classes; `auth_only` additionally
-  rejects uncovered reads; room-covered reads stay available. Structured
-  codes `OWNMESH_QUOTA_SIDE_EFFECT_DISABLED` /
-  `OWNMESH_QUOTA_READ_ONLY_DISABLED`, `retryable: false`, UTC-midnight
-  `reset_at`.
+- MCP: `read_only` rejects non-read risk classes with JSON-RPC `-32005`
+  and structured code `OWNMESH_QUOTA_SIDE_EFFECT_DISABLED`,
+  `retryable: false`, UTC-midnight `reset_at`. `auth_only` additionally
+  rejects uncovered reads with HTTP 503 `temporarily_unavailable`
+  (`-32005`, `Retry-After` clamped to the reset); room-covered reads stay
+  available.
 - OAuth authorize/token/device-decision endpoints answer 503
   `temporarily_unavailable` + `Retry-After` (UTC-midnight reset) in
   `auth_only`. Status polls stay available.

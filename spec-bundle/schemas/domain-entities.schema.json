@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/domain-entities.schema.json",
+  "$id": "urn:ownmesh:schema:domain-entities.schema.json",
   "title": "OwnMesh domain entities",
   "description": "JSON Schema for OwnMesh domain entities (specification §7, §12, §20).",
   "type": "object",

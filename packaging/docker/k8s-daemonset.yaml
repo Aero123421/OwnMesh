@@ -1,4 +1,18 @@
-# OwnMesh device agent as a Kubernetes DaemonSet (template).
+# OwnMesh device agent as a Kubernetes DaemonSet (template; not verified end
+# to end).
+#
+# Image: no OwnMesh image is published to any registry. Build
+# packaging/docker/Dockerfile as localhost/ownmeshd:local and load it onto
+# every node (for example `kind load docker-image` or `ctr images import`);
+# imagePullPolicy: Never keeps the kubelet from pulling a look-alike image.
+#
+# Prerequisites (the agent does not start usefully with zero config):
+#   1. A ConfigMap named `ownmesh-config` in the `ownmesh` namespace holding
+#      config.toml for your own control plane, e.g.
+#        kubectl -n ownmesh create configmap ownmesh-config \
+#          --from-file=config.toml=./config.toml
+#   2. An enrolled device identity in /var/lib/ownmesh on each pod. Nothing
+#      here enrolls automatically; enrollment inside a pod is untested.
 #
 # The namespace enforces Pod Security Standards "restricted"; the pod spec
 # satisfies it: non-root 10001, no privilege escalation, every capability
@@ -45,7 +59,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ownmeshd
-          image: ownmesh/ownmeshd:dev
+          image: localhost/ownmeshd:local
+          imagePullPolicy: Never
           args: ["run"]
           env:
             - name: OWNMESH_CONFIG_DIR
@@ -54,6 +69,8 @@ spec:
               value: /var/lib/ownmesh
             - name: OWNMESH_RUNTIME_DIR
               value: /run/ownmesh
+            - name: OWNMESH_CACHE_DIR
+              value: /run/ownmesh/cache
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -88,6 +105,8 @@ spec:
             name: ownmesh-config
         - name: ownmesh-state
           emptyDir: {}
+        # Holds the IPC endpoint and the cache (OWNMESH_CACHE_DIR=/run/ownmesh/cache);
+        # the read-only root filesystem leaves no writable $HOME.
         - name: ownmesh-runtime
           emptyDir:
             medium: Memory

@@ -35,6 +35,8 @@ license = "Apache-2.0"
 repository = "https://github.com/Aero123421/OwnMesh"
 homepage = "https://github.com/Aero123421/OwnMesh"
 authors = ["OwnMesh Contributors"]
+# Distributed as signed release archives only; never published to crates.io.
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

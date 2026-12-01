@@ -2,7 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
     url: https://github.com/Aero123421/OwnMesh/security/advisories/new
-    about: Report privately via GitHub Security Advisories (or security@ownmesh.dev). Never open a public issue for a vulnerability.
-  - name: Questions & Support (GitHub Discussions)
-    url: https://github.com/Aero123421/OwnMesh/discussions
-    about: Ask usage questions, troubleshoot deployments, or discuss ideas with the community.
+    about: Report privately via GitHub Security Advisories. Never open a public issue for a vulnerability.
+  - name: Support guide
+    url: https://github.com/Aero123421/OwnMesh/blob/main/SUPPORT.md
+    about: Documentation links and where to ask questions (GitHub Discussions is not enabled; use an issue).

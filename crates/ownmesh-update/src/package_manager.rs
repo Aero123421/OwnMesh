@@ -1,4 +1,9 @@
 //! Detect installs owned by an OS package manager (self-update must defer).
+//!
+//! OwnMesh publishes no Homebrew, WinGet, or Scoop package; only signed
+//! release archives and the install scripts ship. Detection still refuses to
+//! rewrite an install that any package manager owns, but the guidance stays
+//! generic instead of naming commands for packages that do not exist.
 
 use std::env;
 use std::fmt;
@@ -28,18 +33,12 @@ impl PackageManager {
             Self::Nix => "nix",
         }
     }
-
-    /// Command the operator should run instead of self-update.
-    #[must_use]
-    pub const fn upgrade_command(self) -> &'static str {
-        match self {
-            Self::Homebrew => "brew upgrade ownmesh",
-            Self::WinGet => "winget upgrade OwnMesh.OwnMesh",
-            Self::Scoop => "scoop update ownmesh",
-            Self::Nix => "nix profile upgrade ownmesh (or update your flake input)",
-        }
-    }
 }
+
+/// What the operator should do instead of self-update on a managed install.
+pub const MANAGED_INSTALL_GUIDANCE: &str =
+    "update via the package manager that installed ownmesh, \
+or download a signed release archive from GitHub Releases";
 
 impl fmt::Display for PackageManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -49,7 +48,9 @@ impl fmt::Display for PackageManager {
 
 /// Return the package manager that owns `install_dir`, if any.
 ///
-/// `OWNMESH_HOMEBREW` (set by the formula wrapper) forces Homebrew.
+/// `OWNMESH_HOMEBREW` forces Homebrew for installs whose path is not
+/// recognizable (for example a formula linked into `/usr/local/bin`). It is an
+/// opt-in override for packagers; no shipped formula or wrapper sets it.
 #[must_use]
 pub fn detect_package_manager(install_dir: &Path) -> Option<PackageManager> {
     if env::var_os("OWNMESH_HOMEBREW").is_some() {
@@ -82,6 +83,7 @@ fn classify_install_path(raw: &str) -> Option<PackageManager> {
 #[cfg(test)]
 mod tests {
     use super::{classify_install_path, PackageManager};
+    use crate::UpdateError;
 
     #[test]
     fn classifies_every_supported_manager() {
@@ -116,11 +118,24 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_hint_names_the_manager_command() {
-        assert!(PackageManager::Scoop.upgrade_command().starts_with("scoop"));
-        assert!(PackageManager::WinGet
-            .upgrade_command()
-            .starts_with("winget"));
-        assert_eq!(PackageManager::Nix.to_string(), "nix");
+    fn managed_install_error_gives_generic_guidance_only() {
+        for manager in [
+            PackageManager::Homebrew,
+            PackageManager::WinGet,
+            PackageManager::Scoop,
+            PackageManager::Nix,
+        ] {
+            let message = UpdateError::PackageManaged(manager).to_string();
+            assert!(message.starts_with(&format!("{manager}-managed install")));
+            assert!(message.contains("signed release archive from GitHub Releases"));
+            for fabricated in [
+                "brew upgrade",
+                "winget upgrade",
+                "scoop update",
+                "OwnMesh.OwnMesh",
+            ] {
+                assert!(!message.contains(fabricated), "{message}");
+            }
+        }
     }
 }

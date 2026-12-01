@@ -32,7 +32,7 @@ that **an incomplete locale fails the build pipeline rather than degrading
 silently at runtime**. Every `Msg` variant must be present in every locale
 table, enforced across en-US, ja-JP, zh-Hans, and ru-RU by three gates:
 `completeness_report()` asserted in `cargo test`, the `ownmesh-tui --check-i18n`
-subcommand, and a dedicated CI job that runs it.
+flag, and a dedicated CI job that runs it.
 
 To be precise about the mechanism, because it matters when adding a locale: the
 tables are `BTreeMap`s built at run time, so `rustc` itself does not reject a

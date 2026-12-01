@@ -5,9 +5,10 @@
 | Version | Supported | Notes |
 | --- | --- | --- |
 | `main` | Yes | Security fixes land here first |
-| Latest released `1.x` tag | Yes | Receives security patches and signed releases |
-| Older `1.x` tags | No | Upgrade to the latest `1.x` release |
-| Pre-release / experimental branches | Best effort | No SLA; upgrade to a stable release for production use |
+| Latest `2.x` tag | Yes | Receives security fixes in the next signed release |
+| Older `2.x` tags | No | Upgrade to the latest `2.x` release |
+| `1.x` tags | No | v2 is a clean break; upgrade to the latest `2.x` release |
+| Pre-release / experimental branches | Best effort | Upgrade to a stable release for production use |
 
 OwnMesh grants high capability to connected clients (optional Full Access and elevated broker operations). Treat supply-chain integrity, authentication, policy enforcement, and local IPC boundaries as part of the security surface.
 
@@ -15,10 +16,7 @@ OwnMesh grants high capability to connected clients (optional Full Access and el
 
 **Do not** open a public GitHub issue, pull request, or discussion for security-sensitive reports.
 
-Please report vulnerabilities privately through either of these channels:
-
-1. **GitHub Security Advisories (preferred):** [Report a vulnerability privately](https://github.com/Aero123421/OwnMesh/security/advisories/new) directly on this repository.
-2. **Private security email:** Send details to [security@ownmesh.dev](mailto:security@ownmesh.dev).
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/Aero123421/OwnMesh/security/advisories/new) on this repository. This is the only private reporting channel; OwnMesh has no security email address.
 
 Include as much of the following as you can:
 
@@ -29,12 +27,13 @@ Include as much of the following as you can:
 - Impact assessment (auth bypass, privilege escalation, data exposure, RCE, …)
 - Any known mitigations or suggested patches
 
-## Response SLA & coordinated disclosure
+## Response & coordinated disclosure
 
-- **Acknowledgement:** We will acknowledge receipt of your report within **72 hours**.
-- **Triage & updates:** We will provide an initial severity assessment and keep you updated on remediation progress at least every 14 days while a fix is in development.
-- **90-day coordinated disclosure:** We follow a **90-day coordinated disclosure policy** from the date of report receipt. We work to ship a verified fix and publish a GitHub Security Advisory within 90 days (or sooner for critical issues). If a fix requires additional time due to upstream or platform dependencies, we will request a mutually agreed extension before the 90-day window expires.
-- **Credit:** With your permission, we will credit you in the security advisory and release notes.
+OwnMesh is maintained by a single maintainer ([@Aero123421](https://github.com/Aero123421)). Responses are best effort; there is no guaranteed response or fix time.
+
+- **Acknowledgement and triage:** The maintainer acknowledges reports and shares a severity assessment in the advisory thread as soon as practical.
+- **Coordinated disclosure:** Please keep the report private until a fix is released or you and the maintainer agree on a disclosure date in the advisory thread. Critical issues are prioritized.
+- **Credit:** With your permission, the maintainer credits you in the security advisory and release notes.
 
 ## Scope (high priority)
 
@@ -63,6 +62,7 @@ Reports in these areas are especially valuable:
 - The privileged broker is **networkless** by design
 - OwnMesh authorizes launching and controlling an external process/session. It does not interpret or authorize vendor-internal tool calls made by that child.
 - A workspace or `cwd` binding constrains OwnMesh path resolution; it is **not** an operating-system sandbox for a spawned process.
+- Only the `developer` access preset uses host OS sandboxing (Linux Landlock + seccomp, macOS Seatbelt, tiered Windows restrictions): it auto-runs vetted developer commands confined to the workspace when the host can enforce the profile (check with `ownmesh sandbox doctor`); other commands need approval and are not sandboxed. `workspace_only` and `recommended` refuse command execution; `full_user_access`, `full_access`, and `custom` run commands without an OS sandbox.
 - Release signing, SBOM, and provenance approach is recorded in [`docs/adr/0001-release-signing-sbom-provenance.md`](./docs/adr/0001-release-signing-sbom-provenance.md)
 
 Thank you for helping keep OwnMesh and its users safe.

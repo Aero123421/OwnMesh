@@ -58,8 +58,6 @@ pub const fn crate_version() -> &'static str {
 /// Transfer failures are explicit and fail closed.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TransferError {
-    #[error("legacy transfer surface is disabled")]
-    LegacySurfaceDisabled,
     #[error("invalid transfer binding: {0}")]
     InvalidBinding(String),
     #[error("invalid transfer plan: {0}")]
@@ -2704,15 +2702,4 @@ impl ChunkSink for PartFileSink {
         drop(file);
         remove_owner_only_file(&self.path).map_err(|error| error.to_string())
     }
-}
-
-/// Legacy names remain only to make old callers fail closed during migration.
-#[deprecated(note = "use TransferPlan::for_source with an authenticated TransferGrant")]
-pub fn plan_transfer() -> TransferResult<()> {
-    Err(TransferError::LegacySurfaceDisabled)
-}
-
-#[deprecated(note = "whole-file local copy is not a production transfer surface")]
-pub fn execute_local_copy() -> TransferResult<()> {
-    Err(TransferError::LegacySurfaceDisabled)
 }

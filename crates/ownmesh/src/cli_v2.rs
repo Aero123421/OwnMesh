@@ -115,25 +115,14 @@ pub enum NotifyCmd {
     },
 }
 
-/// `ownmesh passkey` subcommands (owner passkeys on the control plane).
+/// `ownmesh passkey` subcommands. Owner passkeys are managed only in the
+/// browser at `<issuer>/settings/passkeys`; both subcommands open that page.
 #[derive(Debug, Subcommand)]
 pub enum PasskeyCmd {
-    /// List registered owner passkeys.
-    List,
     /// Register a new passkey (opens the browser; WebAuthn needs one).
     Add,
-    /// Rename a passkey.
-    Rename {
-        /// Credential id.
-        id: String,
-        /// New label (1-64 characters).
-        label: String,
-    },
-    /// Revoke a passkey.
-    Revoke {
-        /// Credential id.
-        id: String,
-    },
+    /// List, rename, or remove passkeys (opens the browser settings page).
+    Manage,
 }
 
 /// What `cp` does when the destination already exists.

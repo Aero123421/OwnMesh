@@ -58,9 +58,9 @@ flow and can be approved from a phone or another browser.
 
 1. Control plane deployed to **your** Cloudflare account ([deploy-cloudflare.md](./deploy-cloudflare.md))
 2. D1 migrations applied; DeviceRoom DO bound
-3. Local agent: `ownmeshd run`
-4. Device enrolled: `ownmesh device enroll --issuer https://<your-worker>`
-5. Access preset chosen (`workspace_only` / `recommended` confine FS; arbitrary `command.run` **and** interactive `session.open` / PTY require `full_user_access` or `full_access` until OS process confinement exists — session scope alone cannot launch a shell under restricted presets; `full_access` permits broker-backed elevation only when the native broker is installed and attested)
+3. Device signed in, enrolled, and running the local agent: `ownmesh up --domain <your-worker>` (or `ownmesh setup --control-plane-url https://<your-worker> --quickstart`)
+4. Local agent reachable: `ownmesh status` (the service from step 3 runs `ownmeshd`; `ownmeshd run` starts it in the foreground)
+5. Access preset chosen (`workspace_only` / `recommended` confine FS and refuse `command.run`; `developer` auto-runs only vetted developer commands inside a host OS sandbox and asks for every other command; interactive `session.open` / PTY requires `full_user_access` or `full_access` — session scope alone cannot launch a shell under restricted presets; `full_access` permits broker-backed elevation only when the native broker is installed and attested)
 6. Browser can reach `https://<your-worker>/health` and `/.well-known/oauth-authorization-server`
 
 ---
@@ -141,7 +141,7 @@ Annotations are **UX hints only**. They do not authorize.
 **Approve OwnMesh `ask` via (optional recovery/admin only):**
 
 - OwnMesh TUI → Approvals
-- `ownmesh approvals …` CLI
+- `ownmesh approval list` / `approve <id>` / `deny <id>` / `watch` CLI
 - One-time browser page: `https://<your-worker>/approve?operation_id=op_…`
 
 The browser recovery page binds the **exact action hash**, **original operation

@@ -145,7 +145,9 @@ impl std::fmt::Debug for PeerCredential {
     }
 }
 
-/// Server-side record for a non-shared client credential (in-memory store).
+/// Server-side record for a non-shared client credential in a gate without an
+/// attached daemon registry. Daemon gates provision durably through
+/// [`AuthGate::with_daemon_registry`] instead.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientCredentialRecord {
     /// Stable client id (defaults to principal at issuance).
@@ -239,15 +241,6 @@ impl AuthGate {
             registry: None,
             strict_uncredentialed: false,
         }
-    }
-
-    /// Legacy constructor. Shared tokens are **not** used; this only seeds `own_user_id`.
-    ///
-    /// Kept so older call sites compile while migrating off `AuthGate::new(token)`.
-    #[deprecated(note = "shared daemon tokens are abolished; use AuthGate::local_user()")]
-    #[must_use]
-    pub fn new(_ignored_shared_token: impl Into<String>) -> Self {
-        Self::local_user()
     }
 
     /// Restrict accepted OS user ids (non-empty replace the default own-user policy).

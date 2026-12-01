@@ -4,7 +4,7 @@ Single source of truth for AI agents and contributors working in OwnMesh.
 
 ## Identity & Architecture (OwnMesh v2)
 
-OwnMesh is an Apache-2.0, self-hosted capability runtime that lets AI clients (MCP), humans, and automation operate user-owned Windows, macOS, and Linux devices through a **Cloudflare-only Control Plane** (Workers + D1 + Durable Objects + R2).
+OwnMesh is an Apache-2.0, self-hosted capability runtime that lets AI clients (MCP), humans, and automation operate user-owned Windows, macOS, and Linux devices through a **Cloudflare-only Control Plane** (Workers + D1 + Durable Objects + optional operator-bound R2).
 
 - **Clean-Break v2**: No legacy v1 compatibility shims, no mandatory central SaaS, and no default telemetry or cloud file relay.
 - **Fail-Closed Defaults**: Preserve fail-closed authorization, exact action binding, idempotency, replay protection, and revocation epochs. Never weaken a security boundary for convenience.

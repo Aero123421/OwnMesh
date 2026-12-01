@@ -1,8 +1,10 @@
-# OwnMesh 1.x Definition of Done — release-quality audit
+# OwnMesh Definition of Done — release-quality audit
 
-**Release train:** v1.2.33 baseline
+**Release train:** v2.0.0 (status headers and caveats updated for v2.0.0; the
+per-item evidence notes were last audited against v1.2.33 and keep their
+historical version references)
 
-**Audit date:** 2026-09-05
+**Audit date:** 2026-09-05 (v1.2.33 baseline); status refreshed for v2.0.0
 
 **Authority:** `OWNMESH_SPECIFICATION.ja.md` §33 and the shipped-surface registry
 
@@ -11,7 +13,7 @@
 
 ## Conclusion
 
-OwnMesh v1.2.33 is a stable release for the product surface admitted by the
+OwnMesh v2.0.0 is a stable release for the product surface admitted by the
 machine-checked registry. The Rust unsupported registries and the manifest both
 contain zero intentionally unimplemented CLI surfaces. Parser acceptance alone
 does not count: the admitted commands have fail-closed handlers and the relevant
@@ -30,13 +32,13 @@ This scoped completeness claim is deliberately narrower than §33 of the full
 target specification. Native code signing/notarization, some cross-platform
 privileged-route receipts, a fully automated external ChatGPT receipt, and an
 independent security review remain separate evidence or packaging work. Those
-items do not make implemented v1.2.16 commands “beta”, but they also must not be
+items do not make implemented commands “beta”, but they also must not be
 reported as completed proof.
 
 Legend: **done** = shipped behavior and repository evidence cover the item ·
 **partial** = useful shipped behavior exists, but the broader specification or
 external evidence is incomplete · **out of scope** = explicitly not part of the
-v1.2.16 stable product surface.
+v2.0.0 stable product surface.
 
 ## §33 DoD (18 items)
 
@@ -45,7 +47,7 @@ v1.2.16 stable product surface.
 | 1 | Signed release Win/macOS/Linux | **partial** | Five portable archives (Windows x64, macOS arm64/x64, Linux musl arm64/x64) are gated with LICENSE/NOTICE/README/notes, non-empty CycloneDX SBOMs, SHA-256 checksums, mandatory minisign signature, and GitHub provenance. Authenticode, Apple notarization, universal/native installers remain out of scope. |
 | 2 | Deploy to own Cloudflare | **done** | Guided deployment creates/reuses account resources, applies D1 migrations, deploys the Worker, provisions required secrets, and reports connection URLs. |
 | 3 | D1/DO/Worker auto provision | **done** | Wrangler configuration, migrations, Durable Object binding, and guided resource provisioning are shipped; the user still supplies and owns the Cloudflare account. v1.2.33 adds the tenant OperationRoom binding, the v3 SQLite migration, the retention cron trigger, and migration 0022 (bootstrap seed, five redundant hot-index drops, quota-probe and cutover tables). |
-| 4 | OAuth ChatGPT Personal Plugin | **partial** | DCR, bounded CIMD validation, authorization-code/PKCE, RFC 9207 issuer responses, rotating refresh, encrypted 60-second exact-retry convergence receipts, passkey owner login, and exact callbacks are implemented. Expired, mismatched, and advanced-family refresh reuse remains fail-closed. v1.2.33 adds budget admission with read_only/auth_only degraded modes, quota-aware readiness, and structured 503 + Retry-After semantics so quota exhaustion degrades explicitly instead of killing OAuth. A manual live ChatGPT compatibility receipt exists; reproducible automated external E10 evidence remains open. |
+| 4 | OAuth ChatGPT Personal Plugin | **partial** | DCR, bounded CIMD validation, authorization-code/PKCE, RFC 9207 issuer responses, rotating refresh, encrypted 60-second exact-retry convergence receipts, passkey owner login, and exact callbacks are implemented. Expired, mismatched, and advanced-family refresh reuse remains fail-closed. v1.2.33 adds budget admission with read_only/auth_only degraded modes, quota-aware readiness, and structured 503 + Retry-After semantics so quota exhaustion degrades explicitly instead of killing OAuth. No live ChatGPT receipt is recorded in the repository, so ChatGPT compatibility stays `unverified` in [`client-compatibility.md`](./client-compatibility.md) until one is; manual verification and automated external E10 evidence remain open. |
 | 5 | Normal Chat read/write/command/session tools | **done** | Public MCP routing serves legacy `2025-03-26` and stateless modern `2026-07-28` from one authorization core with catalog-v2 compatibility. Catalog v1 is retained only as historical release evidence. Bounded `ownmesh mcp serve --stdio` is implemented with authenticated issuer binding, bounded messages, and no local-routing fallback. |
 | 6 | CLI/TUI set Full User / Full Access | **done** | No-argument TUI launch, setup policy selection, typed presets, and structured policy mutation are supported. Sensitive mutation uses fresh passkey approval. |
 | 7 | Privileged Broker per OS | **partial** | Networkless native lifecycle is implemented on Linux, macOS, and Windows while `ownmeshd` remains unprivileged. Linux has a native root receipt; macOS/Windows native release receipts and the full public E8 route remain open evidence. |
@@ -63,12 +65,13 @@ v1.2.16 stable product surface.
 
 ## Release-quality gates
 
-- Rust 1.92.0, Node 22, and pnpm 9.15.0 are pinned.
+- Rust 1.92.0, Node >= 22.6, and pnpm 9.15.0 are pinned.
 - CI requires Rust format, strict Clippy, build, and tests with lockfile
   enforcement, plus frozen TypeScript install/test/typecheck/lint and Wrangler
   dry-run.
-- Release publication depends on both reusable CI and Security workflows. A
-  failed prerequisite prevents build and publish.
+- Release publication does not re-run CI or Security. It proves that the
+  exact tag SHA already passed `CI / required` and `CI / security-required`
+  (release eligibility); a failed prerequisite prevents build and publish.
 - Publication also depends on a downloaded, checksum-verified Linux x64
   release archive passing the deterministic workerd device, filesystem,
   command, generic session, restart/recovery, and two-Agent transfer suites.
@@ -78,9 +81,9 @@ v1.2.16 stable product surface.
   release is forbidden. Provenance is attested by GitHub.
 - `scripts/check_release_quality.py` checks the publish graph, fail-closed
   workflow patterns, exact-artifact E2E dependency, toolchain/version alignment,
-  release-note selection, and the registry-backed surface manifest. For the
-  v1.2.33 baseline the unsupported CLI count and surface-specific evidence
-  waiver count are both zero.
+  release-note selection, and the registry-backed surface manifest. For
+  v2.0.0 the unsupported CLI count and surface-specific evidence waiver count
+  are both zero.
 - Release tags are annotated. Per
   [ADR 0001](./adr/0001-release-signing-sbom-provenance.md) they are also
   **signed** (GPG or SSH) when the release operator has signing configured:
@@ -101,12 +104,12 @@ v1.2.16 stable product surface.
 |---|---|---|
 | W-SIGN | Authenticode / Apple signing and notarization | Portable minisign is enrolled and mandatory; native platform signing is not claimed. |
 | W-E8-RECEIPTS | macOS/Windows native broker receipt and full public privileged route | Implementation and unit/loopback evidence do not substitute for the missing opt-in native/public receipts. |
-| W-E10-AUTO | Automated external ChatGPT exercise | Manual live compatibility plus local reproducible suites do not equal a fully automated third-party receipt. |
+| W-E10-AUTO | Live and automated external ChatGPT exercise | Local reproducible suites do not equal a live third-party receipt. No live ChatGPT receipt is recorded yet; ChatGPT stays `unverified` in `client-compatibility.md`. |
 | W-EXT-SEC | Independent external security review | Internal tests and review do not constitute an independent audit. |
-| W-PACKAGING | MSI/NSIS and native/universal macOS package | Portable signed archives and verified one-line installers are the v1.2.16 distribution contract. |
+| W-PACKAGING | MSI/NSIS and native/universal macOS package | Portable signed archives and verified one-line installers are the v2.0.0 distribution contract. |
 
 These caveats disclose evidence and scope. They do not reclassify implemented,
-registry-admitted v1.2.16 commands as unsupported, and they do not convert a
+registry-admitted commands as unsupported, and they do not convert a
 broader §33 **partial** row into **done**.
 
 ## Required regression invariants

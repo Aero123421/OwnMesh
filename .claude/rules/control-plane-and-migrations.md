@@ -6,7 +6,7 @@ paths:
 
 # Control Plane, D1 Migrations & Schema Contracts
 
-OwnMesh v2 Control Plane runs exclusively on Cloudflare (Workers + D1 + Durable Objects + R2).
+OwnMesh v2 Control Plane runs exclusively on Cloudflare (Workers + D1 + Durable Objects + optional operator-bound R2).
 
 ## Mandatory Invariants
 

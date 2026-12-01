@@ -7,7 +7,11 @@
 # ownmeshd talks to the control plane (HTTPS/WSS), serves local IPC, and runs
 # approved remote work. That work runs in the `workload` child profile: same
 # user, broad file access, but it cannot rewrite OwnMesh config, state, or
-# keys, so a remote command cannot widen its own policy.
+# keys, so a remote command cannot widen its own policy, and it cannot read
+# the keystore or unlock secrets.
+#
+# /usr/lib/ownmesh/ownmeshd is the copy `ownmesh privileged install` pins for
+# the broker; ~/.local/bin is the user-level install location.
 #
 # The parent lists its library, DNS, and CA reads explicitly instead of
 # including <abstractions/base>/<abstractions/nameservice>: their inherit-exec
@@ -17,7 +21,7 @@
 abi <abi/4.0>,
 include <tunables/global>
 
-profile ownmeshd /{usr/,usr/local/,@{HOME}/.local/}bin/ownmeshd flags=(attach_disconnected) {
+profile ownmeshd /{usr/bin,usr/local/bin,usr/lib/ownmesh,@{HOME}/.local/bin}/ownmeshd flags=(attach_disconnected) {
   /etc/ld.so.cache r,
   /{usr/,}lib{,32,64}/** mr,
   /etc/{hosts,host.conf,nsswitch.conf,resolv.conf,gai.conf,localtime} r,
@@ -35,19 +39,20 @@ profile ownmeshd /{usr/,usr/local/,@{HOME}/.local/}bin/ownmeshd flags=(attach_di
   network inet6 dgram,
   network unix,
 
-  /{usr/,usr/local/,@{HOME}/.local/}bin/ownmeshd mr,
+  /{usr/bin,usr/local/bin,usr/lib/ownmesh,@{HOME}/.local/bin}/ownmeshd mr,
   @{PROC}/@{pid}/{stat,status,fd/,mountinfo} r,
 
   owner @{HOME}/.config/ownmesh/ rw,
   owner @{HOME}/.config/ownmesh/** rwk,
   owner @{HOME}/.local/state/ownmesh/ rw,
   owner @{HOME}/.local/state/ownmesh/** rwk,
+  owner @{HOME}/.cache/ownmesh/{,**} rwk,
   owner @{run}/user/[0-9]*/ownmesh/ rw,
   owner @{run}/user/[0-9]*/ownmesh/** rwk,
   /run/ownmesh/broker.sock rw,
 
   # Session host and approved remote work run confined in `workload`.
-  /{usr/,usr/local/,@{HOME}/.local/}bin/ownmesh-session-host Cx -> workload,
+  /{usr/bin,usr/local/bin,usr/lib/ownmesh,@{HOME}/.local/bin}/ownmesh-session-host Cx -> workload,
   /** Cx -> workload,
 
   deny capability sys_admin,
@@ -59,8 +64,22 @@ profile ownmeshd /{usr/,usr/local/,@{HOME}/.local/}bin/ownmeshd flags=(attach_di
     network,
     / r,
     /** rwlkmix,
-    deny @{HOME}/.config/ownmesh/** wlk,
-    deny @{HOME}/.local/state/ownmesh/** wlk,
+    # Deny w on immediate ancestors and on the OwnMesh directories themselves
+    # so a confined workload cannot rename ~/.config/ownmesh or
+    # ~/.local/state/ownmesh out from under the path-based denies below.
+    # Note: persistent PTY supervision (ownmesh-session-host) writes under
+    # session-supervisor/ and @{run}/user/*/ownmesh/, so run in complain mode
+    # before enforcing if you use persistent sessions.
+    deny @{HOME}/.config/ w,
+    deny @{HOME}/.local/ w,
+    deny @{HOME}/.local/state/ w,
+    deny @{run}/user/[0-9]*/ w,
+    deny @{HOME}/.config/ownmesh{,/,/**} wlk,
+    deny @{HOME}/.local/state/ownmesh{,/,/**} wlk,
+    deny @{HOME}/.local/state/ownmesh/keystore{,/,/**} r,
+    deny @{HOME}/.local/state/ownmesh/**/.unlock r,
+    deny @{HOME}/.local/state/ownmesh/{auth-session.json,ipc-credentials.json,ipc-management.cred} r,
+    deny @{run}/user/[0-9]*/ownmesh{,/,/**} w,
     deny /run/ownmesh/broker.sock w,
     deny capability sys_admin,
     deny capability sys_module,

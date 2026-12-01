@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/operation-envelope.schema.json",
+  "$id": "urn:ownmesh:schema:operation-envelope.schema.json",
   "title": "OwnMesh versioned operation envelope",
   "description": "Typed operation.request/progress/event/result payloads carried by ownmesh.device/1.0. correlation_id and payload.operation_id are additionally required to match by the Rust and TypeScript parsers.",
   "type": "object",

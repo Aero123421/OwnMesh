@@ -1,6 +1,13 @@
 # SELinux policy module for OwnMesh (reference-policy macros).
 #
-# Template: build with `make -f /usr/share/selinux/devel/Makefile ownmesh.pp`
+# EXPERIMENTAL starter template: never compiled or tested by OwnMesh CI and
+# not a reviewed, complete policy. In particular ownmeshd_t is only granted
+# what the agent itself needs; the remote work it launches will raise AVCs.
+# Compile it locally (checkmodule / the Makefile below), run the domains
+# permissive, turn the AVCs you accept into rules with audit2allow, and audit
+# the resulting module before enforcing.
+#
+# Build with `make -f /usr/share/selinux/devel/Makefile ownmesh.pp`
 # (uses ownmesh.te + ownmesh.fc), install with `semodule -i ownmesh.pp`, then
 # `restorecon -RF /usr/lib/ownmesh /var/lib/ownmesh /etc/ownmesh /run/ownmesh`.
 # Start with the domains permissive (`semanage permissive -a ownmeshd_t`),
@@ -63,6 +70,8 @@ application_domain(ownmeshd_t, ownmeshd_exec_t)
 role unconfined_r types ownmeshd_t;
 
 domain_auto_transition_pattern(unconfined_t, ownmeshd_exec_t, ownmeshd_t)
+# ownmeshd starts its sibling ownmesh-session-host (also ownmeshd_exec_t).
+can_exec(ownmeshd_t, ownmeshd_exec_t)
 allow unconfined_t ownmeshd_t:process2 { nnp_transition nosuid_transition };
 
 allow ownmeshd_t self:tcp_socket create_stream_socket_perms;

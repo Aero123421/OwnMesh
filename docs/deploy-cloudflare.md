@@ -26,7 +26,7 @@ Docs: [Deploy to Cloudflare buttons](https://developers.cloudflare.com/workers/p
 ## Prerequisites (CLI path)
 
 - Cloudflare account
-- Node 22+ and pnpm 9+
+- Node >= 22.6 and pnpm 9.15.0
 - Logged in: `pnpm exec wrangler login`
 
 ## Guided deploy (recommended)
@@ -49,6 +49,24 @@ For CI or an already-provisioned account, `pnpm run deploy` only applies
 migrations and deploys. `pnpm run owner:init` rotates the one-time owner
 bootstrap separately.
 
+### Custom domain
+
+To serve the control plane on your own hostname instead of `workers.dev`,
+pass it to the guided deploy:
+
+```bash
+pnpm run deploy:guided --domain mesh.example.com
+```
+
+- The hostname must be an exact public DNS name on a zone in the same
+  Cloudflare account; wildcards, IP addresses, and `workers.dev` hosts are
+  refused. Wrangler attaches it as a Workers Custom Domain.
+- `OAUTH_ISSUER` is pinned to `https://<host>` and uploaded as a secret, so it
+  survives later plain `wrangler deploy` runs. Passkeys are bound to this
+  hostname (WebAuthn RP ID), so choose it before you register the owner
+  passkey: changing it later means registering passkeys again.
+- Point devices at the same hostname: `ownmesh up --domain mesh.example.com`.
+
 ### Local dev
 
 ```bash
@@ -62,7 +80,7 @@ curl http://127.0.0.1:8787/health
 
 | Name | Required | Notes |
 |---|---|---|
-| `OAUTH_ISSUER` | optional | Defaults to request origin. Set to your canonical `https://<worker>.workers.dev` if behind a custom domain. |
+| `OAUTH_ISSUER` | optional | Defaults to request origin. `deploy:guided --domain <host>` pins it to `https://<host>` (see [Custom domain](#custom-domain)). |
 | `OWNER_TOKEN_HASH` | **required by default** | SHA-256 of the high-entropy, one-time passkey bootstrap code. `pnpm run owner:init` creates it without storing the plaintext code in D1. |
 | `AUTH_PROVIDER` | optional | External identity service for multi-user deployments. When omitted, the built-in single-owner passkey login is used. |
 | `OWNMESH_DEV_AUTH_BYPASS` | optional, default `false` | Local/test-only escape hatch for `login_hint`. Never enable against production data. |

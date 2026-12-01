@@ -7,9 +7,6 @@
 //! 4. Semver downgrade refusal, protocol compatibility, size/time/host fail-closed
 //!
 //! Telemetry and automatic network checks are **off by default**.
-//!
-//! The legacy shared-secret demo signature lives in [`demo`] and is **not** used
-//! by production CLI paths.
 
 #![allow(
     clippy::doc_markdown,
@@ -24,7 +21,6 @@
 
 mod archive;
 mod checksum;
-pub mod demo;
 mod engine;
 mod error;
 mod github;
@@ -99,32 +95,12 @@ pub fn check_protocol(meta: &ReleaseMeta, local_protocol: u32) -> UpdateResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo::{sign_demo_manifest_payload, verify_demo_signature, DemoManifest};
 
     #[test]
     fn defaults_are_private() {
         let s = UpdateSettings::default();
         assert!(default_sends_nothing_to_vendor(&s));
         assert!(!network_check_allowed(&s));
-    }
-
-    #[test]
-    fn demo_signature_isolated_from_production_api() {
-        let secret = b"test-secret";
-        let data = b"artifact";
-        let sha = sha256_hex(data);
-        let mut m = DemoManifest {
-            version: "1.0.0".into(),
-            channel: UpdateChannel::Stable,
-            url: "https://example.invalid/ownmesh".into(),
-            sha256: sha,
-            signature: String::new(),
-            min_protocol: 1,
-            max_protocol: 1,
-        };
-        m.signature = sign_demo_manifest_payload(secret, &m);
-        verify_demo_signature(secret, &m).unwrap();
-        verify_checksum(data, &m.sha256).unwrap();
     }
 
     #[test]

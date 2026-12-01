@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/mcp-tool-catalog.json",
+  "$id": "urn:ownmesh:schema:mcp-tool-catalog.json",
   "title": "OwnMesh MCP tool catalog",
     "description": "Generic OwnMesh MCP capability catalog. Coding-agent profiles and vendor-specific adapters are intentionally excluded.",
     "version": "2.0.0",

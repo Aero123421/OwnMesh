@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/policy.schema.json",
+  "$id": "urn:ownmesh:schema:policy.schema.json",
   "title": "OwnMesh policy",
   "description": "Schema for OwnMesh policy.toml (allow/ask/deny). Extracted from OWNMESH_SPECIFICATION.ja.md §7.",
   "type": "object",

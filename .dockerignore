@@ -1,0 +1,72 @@
+# Build context for packaging/docker/Dockerfile (`docker build -f
+# packaging/docker/Dockerfile .` from the repository root).
+#
+# The Rust build needs Cargo.toml, Cargo.lock, rust-toolchain.toml, crates/,
+# docs/release-keys/minisign.pub (embedded by ownmesh-update), and
+# release/SUPPORTED_SURFACES.json (embedded by the CLI). Keep those in the
+# context; everything below is VCS data, build output, or local secrets.
+
+# --- VCS / editor / agent tooling ---
+.git
+.github
+.claude
+.gemini
+.codex
+.cursor
+.idea
+.vscode
+.direnv
+CLAUDE.local.md
+
+# --- Build output and caches ---
+target
+**/target
+node_modules
+**/node_modules
+.pnpm-store
+dist
+**/dist
+build
+**/build
+coverage
+**/coverage
+.wrangler
+**/.wrangler
+.mf
+**/.mf
+.turbo
+*.tsbuildinfo
+.cache
+__pycache__
+**/__pycache__
+.venv
+sbom
+dist-release
+artifacts
+
+# --- Secrets and local env (never send to the daemon) ---
+.dev.vars
+**/.dev.vars
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.p12
+**/*.p12
+*.pfx
+**/*.pfx
+credentials.json
+**/credentials.json
+secrets
+.secrets
+
+# --- OwnMesh local runtime data ---
+.ownmesh
+**/.ownmesh
+support-bundle-*
+*.support-bundle.zip
+*.log
