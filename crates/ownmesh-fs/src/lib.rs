@@ -19,6 +19,8 @@ mod dir_spool;
 mod git;
 mod git_process;
 mod git_spool;
+#[cfg(any(windows, test))]
+mod windows_names;
 #[cfg(windows)]
 mod windows_path;
 

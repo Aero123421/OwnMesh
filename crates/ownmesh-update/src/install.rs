@@ -582,16 +582,24 @@ fn replace_file(staged: &Path, final_path: &Path) -> std::io::Result<()> {
 }
 
 fn replace_file_once(staged: &Path, final_path: &Path) -> std::io::Result<()> {
-    ownmesh_persist::copy_atomically_with(staged, final_path, |file| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-        #[cfg(not(unix))]
-        let _ = file;
-        Ok(())
-    })?;
+    let place = || {
+        ownmesh_persist::copy_atomically_with(staged, final_path, |file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            }
+            #[cfg(not(unix))]
+            let _ = file;
+            Ok(())
+        })
+        .map(drop)
+    };
+    // A running `.exe` is locked against replacement but may be renamed.
+    #[cfg(windows)]
+    crate::live_image::replace_parking_live_image(final_path, place)?;
+    #[cfg(not(windows))]
+    place()?;
     fs::remove_file(staged)?;
     Ok(())
 }
@@ -627,14 +635,22 @@ fn rollback_from_backup(install_dir: &Path, backup: &Path, names: &[String]) -> 
                 ))
             })?
             .permissions();
-        ownmesh_persist::copy_atomically_with(&src, &dest, |file| {
-            #[cfg(unix)]
-            file.set_permissions(source_permissions)?;
-            #[cfg(not(unix))]
-            let _ = file;
-            Ok(())
-        })
-        .map_err(|err| {
+        let place = || {
+            ownmesh_persist::copy_atomically_with(&src, &dest, |file| {
+                #[cfg(unix)]
+                file.set_permissions(source_permissions)?;
+                #[cfg(not(unix))]
+                let _ = file;
+                Ok(())
+            })
+            .map(drop)
+        };
+        // The updated `.exe` may still be mapped; park it like `replace_file_once`.
+        #[cfg(windows)]
+        let placed = crate::live_image::replace_parking_live_image(&dest, place);
+        #[cfg(not(windows))]
+        let placed = place();
+        placed.map_err(|err| {
             UpdateError::Install(format!("rollback {} failed: {err}", dest.display()))
         })?;
     }

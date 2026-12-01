@@ -225,7 +225,7 @@ super::catalog! { pub(super) fn text {
     Cancel => "Отмена",
     Confirm => "Подтвердить",
     HelpTitle => "Клавиши",
-    HelpTabs => "1-6 переход к экрану · [ ] предыдущий / следующий",
+    HelpTabs => "1-0 переход к экрану · [ ] предыдущий / следующий",
     HelpMove => "↑↓ или j k выбор · Enter или l открыть · Esc или h назад",
     HelpRefresh => "r обновляет текущий экран",
     HelpCommands => "Ctrl+K или : открывает палитру команд",

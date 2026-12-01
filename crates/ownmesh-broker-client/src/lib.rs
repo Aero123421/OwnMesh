@@ -39,13 +39,12 @@ pub use transport::{
     WindowsBrokerTrust,
 };
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
@@ -144,17 +143,9 @@ impl BrokerSecret {
 
     #[must_use]
     pub fn generate() -> Self {
+        // 256 bits straight from the OS CSPRNG (not a hashed UUIDv4 + clock).
         let mut bytes = vec![0u8; 32];
-        let u = Uuid::new_v4();
-        let t = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut h = Sha256::new();
-        h.update(u.as_bytes());
-        h.update(t.to_le_bytes());
-        h.update(b"ownmesh-broker-secret-v1");
-        bytes.copy_from_slice(&h.finalize());
+        OsRng.fill_bytes(&mut bytes);
         Self { bytes }
     }
 
@@ -256,8 +247,9 @@ impl CapabilityVerifyKey {
         let mut sig_bytes = [0u8; 64];
         sig_bytes.copy_from_slice(signature);
         let sig = Signature::from_bytes(&sig_bytes);
+        // Strict: rejects small-order keys/R and non-canonical S (as identity).
         self.key
-            .verify(message, &sig)
+            .verify_strict(message, &sig)
             .map_err(|_| BrokerError::BadSignature)
     }
 }
@@ -1376,6 +1368,8 @@ pub async fn elevate(
     connect_and_call(endpoint, &req).await
 }
 
+#[cfg(test)]
+mod strict_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,8 +6,10 @@ use crate::auth::{
     update_device_metadata, AuthSession, DeviceInfo, SessionPaths,
 };
 use crate::cli::{Cli, DeviceCmd};
+use crate::commands::ipc_util::call_daemon_recoverable;
 use ownmesh_domain::ExitCode;
 use ownmesh_identity::PreferredSecretStore;
+use ownmesh_ipc::methods;
 use serde_json::json;
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
@@ -28,57 +30,64 @@ pub fn dispatch_device(cli: &Cli, cmd: &DeviceCmd) -> Result<(), ExitCode> {
 /// `ownmesh device enroll`
 pub fn run_enroll(cli: &Cli, name: Option<&str>) -> Result<(), ExitCode> {
     let rt = runtime()?;
-    rt.block_on(async {
-        let ctx = authed_context(cli).await?;
-        let issuer = if ctx.session.issuer.is_empty() {
-            resolve_issuer(&ctx.session).map_err(|err| {
-                eprintln!("{err}");
-                ExitCode::UsageConfig
-            })?
-        } else {
-            ctx.session.issuer.clone()
-        };
+    rt.block_on(enroll(cli, name))?;
+    drop(rt);
+    // Best-effort: a running daemon reconnects with the fresh credential
+    // instead of needing a restart (#248). No daemon is not an error.
+    let _ = call_daemon_recoverable(cli, methods::DAEMON_RELOAD_TRANSPORT, None);
+    Ok(())
+}
 
-        let name = match name.map(str::trim).filter(|name| !name.is_empty()) {
-            Some(name) => Some(name.to_owned()),
-            None => prompt_device_name(cli, &device_name_candidate()),
-        };
-        let result = enroll_device(
-            &ctx.http,
-            &issuer,
-            &ctx.access,
-            &ctx.store,
-            &ctx.session_paths,
-            name.as_deref(),
-        )
-        .await
-        .map_err(|err| {
-            eprintln!("device enroll failed: {err}");
-            ExitCode::Authentication
-        })?;
+async fn enroll(cli: &Cli, name: Option<&str>) -> Result<(), ExitCode> {
+    let ctx = authed_context(cli).await?;
+    let issuer = if ctx.session.issuer.is_empty() {
+        resolve_issuer(&ctx.session).map_err(|err| {
+            eprintln!("{err}");
+            ExitCode::UsageConfig
+        })?
+    } else {
+        ctx.session.issuer.clone()
+    };
 
-        if cli.json {
-            println!(
-                "{}",
-                json!({
-                    "schema_version": 1,
-                    "ok": true,
-                    "device_id": result.device_id,
-                    "status": result.status,
-                    "fingerprint": result.public.fingerprint,
-                    "public_key": result.public.public_key_hex,
-                    "connect_path": result.connect_path,
-                })
-            );
-        } else {
-            println!("Device enrolled: {}", result.device_id);
-            println!("  status:      {}", result.status);
-            println!("  fingerprint: {}", result.public.fingerprint);
-            println!("  connect:     {}", result.connect_path);
-            println!("  device key:  stored in OS keychain (private key never printed)");
-        }
-        Ok(())
-    })
+    let name = match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => Some(name.to_owned()),
+        None => prompt_device_name(cli, &device_name_candidate()),
+    };
+    let result = enroll_device(
+        &ctx.http,
+        &issuer,
+        &ctx.access,
+        &ctx.store,
+        &ctx.session_paths,
+        name.as_deref(),
+    )
+    .await
+    .map_err(|err| {
+        eprintln!("device enroll failed: {err}");
+        ExitCode::Authentication
+    })?;
+
+    if cli.json {
+        println!(
+            "{}",
+            json!({
+                "schema_version": 1,
+                "ok": true,
+                "device_id": result.device_id,
+                "status": result.status,
+                "fingerprint": result.public.fingerprint,
+                "public_key": result.public.public_key_hex,
+                "connect_path": result.connect_path,
+            })
+        );
+    } else {
+        println!("Device enrolled: {}", result.device_id);
+        println!("  status:      {}", result.status);
+        println!("  fingerprint: {}", result.public.fingerprint);
+        println!("  connect:     {}", result.connect_path);
+        println!("  device key:  stored in OS keychain (private key never printed)");
+    }
+    Ok(())
 }
 
 fn prompt_device_name(cli: &Cli, candidate: &str) -> Option<String> {

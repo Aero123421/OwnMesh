@@ -411,7 +411,7 @@ pub fn apply_setup(
             }
             overwritten = true;
         } else {
-            return Err(ApplySetupError::usage(format!(
+            return Err(ApplySetupError::Exists(format!(
                 "config already exists at {}. Review it with `ownmesh config validate`, \
                  or re-run with --force to replace it (the previous file is kept as {}.bak)",
                 config_path.display(),
@@ -540,6 +540,7 @@ pub fn try_atomic_write_checked(path: &std::path::Path, data: &[u8]) -> Result<(
 #[derive(Debug)]
 pub enum ApplySetupError {
     Usage(String),
+    Exists(String),
     Io(String),
 }
 
@@ -554,7 +555,7 @@ impl ApplySetupError {
     #[must_use]
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Usage(_) => ExitCode::UsageConfig,
+            Self::Usage(_) | Self::Exists(_) => ExitCode::UsageConfig,
             Self::Io(_) => ExitCode::Internal,
         }
     }
@@ -563,7 +564,7 @@ impl ApplySetupError {
 impl std::fmt::Display for ApplySetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Usage(m) | Self::Io(m) => write!(f, "{m}"),
+            Self::Usage(m) | Self::Exists(m) | Self::Io(m) => write!(f, "{m}"),
         }
     }
 }
@@ -764,7 +765,8 @@ mod tests {
         };
         run_setup_for_base(dir.path(), &req).unwrap();
         let err = run_setup_for_base(dir.path(), &req).unwrap_err();
-        assert!(matches!(err, ApplySetupError::Usage(_)));
+        assert!(matches!(err, ApplySetupError::Exists(_)));
+        assert_eq!(err.exit_code(), ExitCode::UsageConfig);
         assert!(err.to_string().contains("already exists"));
     }
 

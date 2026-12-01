@@ -27,6 +27,8 @@ mod github;
 mod install;
 mod install_fs;
 mod limits;
+#[cfg(any(windows, test))]
+mod live_image;
 mod package_manager;
 mod platform;
 mod redaction;

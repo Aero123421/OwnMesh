@@ -60,10 +60,13 @@ pub enum Lang {
 impl Lang {
     pub const ALL: [Lang; 4] = [Self::EnUs, Self::JaJp, Self::ZhHans, Self::RuRu];
 
-    /// Parse a BCP 47 tag or common alias; unknown tags fall back to en-US.
+    /// Parse a BCP 47 tag, a POSIX locale (`ja_JP.UTF-8`, `ru_RU@euro`), or a
+    /// common alias; unknown tags fall back to en-US.
     #[must_use]
     pub fn parse(tag: &str) -> Self {
-        match tag.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        // POSIX `language_TERRITORY.codeset@modifier`: drop codeset/modifier.
+        let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
+        match tag.to_ascii_lowercase().replace('_', "-").as_str() {
             "ja" | "ja-jp" | "jp" => Self::JaJp,
             "zh" | "zh-cn" | "zh-hans" | "zh-sg" => Self::ZhHans,
             "ru" | "ru-ru" => Self::RuRu,
@@ -252,6 +255,11 @@ mod tests {
         assert_eq!(Lang::parse("ru_RU"), Lang::RuRu);
         assert_eq!(Lang::parse("en"), Lang::EnUs);
         assert_eq!(Lang::parse("xx"), Lang::EnUs);
+        assert_eq!(Lang::parse("ja_JP.UTF-8"), Lang::JaJp);
+        assert_eq!(Lang::parse("zh_CN.UTF-8"), Lang::ZhHans);
+        assert_eq!(Lang::parse("ru_RU.UTF-8"), Lang::RuRu);
+        assert_eq!(Lang::parse("ru_RU@euro"), Lang::RuRu);
+        assert_eq!(Lang::parse("en_US.UTF-8"), Lang::EnUs);
     }
 
     #[test]

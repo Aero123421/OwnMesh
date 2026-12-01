@@ -29,6 +29,8 @@ mod review_manifest;
 mod runtime_audit;
 #[path = "runtime_fs.rs"]
 mod runtime_fs;
+#[path = "runtime_lockdown.rs"]
+mod runtime_lockdown;
 #[path = "runtime_notify.rs"]
 mod runtime_notify;
 #[cfg(test)]
@@ -173,8 +175,13 @@ const OP_JOURNAL_RECOVERED_UNIX_FIELD: &str = "__ownmesh_recovered_unix";
 const OP_JOURNAL_RECOVERABLE_ORPHANED: &str = "recoverable_orphaned";
 
 /// One JSON value per review byte: a page must fit the envelope value cap.
-const REVIEW_PAGE_MAX_BYTES: usize = 16 * 1024;
+/// Bytes serialize as an integer array (up to 4 JSON bytes each, `255,`), so
+/// the page plus chunk framing must also stay under the Agent's durable
+/// completed-reply budget, or a reconnect replays a receipt (#402 P1).
+const REVIEW_PAGE_MAX_BYTES: usize = 12 * 1024;
+pub(crate) const REVIEW_REPLY_PAYLOAD_BUDGET: usize = 64 * 1024;
 const _: () = assert!(REVIEW_PAGE_MAX_BYTES + 2048 < ownmesh_protocol::MAX_JSON_NODES);
+const _: () = assert!(REVIEW_PAGE_MAX_BYTES * 4 + 8 * 1024 <= REVIEW_REPLY_PAYLOAD_BUDGET);
 fn review_page_limit() -> usize {
     REVIEW_PAGE_MAX_BYTES
 }
@@ -691,6 +698,8 @@ pub struct DaemonRuntime {
     /// Agent transport can publish an incremental `workspace.registry`
     /// snapshot. `None` in unit tests without a transport.
     workspace_registry_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Daemon transport supervisor wake-up (unlock, `daemon.reload_transport`).
+    transport_reload: Option<Arc<tokio::sync::Notify>>,
     enforce_workspace: bool,
     log_path: PathBuf,
     sessions: SessionManager,
@@ -1216,7 +1225,7 @@ impl DaemonRuntime {
         runtime_retention::prune_expired_grants(&mut grants, Self::now());
         let mut approvals = load_approvals(&paths.state_dir.join("approvals.json"))?;
         runtime_retention::prune_decided_approvals(&mut approvals, Self::now());
-        let lockdown = paths.state_dir.join("lockdown.flag").exists();
+        let lockdown = runtime_lockdown::lockdown_flag_present(&paths.state_dir);
         let revoked_clients = Arc::new(RwLock::new(load_revoked(
             &paths.state_dir.join("revoked-clients.json"),
         )?));
@@ -1269,6 +1278,7 @@ impl DaemonRuntime {
             workspaces,
             workspaces_path,
             workspace_registry_notify: None,
+            transport_reload: None,
             enforce_workspace,
             log_path,
             sessions,
@@ -1619,26 +1629,6 @@ retry — refusing the persist rather than claiming compaction succeeded while t
                 message: format!("failed to persist grants: {e}"),
             }
         })
-    }
-
-    fn persist_lockdown(&self) -> IpcResult<()> {
-        let flag = self.paths.state_dir.join("lockdown.flag");
-        if self.lockdown {
-            // Atomic create/replace so a failed write cannot leave a torn flag.
-            ownmesh_config::atomic_write(&flag, b"1").map_err(|e| IpcError::Remote {
-                code: app_error::INTERNAL,
-                message: format!("failed to persist lockdown flag: {e}"),
-            })
-        } else {
-            match std::fs::remove_file(&flag) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(IpcError::Remote {
-                    code: app_error::INTERNAL,
-                    message: format!("failed to clear lockdown flag: {e}"),
-                }),
-            }
-        }
     }
 
     fn persist_revoked(&self) -> IpcResult<()> {
@@ -5661,49 +5651,6 @@ path or install the tool so detection and execution agree",
         }))
     }
 
-    fn handle_lockdown(&mut self) -> IpcResult<Value> {
-        let previous = self.lockdown;
-        let grants_before = self.grants.clone();
-        self.lockdown = true;
-        self.grants.clear();
-        if let Err(e) = self.persist_lockdown() {
-            self.lockdown = previous;
-            self.grants = grants_before;
-            return Err(e);
-        }
-        if let Err(e) = self.persist_grants() {
-            self.grants = grants_before;
-            self.lockdown = previous;
-            let rollback = self.persist_lockdown().err();
-            return Err(match rollback {
-                Some(rollback_err) => IpcError::Remote {
-                    code: app_error::INTERNAL,
-                    message: format!("{e}; also failed to restore lockdown flag: {rollback_err}"),
-                },
-                None => e,
-            });
-        }
-        self.append_audit(
-            "daemon.lockdown",
-            None,
-            None,
-            Some("deny"),
-            "lockdown on; grants cleared",
-        );
-        Ok(json!({ "lockdown": true, "grants_cleared": true }))
-    }
-
-    fn handle_unlock(&mut self) -> IpcResult<Value> {
-        self.append_critical_audit("daemon.unlock", None, None, Some("allow"), "lockdown off")?;
-        let previous = self.lockdown;
-        self.lockdown = false;
-        if let Err(e) = self.persist_lockdown() {
-            self.lockdown = previous;
-            return Err(e);
-        }
-        Ok(json!({ "lockdown": false }))
-    }
-
     fn handle_token_revoke(&mut self, params: Option<Value>) -> IpcResult<Value> {
         #[derive(Deserialize)]
         struct P {
@@ -6305,6 +6252,7 @@ path or install the tool so detection and execution agree",
             methods::GRANTS_REVOKE => self.handle_grants_revoke(params),
             methods::DAEMON_LOCKDOWN => self.handle_lockdown(),
             methods::DAEMON_UNLOCK => self.handle_unlock(),
+            methods::DAEMON_RELOAD_TRANSPORT => Ok(self.handle_reload_transport()),
             methods::TOKEN_REVOKE => self.handle_token_revoke(params),
             methods::ADMIN_POLICY_PRESET_REQUEST => {
                 self.handle_admin_policy_preset_request(params, client)
@@ -6965,19 +6913,21 @@ recorded lease id; retained fail-closed — run `ownmesh doctor` or inspect {} "
                 .map_err(session_err)?;
         } else {
             match record.kind {
-                TransitionKind::Close => self
-                    .sessions
-                    .close(&record.session_id)
-                    .map_err(session_err)?,
+                TransitionKind::Close => {
+                    self.sessions
+                        .close(&record.session_id)
+                        .map_err(session_err)?;
+                    self.sessions
+                        .set_sidecar_host_binding(&record.session_id, None)
+                        .map_err(session_err)?;
+                }
+                // `terminate` removes the row (and its binding) outright.
                 TransitionKind::Terminate => self
                     .sessions
                     .terminate(&record.session_id)
                     .map_err(session_err)?,
                 _ => unreachable!("only terminal transitions omit a binding"),
             }
-            self.sessions
-                .set_sidecar_host_binding(&record.session_id, None)
-                .map_err(session_err)?;
         }
         self.commit_sessions(snapshot)?;
         self.transition_journal
@@ -13209,6 +13159,43 @@ mod journal_lifecycle_tests {
             .sessions
             .open(SessionKind::Pty, "after-recovery", "owner", now)
             .expect("unrelated session open must succeed");
+    }
+
+    /// #413 P0-1: replaying an `Applied` terminate must not touch the binding
+    /// of the row `terminate` just removed. The journal clears on the first
+    /// pass and the committed `sessions.json` no longer lists the session.
+    #[tokio::test]
+    async fn applied_terminate_recovery_clears_journal_on_first_pass() {
+        let dir = tempdir().unwrap();
+        let mut runtime = DaemonRuntime::open(&OwnMeshPaths::for_base(dir.path())).unwrap();
+        let now = DaemonRuntime::now();
+        let ws = Some("ws_default".into());
+        let sid = (runtime.sessions)
+            .open_with(
+                SessionKind::Pty,
+                "term",
+                "owner_a",
+                now,
+                None,
+                None,
+                None,
+                ws,
+            )
+            .unwrap()
+            .id;
+        let mut record = applied_give_record("tr_terminate", &sid, now);
+        (runtime.sessions)
+            .set_sidecar_host_binding(&sid, Some(record.old_binding.clone()))
+            .unwrap();
+        record.kind = TransitionKind::Terminate;
+        record.new_binding = None;
+        record.target.terminal = true;
+        runtime.transition_journal.begin(record).unwrap();
+        runtime.recover_sidecar_transitions().await.unwrap();
+        assert!(runtime.transition_journal.pending().is_empty());
+        assert!(runtime.sessions.get(&sid).is_err());
+        let durable = SessionManager::load_from_path(&runtime.sessions_path).unwrap();
+        assert!(durable.list().iter().all(|session| session.id != sid));
     }
 
     /// P0-A: a session that no longer exists at all is equally provably moot

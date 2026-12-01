@@ -141,3 +141,49 @@ fn unquoted_values_with_delimiters_are_fully_masked() {
     );
     check("password: p&ss,w0rd!", "password: [REDACTED]");
 }
+
+#[test]
+fn redacts_ownmesh_token_families() {
+    for prefix in [
+        "atk_", "rtk_", "dcred_", "clm_", "ac_", "dcode_", "cap_", "cap2_", "whsec_",
+    ] {
+        let token = format!("{prefix}AbCdEf0123456789xyz");
+        check(&format!("issued {token} ok"), "issued [REDACTED] ok");
+    }
+    check("prefix atk_short stays", "prefix atk_short stays");
+}
+
+#[test]
+fn redacts_pem_private_key_blocks() {
+    let fence = "-----";
+    let rsa_begin = format!("{fence}BEGIN RSA PRIVATE KEY{fence}");
+    let rsa_end = format!("{fence}END RSA PRIVATE KEY{fence}");
+    let pem = format!("key {rsa_begin}\nMIIEow+AbC/xyz=\nQUJD\n{rsa_end} done");
+    check(&pem, &format!("key {rsa_begin}[REDACTED]{rsa_end} done"));
+    let pkcs8_begin = format!("{fence}BEGIN PRIVATE KEY{fence}");
+    check(
+        &format!("{pkcs8_begin}\nMIIEvQ cut off"),
+        &format!("{pkcs8_begin}[REDACTED]"),
+    );
+    let cert = format!("{fence}BEGIN CERTIFICATE{fence}\nMIIB\n{fence}END CERTIFICATE{fence}");
+    check(&cert, &cert);
+}
+
+#[test]
+fn redacts_bare_basic_credentials_only_when_they_decode_to_user_pass() {
+    check("-H Basic dXNlcjpwYXNz sent", "-H Basic [REDACTED] sent");
+    check("basic configuration done", "basic configuration done");
+    check("basic settings", "basic settings");
+}
+
+#[test]
+fn redacts_token_userinfo_and_late_sensitive_keys() {
+    check(
+        "clone https://ghx0123456789abcdefgh@github.com/o/r.git",
+        "clone https://[REDACTED]@github.com/o/r.git",
+    );
+    check("ssh://git@github.com/o/r", "ssh://git@github.com/o/r");
+    check("app:password=hunter2 ok", "app:password=[REDACTED] ok");
+    check("db:user:token=abc next", "db:user:token=[REDACTED] next");
+    check("time=12:34:56", "time=12:34:56");
+}

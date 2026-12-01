@@ -784,25 +784,23 @@ async fn read_bounded_v2_line<S>(stream: &mut S) -> BrokerV2ClientResult<Vec<u8>
 where
     S: AsyncRead + Unpin,
 {
+    // Buffered, bounded read (as `serve.rs`); one response per connection.
+    let mut reader = BufReader::new(stream);
     let mut line = Vec::with_capacity(1024);
-    let mut byte = [0_u8; 1];
-    loop {
-        let read = stream
-            .read(&mut byte)
-            .await
-            .map_err(|error| BrokerV2ClientError::ExecutionUncertain(error.to_string()))?;
-        if read == 0 {
-            return Err(BrokerV2ClientError::ExecutionUncertain(
-                "broker closed before a response".into(),
-            ));
-        }
-        if byte[0] == b'\n' {
-            return Ok(line);
-        }
-        if line.len() >= MAX_BROKER_RESPONSE_BYTES {
-            return Err(BrokerV2ClientError::ResponseTooLarge);
-        }
-        line.push(byte[0]);
+    (&mut reader)
+        .take(MAX_BROKER_RESPONSE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|error| BrokerV2ClientError::ExecutionUncertain(error.to_string()))?;
+    let closed =
+        || BrokerV2ClientError::ExecutionUncertain("broker closed before a response".into());
+    match line.pop() {
+        Some(b'\n') if reader.buffer().is_empty() => Ok(line),
+        Some(b'\n') => Err(BrokerV2ClientError::MalformedResponse(
+            "trailing bytes".into(),
+        )),
+        _ if line.len() >= MAX_BROKER_RESPONSE_BYTES => Err(BrokerV2ClientError::ResponseTooLarge),
+        _ => Err(closed()),
     }
 }
 

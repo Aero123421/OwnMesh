@@ -609,7 +609,7 @@ impl AuthGate {
         }
         Err(IpcError::Unauthorized(format!(
             "method '{method}' requires a server-issued client credential \
-             (uncredentialed same-uid peers may only call ipc.ping/daemon.status)"
+             (uncredentialed same-uid peers may only call ipc.ping/daemon.status/daemon.reload_transport)"
         )))
     }
 
@@ -689,7 +689,10 @@ fn find_memory_by_secret<'a>(
 /// Human-operator methods are **not** included: same-UID uncredentialed IPC is forgeable
 /// by any local process and is not a user-presence proof (see [`human_operator_method`]).
 fn uncredentialed_method_allowed(method: &str) -> bool {
-    matches!(method, methods::PING | methods::STATUS)
+    matches!(
+        method,
+        methods::PING | methods::STATUS | methods::DAEMON_RELOAD_TRANSPORT
+    )
 }
 
 fn credential_lifecycle_method(method: &str) -> bool {
@@ -1303,6 +1306,9 @@ mod tests {
         let cred_id = auth.clone();
         assert!(gate.authorize_method(methods::PING, &uncred_id).is_ok());
         assert!(gate.authorize_method(methods::STATUS, &uncred_id).is_ok());
+        assert!(gate
+            .authorize_method(methods::DAEMON_RELOAD_TRANSPORT, &uncred_id)
+            .is_ok());
         // Human-operator methods: fail-closed for every ordinary IPC principal
         // (uncredentialed same-UID is forgeable; not a presence proof).
         for method in [

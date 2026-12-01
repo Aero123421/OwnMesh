@@ -135,10 +135,14 @@ struct FlagRecord {
     device_id: String,
     signal: Signal,
     recorded_at: Timestamp,
+    /// A wipe tombstone ordered local erasure (see `agent_wipe.rs`).
+    #[serde(default)]
+    erase: bool,
 }
 
 /// Persist the flag for `signal` and return the required exit. A wipe also
-/// arms [`wipe_exit_requested`] for the process exit status.
+/// arms [`wipe_exit_requested`] for the process exit status; `erase` records
+/// that a wipe tombstone ordered local erasure.
 ///
 /// # Errors
 ///
@@ -148,12 +152,13 @@ pub(super) fn enforce(
     state_dir: &Path,
     device_id: &DeviceId,
     signal: Signal,
+    erase: bool,
 ) -> (ContainmentExit, Result<(), String>) {
     let exit = signal.exit();
     let file = match exit {
         ContainmentExit::Lockdown => LOCKDOWN_FLAG,
         ContainmentExit::Wiped { .. } => {
-            WIPE_EXIT_REQUESTED.store(true, Ordering::SeqCst);
+            request_wipe_exit();
             WIPE_TOMBSTONE
         }
     };
@@ -161,6 +166,7 @@ pub(super) fn enforce(
         device_id: device_id.as_str().to_owned(),
         signal,
         recorded_at: Timestamp::now(),
+        erase,
     };
     let persisted = serde_json::to_vec(&record)
         .map_err(|error| error.to_string())
@@ -191,6 +197,54 @@ pub(super) fn persisted(state_dir: &Path, device_id: &DeviceId) -> Option<Contai
     } else {
         None
     }
+}
+
+/// A persisted `wiped.flag`, read without knowing the enrolled device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WipedFlag {
+    /// Recorded device id; `None` when unreadable or malformed (fail closed).
+    pub(super) device_id: Option<String>,
+    /// Local erasure is still owed.
+    pub(super) erase: bool,
+}
+
+/// `wiped.flag` when present; an unreadable or malformed flag is still a
+/// wipe (with an unknown device id).
+pub(super) fn wiped_flag(state_dir: &Path) -> Option<WipedFlag> {
+    let bytes = match std::fs::read(state_dir.join(WIPE_TOMBSTONE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => Vec::new(),
+    };
+    let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    Some(WipedFlag {
+        device_id: value
+            .get("device_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        erase: value.get("erase").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+/// Keep `wiped.flag` after an erasure pass, writing an unbound one (which
+/// binds every device id, fail closed) if it vanished, and arm exit 78.
+pub(super) fn ensure_wiped_flag(state_dir: &Path) -> Result<(), String> {
+    request_wipe_exit();
+    if wiped_flag(state_dir).is_some() {
+        return Ok(());
+    }
+    let record =
+        serde_json::json!({ "signal": Signal::WipeFrame, "recorded_at": Timestamp::now() });
+    std::fs::create_dir_all(state_dir).map_err(|error| error.to_string())?;
+    ownmesh_persist::write_atomically(
+        &state_dir.join(WIPE_TOMBSTONE),
+        record.to_string().as_bytes(),
+    )
+    .map_err(|error| format!("persist {WIPE_TOMBSTONE}: {error}"))
+}
+
+pub(super) fn request_wipe_exit() {
+    WIPE_EXIT_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 /// `true` once a wipe/containment signal asked the process to exit 78.
@@ -231,7 +285,7 @@ mod tests {
             Signal::from_frame_type("control.revoke").unwrap(),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let (exit, persisted) = enforce(dir.path(), &device(), signal);
+            let (exit, persisted) = enforce(dir.path(), &device(), signal, false);
             persisted.unwrap();
             assert_eq!(exit, ContainmentExit::Wiped { exit_code: 78 });
             assert!(wipe_exit_requested());
@@ -247,7 +301,7 @@ mod tests {
             Signal::from_frame_type("control.lockdown").unwrap(),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let (exit, persisted) = enforce(dir.path(), &device(), signal);
+            let (exit, persisted) = enforce(dir.path(), &device(), signal, false);
             persisted.unwrap();
             assert_eq!(exit, ContainmentExit::Lockdown);
             let flag: Value =
@@ -288,7 +342,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(persisted_exit(dir.path()), None);
         let other = DeviceId::parse("dev_reenrolled").unwrap();
-        enforce(dir.path(), &other, Signal::LockdownFrame)
+        enforce(dir.path(), &other, Signal::LockdownFrame, false)
             .1
             .unwrap();
         assert_eq!(persisted_exit(dir.path()), None, "re-enrolled device id");

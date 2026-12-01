@@ -113,6 +113,8 @@ async fn execute_uses_one_live_uds_connection_and_parses_typed_response() {
 async fn rejects_malformed_mismatched_and_oversized_v2_responses() {
     for (line, matcher) in [
         ("not-json".to_string(), 0_u8),
+        // A single-frame connection never carries bytes past the response.
+        (format!("{}\ntrailing", response("execute-request")), 0_u8),
         (response("other-request"), 1_u8),
         (
             format!("{}{}", "x".repeat(MAX_BROKER_RESPONSE_BYTES + 1), "\n"),

@@ -15,7 +15,7 @@ use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 const MAX_TRUST_RECORD_BYTES: u64 = 64 * 1024;
@@ -493,23 +493,23 @@ where
 async fn read_windows_v2_frame(
     connection: &mut ownmesh_ipc::ServerConnection,
 ) -> Result<Vec<u8>, String> {
+    // Buffered, bounded read (as `serve.rs`). The connection is single-frame:
+    // a byte past the newline would otherwise hide in the buffer from the
+    // disconnect/second-byte cancellation probe, so it is rejected here.
+    let mut reader = tokio::io::BufReader::new(connection);
     let mut line = Vec::with_capacity(1024);
-    let mut byte = [0_u8; 1];
-    loop {
-        let read = connection
-            .read(&mut byte)
-            .await
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
-            return Err("Windows broker peer disconnected before request".into());
+    (&mut reader)
+        .take(MAX_BROKER_REQUEST_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|error| error.to_string())?;
+    match line.pop() {
+        Some(b'\n') if reader.buffer().is_empty() => Ok(line),
+        Some(b'\n') => Err("Windows broker request has bytes after its frame".into()),
+        _ if line.len() >= MAX_BROKER_REQUEST_BYTES => {
+            Err("Windows broker request exceeds byte limit".into())
         }
-        if byte[0] == b'\n' {
-            return Ok(line);
-        }
-        if line.len() >= MAX_BROKER_REQUEST_BYTES {
-            return Err("Windows broker request exceeds byte limit".into());
-        }
-        line.push(byte[0]);
+        _ => Err("Windows broker peer disconnected before request".into()),
     }
 }
 

@@ -27,13 +27,16 @@ pub enum ContentError {
     OperationId,
 }
 
-/// Validate `operation_id`: 1..=128 bytes of `[A-Za-z0-9._:-]`.
+/// Validate `operation_id`: 1..=128 bytes of `[A-Za-z0-9._:-]`, not starting
+/// with `-` (backends pass it to helpers such as `notify-send` as an argument,
+/// where a leading dash would read as an option; #404 P1).
 ///
 /// # Errors
 ///
 /// Returns [`ContentError::OperationId`] otherwise.
 pub fn validate_operation_id(operation_id: &str) -> Result<(), ContentError> {
     let ok = !operation_id.is_empty()
+        && !operation_id.starts_with('-')
         && operation_id.len() <= MAX_OPERATION_ID_BYTES
         && operation_id
             .bytes()
@@ -201,7 +204,16 @@ mod tests {
 
     #[test]
     fn operation_id_is_validated_and_never_injects_query() {
-        for bad in ["", "op 1", "op&x=1", "op\n1", "op/1", &"a".repeat(129)] {
+        for bad in [
+            "",
+            "op 1",
+            "op&x=1",
+            "op\n1",
+            "op/1",
+            "-op",
+            "--help",
+            &"a".repeat(129),
+        ] {
             assert!(
                 approval_click_url("https://cp.test", bad).is_err(),
                 "{bad:?}"

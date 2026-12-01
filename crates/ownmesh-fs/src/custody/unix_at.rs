@@ -103,11 +103,21 @@ pub(super) fn open_beneath(dir: &File, rel: &Path, flags: libc::c_int) -> io::Re
             name(rel.as_os_str())?
         };
         match openat2(dir, &path, flags) {
-            Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {}
+            Err(err) if openat2_unavailable(&err) => {}
             result => return result,
         }
     }
     open_componentwise(dir, rel, flags)
+}
+
+/// `openat2` itself is missing (`ENOSYS`, kernel < 5.6) or filtered: Docker
+/// and Kubernetes `RuntimeDefault` seccomp profiles answer unknown syscalls
+/// with `EPERM` (#416 P1). The component-wise walk enforces the same
+/// beneath/no-symlink rules, so falling back never widens access; an
+/// `EPERM` from the open itself simply recurs there.
+#[cfg(target_os = "linux")]
+fn openat2_unavailable(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM))
 }
 
 fn open_componentwise(dir: &File, rel: &Path, flags: libc::c_int) -> io::Result<File> {
@@ -268,6 +278,19 @@ mod tests {
         assert!(open_componentwise(&root, Path::new("real/file"), libc::O_RDONLY).is_ok());
         for rel in ["link/file", "real/link"] {
             assert!(open_componentwise(&root, Path::new(rel), libc::O_RDONLY).is_err());
+        }
+    }
+
+    /// #416 P1: container seccomp `EPERM` falls back like a missing syscall;
+    /// authorization and resolution errors never do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn openat2_fallback_covers_enosys_and_seccomp_eperm_only() {
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            assert!(openat2_unavailable(&io::Error::from_raw_os_error(errno)));
+        }
+        for errno in [libc::EACCES, libc::EXDEV, libc::ELOOP, libc::ENOENT] {
+            assert!(!openat2_unavailable(&io::Error::from_raw_os_error(errno)));
         }
     }
 }

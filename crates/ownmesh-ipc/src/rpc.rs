@@ -76,6 +76,8 @@ pub mod methods {
     pub const DAEMON_LOCKDOWN: &str = "daemon.lockdown";
     /// Lift lockdown.
     pub const DAEMON_UNLOCK: &str = "daemon.unlock";
+    /// Rebuild the Agent transport from local credentials (after enroll).
+    pub const DAEMON_RELOAD_TRANSPORT: &str = "daemon.reload_transport";
     /// Revoke a principal / client credential mapping.
     pub const TOKEN_REVOKE: &str = "token.revoke";
 

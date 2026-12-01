@@ -96,9 +96,17 @@ pub enum NotifyCmd {
         /// Target id for webpush/webhook (`[a-z0-9_-]`, not `desktop`; default: the kind).
         #[arg(long)]
         id: Option<String>,
-        /// Webhook endpoint (`https://` to a public host; stored in the keychain, not config).
-        #[arg(long, value_name = "URL")]
+        /// Deprecated: a URL argument lands in shell history and process
+        /// listings. Prefer `--url-stdin`, `--url-file`, or the hidden prompt.
+        #[arg(long, value_name = "URL", conflicts_with_all = ["url_stdin", "url_file"])]
         url: Option<String>,
+        /// Read the webhook endpoint (`https://` to a public host) from stdin.
+        /// It is stored in the keychain, never in config.
+        #[arg(long, conflicts_with = "url_file")]
+        url_stdin: bool,
+        /// Read the webhook endpoint from a file.
+        #[arg(long, value_name = "PATH")]
+        url_file: Option<std::path::PathBuf>,
     },
     /// Show notification settings and targets.
     List,

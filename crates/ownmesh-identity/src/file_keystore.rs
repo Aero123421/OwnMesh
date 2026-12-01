@@ -33,6 +33,8 @@ const UNLOCK_FILE_NAME: &str = ".unlock";
 const UNLOCK_LEN: usize = 32;
 
 /// Apply owner-only permissions to secret material before it is committed.
+/// (Windows stamps a protected owner-only DACL at creation via `ownmesh-ipc`.)
+#[cfg(not(windows))]
 #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 pub(crate) fn restrict_secret_file(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -84,11 +86,90 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> IdentityResult<()> {
             handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Protected owner-only DACL (`D:P(A;OICI;FA;;;<sid>)`) inherited by
+        // `.oms`/`.unlock`, with reparse-point and owner attestation (#416 P0-2).
+        ownmesh_ipc::prepare_owner_only_state_dir(dir)
+            .map_err(|err| IdentityError::Keystore(format!("keystore directory: {err}")))?;
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::create_dir_all(dir)?;
     }
     Ok(())
+}
+
+/// Open an existing secret file without following links (#416 P0-2, #403 P1).
+///
+/// Unix: `O_NOFOLLOW | O_NONBLOCK` (a planted FIFO cannot block the open), then
+/// the handle must be a regular file owned by this user. Group/other bits are
+/// tightened through the handle when `tighten`, otherwise rejected.
+/// Windows: the `ownmesh-ipc` custody path (reparse rejection plus owner and
+/// owner-only DACL attestation on the opened handle).
+fn open_private_file(path: &Path, tighten: bool) -> IdentityResult<Option<std::fs::File>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(secret_file_rejected(
+                    path,
+                    "is a symlink, not a regular file",
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(secret_file_rejected(path, "is not a regular file"));
+        }
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(secret_file_rejected(
+                path,
+                "is not owned by the current user",
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            if !tighten {
+                return Err(secret_file_rejected(
+                    path,
+                    "is accessible by group or others",
+                ));
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(Some(file))
+    }
+    #[cfg(windows)]
+    {
+        let _ = tighten;
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => ownmesh_ipc::open_owner_only_file_read(path)
+                .map(Some)
+                .map_err(|err| secret_file_rejected(path, &format!("failed custody: {err}"))),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tighten;
+        match std::fs::File::open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn secret_file_rejected(path: &Path, why: &str) -> IdentityError {
+    IdentityError::Invalid(format!("secret file at {} {why}", path.display()))
 }
 
 /// Headless encrypted file keystore (ChaCha20-Poly1305 + Argon2id).
@@ -224,8 +305,13 @@ impl SecretStore for EncryptedFileKeystore {
     fn store(&self, purpose: SecretPurpose, secret: &SecretBytes) -> IdentityResult<()> {
         ensure_private_dir(&self.dir)?;
         let file_bytes = self.seal(purpose, secret.expose())?;
+        // Windows: owner-only DACL at creation plus reparse/owner attestation.
+        #[cfg(windows)]
+        ownmesh_ipc::atomic_write_owner_only(&self.path_for(purpose), &file_bytes)
+            .map_err(|err| IdentityError::Keystore(format!("keystore write: {err}")))?;
         // The shared primitive applies permissions before writing, syncs the
         // encrypted bytes, and atomically replaces without pre-deleting `path`.
+        #[cfg(not(windows))]
         ownmesh_persist::write_atomically_with(
             &self.path_for(purpose),
             &file_bytes,
@@ -236,10 +322,8 @@ impl SecretStore for EncryptedFileKeystore {
 
     fn load(&self, purpose: SecretPurpose) -> IdentityResult<Option<SecretBytes>> {
         let path = self.path_for(purpose);
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+        let Some(file) = open_private_file(&path, true)? else {
+            return Ok(None);
         };
         let mut raw = Vec::new();
         file.take(MAX_KEYSTORE_FILE_BYTES + 1)
@@ -287,7 +371,12 @@ pub(crate) fn resolve_file_fallback_passphrase(dir: &Path) -> IdentityResult<Zer
 
     let mut candidate = Zeroizing::new(vec![0_u8; UNLOCK_LEN]);
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), candidate.as_mut_slice());
-    match ownmesh_persist::create_once_with(&unlock_path, &candidate, restrict_secret_file)? {
+    #[cfg(windows)]
+    let created = create_unlock_once(&unlock_path, &candidate)?;
+    #[cfg(not(windows))]
+    let created =
+        ownmesh_persist::create_once_with(&unlock_path, &candidate, restrict_secret_file)?;
+    match created {
         ownmesh_persist::CreateOnce::Created => Ok(candidate),
         ownmesh_persist::CreateOnce::AlreadyExists => read_verified_unlock(&unlock_path)?
             .ok_or_else(|| {
@@ -299,36 +388,38 @@ pub(crate) fn resolve_file_fallback_passphrase(dir: &Path) -> IdentityResult<Zer
     }
 }
 
-/// Read `.unlock` only when it is a regular, owner-only file owned by this process' uid.
-///
-/// Unix sequence: `lstat` (reject symlinks / non-regular), open, `fstat` the handle and
-/// require the same dev+ino (no swap between check and open), owner == effective uid, and
-/// `mode & 0o077 == 0`. The bytes are read from the verified handle.
+/// Windows create-once for `.unlock`. `create_owner_only_file_new` stamps the protected
+/// owner-only DACL that [`read_verified_unlock`] demands (a plain temp would only inherit
+/// it and be rejected on the next read). The complete, synced temp is then hard-linked
+/// into place, so a racing reader never observes a partial key, and a lost race maps to
+/// `AlreadyExists` exactly like `ownmesh_persist::create_once_with`.
+#[cfg(windows)]
+fn create_unlock_once(path: &Path, data: &[u8]) -> IdentityResult<ownmesh_persist::CreateOnce> {
+    use rand::RngCore;
+    let tmp = path.with_file_name(format!(
+        "{UNLOCK_FILE_NAME}.tmp-{}-{:016x}",
+        std::process::id(),
+        rand::thread_rng().next_u64()
+    ));
+    ownmesh_ipc::create_owner_only_file_new(&tmp, data)
+        .map_err(|err| IdentityError::Keystore(format!("fallback unlock create: {err}")))?;
+    let published = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match published {
+        Ok(()) => Ok(ownmesh_persist::CreateOnce::Created),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(ownmesh_persist::CreateOnce::AlreadyExists)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Read `.unlock` only when it is a regular, owner-only file owned by this process' uid
+/// (see [`open_private_file`]; unlike `.oms`, loose permissions are rejected, not fixed).
 fn read_verified_unlock(path: &Path) -> IdentityResult<Option<Zeroizing<Vec<u8>>>> {
-    let link_meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    let Some(file) = open_private_file(path, false)? else {
+        return Ok(None);
     };
-    if !link_meta.file_type().is_file() {
-        return Err(unlock_rejected(path, "is not a regular file"));
-    }
-    let file = std::fs::File::open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.dev() != link_meta.dev() || meta.ino() != link_meta.ino() {
-            return Err(unlock_rejected(path, "changed while being opened"));
-        }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        if meta.uid() != effective_uid(parent)? {
-            return Err(unlock_rejected(path, "is not owned by the current user"));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(unlock_rejected(path, "is accessible by group or others"));
-        }
-    }
     let mut bytes = Zeroizing::new(Vec::with_capacity(UNLOCK_LEN));
     file.take(UNLOCK_LEN as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() != UNLOCK_LEN {
@@ -340,40 +431,6 @@ fn read_verified_unlock(path: &Path) -> IdentityResult<Option<Zeroizing<Vec<u8>>
         )));
     }
     Ok(Some(bytes))
-}
-
-fn unlock_rejected(path: &Path, why: &str) -> IdentityError {
-    IdentityError::Invalid(format!("fallback unlock data at {} {why}", path.display()))
-}
-
-/// Effective uid of this process without libc: read `/proc/self/status` on
-/// Linux (read-only), falling back to the owner of a freshly created probe file.
-#[cfg(unix)]
-fn effective_uid(dir: &Path) -> IdentityResult<u32> {
-    #[cfg(target_os = "linux")]
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                if let Some(euid) = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
-                    return Ok(euid);
-                }
-            }
-        }
-    }
-    use rand::RngCore;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let probe = dir.join(format!(".uid-probe-{:016x}", rand::thread_rng().next_u64()));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&probe)?;
-    let uid = file.metadata().map(|meta| meta.uid());
-    drop(file);
-    let removed = std::fs::remove_file(&probe);
-    let uid = uid?;
-    removed?;
-    Ok(uid)
 }
 
 #[cfg(test)]
