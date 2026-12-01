@@ -256,26 +256,14 @@ jobs:
           corepack prepare pnpm@9.15.0 --activate
       - name: pnpm install (frozen lockfile)
         run: pnpm install --frozen-lockfile
-      - name: Generate exact-SHA SBOMs (validated, no fallback)
+      - name: Generate CycloneDX SBOMs from locked dependencies
         run: |
           set -euo pipefail
-          rm -rf sbom
-          mkdir sbom
-          pnpm dlx @cyclonedx/cdxgen@11.0.1 -t rust --no-install-deps --fail-on-error --validate \
-            -o sbom/sbom-rust.cdx.json --spec-version 1.5 .
-          pnpm dlx @cyclonedx/cdxgen@11.0.1 -t pnpm --no-install-deps --fail-on-error --validate \
-            -o sbom/sbom-control-plane.cdx.json --spec-version 1.5 .
-          python3 - <<'PY'
-          import json
-          for path in ["sbom/sbom-rust.cdx.json", "sbom/sbom-control-plane.cdx.json"]:
-              with open(path, encoding="utf-8") as handle:
-                  data = json.load(handle)
-              assert data.get("bomFormat") == "CycloneDX", path
-              assert data.get("specVersion") == "1.5", path
-              assert isinstance(data.get("version"), int) and data["version"] > 0, path
-              components = data.get("components")
-              assert isinstance(components, list) and components, f"empty SBOM: {path}"
-          PY
+          python3 -m venv "$RUNNER_TEMP/sbom-venv"
+          "$RUNNER_TEMP/sbom-venv/bin/pip" install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3
+          "$RUNNER_TEMP/sbom-venv/bin/python" scripts/generate_sbom.py --output-dir sbom
+      - name: Validate CycloneDX SBOMs
+        run: python3 scripts/verify_sbom.py sbom/sbom-rust.cdx.json sbom/sbom-control-plane.cdx.json
       - name: Upload release SBOMs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -441,7 +429,7 @@ jobs:
           test -s dist/sbom-control-plane.cdx.json
           # Validate archive membership for each portable asset.
           python3 - <<'PY'
-          import json, tarfile, zipfile
+          import tarfile, zipfile
           from pathlib import Path
           required = {
               "ownmesh-windows-x64.zip": [f"{b}.exe" for b in
@@ -464,17 +452,9 @@ jobs:
                       names = {Path(m.name).name for m in tf.getmembers() if m.isfile()}
               missing = [m for m in members if m not in names]
               assert not missing, (asset, missing)
-          for path in ["dist/sbom-rust.cdx.json", "dist/sbom-control-plane.cdx.json"]:
-              with open(path, encoding="utf-8") as handle:
-                  data = json.load(handle)
-              components = data.get("components")
-              assert data.get("bomFormat") == "CycloneDX", path
-              assert data.get("specVersion") == "1.5", path
-              assert isinstance(data.get("version"), int) and data["version"] > 0, path
-              assert isinstance(components, list) and components, f"empty SBOM: {path}"
-              for component in components:
-                  assert component.get("type") and component.get("name"), (path, component)
           PY
+      - name: Validate downloaded SBOMs
+        run: python3 scripts/verify_sbom.py dist/sbom-rust.cdx.json dist/sbom-control-plane.cdx.json
       - name: Generate aggregate SHA256SUMS (all published assets)
         working-directory: dist
         run: |
@@ -522,6 +502,7 @@ jobs:
             dist/ownmesh-*.tar.gz
             dist/ownmesh-installer.*
             dist/ownmesh.rb
+            dist/minisign.pub
             dist/ownmesh-release-meta.json
             dist/ownmesh-release-evidence.json
             dist/sbom-*.cdx.json

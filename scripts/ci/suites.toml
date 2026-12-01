@@ -5,6 +5,14 @@
 # same entrypoint. Thin layer only: invokes Cargo/pnpm/Python directly with
 # argv lists (no shell string concatenation).
 
+[hygiene]
+description = "Source ratchet and CI script unit tests"
+commands = [
+  "python3 scripts/ci/anti_slop.py",
+  "python3 -m unittest discover -s scripts/ci/tests -p 'test_*.py'",
+]
+timeout_minutes = 5
+
 [rust-linux]
 description = "Linux-only full Rust correctness (fmt, clippy, test, bins check)"
 commands = [

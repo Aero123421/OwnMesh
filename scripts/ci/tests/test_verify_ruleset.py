@@ -55,11 +55,18 @@ class CollectContextsTests(unittest.TestCase):
         missing = vr.missing_contexts(vr.collect_required_contexts(details))
         self.assertEqual(missing, list(vr.REQUIRED_CONTEXTS))
 
-    def test_disabled_ruleset_does_not_count(self):
-        details = [main_ruleset(contexts=vr.REQUIRED_CONTEXTS,
-                                enforcement="disabled")]
-        missing = vr.missing_contexts(vr.collect_required_contexts(details))
-        self.assertEqual(missing, list(vr.REQUIRED_CONTEXTS))
+    def test_only_explicit_active_enforcement_counts(self):
+        for enforcement in ("disabled", "evaluate", None):
+            with self.subTest(enforcement=enforcement):
+                detail = main_ruleset(contexts=vr.REQUIRED_CONTEXTS, enforcement=enforcement)
+                if enforcement is None:
+                    del detail["enforcement"]
+                missing = vr.missing_contexts(vr.collect_required_contexts([detail]))
+                self.assertEqual(missing, list(vr.REQUIRED_CONTEXTS))
+
+    def test_empty_include_does_not_count(self):
+        details = [main_ruleset(contexts=vr.REQUIRED_CONTEXTS, include=())]
+        self.assertEqual(vr.collect_required_contexts(details), set())
 
     def test_non_branch_target_does_not_count(self):
         detail = main_ruleset(contexts=vr.REQUIRED_CONTEXTS)
@@ -80,14 +87,19 @@ class CollectContextsTests(unittest.TestCase):
             self.assertIn(needle, text, needle)
         self.assertNotIn("contexts documented", text)
 
-    def test_all_branches_include_covers_main(self):
+    def test_default_branch_include_covers_main(self):
         details = [main_ruleset(contexts=vr.REQUIRED_CONTEXTS,
-                                include=("~ALL",))]
+                                include=("~DEFAULT_BRANCH",))]
         self.assertEqual(vr.missing_contexts(vr.collect_required_contexts(details)), [])
 
+    def test_broad_include_does_not_count(self):
+        for include in ("~ALL", "refs/heads/*"):
+            with self.subTest(include=include):
+                details = [main_ruleset(contexts=vr.REQUIRED_CONTEXTS, include=(include,))]
+                self.assertEqual(vr.collect_required_contexts(details), set())
+
     def test_all_branches_exclude_removes_main(self):
-        detail = main_ruleset(contexts=vr.REQUIRED_CONTEXTS,
-                              include=("~ALL",))
+        detail = main_ruleset(contexts=vr.REQUIRED_CONTEXTS)
         detail["conditions"]["ref_name"]["exclude"] = ["~ALL"]
         missing = vr.missing_contexts(vr.collect_required_contexts([detail]))
         self.assertEqual(missing, list(vr.REQUIRED_CONTEXTS))

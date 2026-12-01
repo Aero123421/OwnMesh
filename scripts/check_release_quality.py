@@ -265,6 +265,10 @@ def main() -> int:
     # orchestration/permissions/OS and invokes via run.py (no direct duplication).
     suites = read("scripts/ci/suites.toml")
     run_py = read("scripts/ci/run.py")
+    require_text(plan_job, "run: python3 scripts/ci/run.py hygiene", "CI plan hygiene gate")
+    hygiene = suite_section(suites, "hygiene")
+    require_text(hygiene, "python3 scripts/ci/anti_slop.py", "hygiene source ratchet")
+    require_text(hygiene, "python3 -m unittest discover -s scripts/ci/tests", "hygiene script tests")
     # Linux is the sole full workspace test; Windows/macOS must not run it
     # (checked both in the runner invocation and in the canonical suite text).
     require_text(rust_linux_job, "scripts/ci/run.py rust-linux", "Linux via canonical runner")
@@ -344,6 +348,7 @@ def main() -> int:
     call_job = job_block(ci, "coderabbit-call")
     gate_job = job_block(ci, "coderabbit-gate")
     require_text(call_job, "CodeRabbit auto-call", "coderabbit-call job")
+    require_text(call_job, "github.event.action == 'ready_for_review'", "CodeRabbit undraft call")
     require_text(call_job, "stargazers_count", "coderabbit-call star check")
     require_text(call_job, "@coderabbitai review", "coderabbit-call posts review call")
     require_text(call_job, "full review", "coderabbit-call full review on review-ready")
@@ -353,6 +358,8 @@ def main() -> int:
     require("uses:" not in call_job, "coderabbit-call must use preinstalled gh only (SHA pins unchanged)")
     require("secrets: inherit" not in ci, "CI must not inherit every repository secret")
     require_text(gate_job, "fail-closed", "coderabbit-gate fail-closed")
+    require_text(gate_job, "needs: [plan, coderabbit-call]", "CodeRabbit gate follows the call")
+    require_text(gate_job, "if: always()", "CodeRabbit gate runs on skipped calls")
     require_text(gate_job, "@coderabbitai", "coderabbit-gate call trace check")
     require_text(gate_job, "coderabbitai", "coderabbit-gate review-author check")
     require_text(gate_job, "pull-requests: read", "coderabbit-gate read-only")
@@ -457,8 +464,12 @@ def main() -> int:
     sbom_job = job_block(release, "sbom-release")
     require_text(eligibility_job, "scripts/ci/release_eligibility.py", "eligibility proof")
     require_text(eligibility_job, "actions: read", "eligibility needs check-read")
-    require_text(sbom_job, "cdxgen@11.0.1", "exact-SHA SBOM generation")
-    require_text(sbom_job, "--fail-on-error --validate", "SBOM fail-fast validation")
+    for job in (sbom_job, job_block(security, "sbom-weekly")):
+        require_text(job, "pnpm install --frozen-lockfile", "SBOM locked npm installation")
+        require_text(job, "scripts/generate_sbom.py --output-dir sbom", "locked SBOM generation")
+        require_text(job,
+                     "run: python3 scripts/verify_sbom.py sbom/sbom-rust.cdx.json sbom/sbom-control-plane.cdx.json",
+                     "SBOM validation before upload")
     # Issue #326: the release SBOM upload must actually reach publish's dist/,
     # and eligibility evidence must never leak into the published asset set.
     sbom_uploads = artifact_step_selectors(sbom_job, "actions/upload-artifact")
@@ -501,8 +512,10 @@ def main() -> int:
     mutable_uses = find_mutable_action_pins(workflows)
     require(not mutable_uses, f"all external Actions must use immutable commit SHAs: {mutable_uses}")
     require("@master" not in workflows and "@main" not in workflows, "mutable action branches are forbidden")
-    require("pnpm dlx @cyclonedx/cdxgen@11.0.1" in workflows, "cdxgen must be version-pinned")
     require_text(security, "tool: cargo-audit@0.22.2", "cargo-audit version pin")
+    rust_audit_job = job_block(security, "rust-dependency-audit")
+    require_text(rust_audit_job, "cargo audit --deny unsound --deny yanked", "blocking Cargo audit warnings")
+    require_text(rust_audit_job, "run: cargo deny --locked check licenses bans sources", "blocking Cargo policy")
     require(not re.search(r"cargo install\s+[^\s]+(?:\s|$)(?!.*--version)", workflows),
             "cargo install tools must specify --version")
 
@@ -613,12 +626,7 @@ def main() -> int:
         require("security-events: write" not in job_block(security, job_id),
                 f"Security {job_id} must not receive security-events:write")
 
-    require_text(security, "Generate Rust workspace SBOM (validated, no fallback)", "Security SBOM")
-    require_text(security, "Generate control-plane SBOM via cdxgen (validated, no fallback)", "Security SBOM")
-    require(security.count("--fail-on-error --validate") == 2,
-            "both SBOM generators must use cdxgen fail-fast schema validation")
     require('"components": []' not in security, "Security must not emit an empty SBOM")
-    require_text(security, "assert isinstance(components, list) and components", "SBOM validation")
 
     cargo = read("Cargo.toml")
     version_match = re.search(r'^version = "([^"]+)"', cargo, re.MULTILINE)

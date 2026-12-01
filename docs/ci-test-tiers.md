@@ -41,8 +41,8 @@ They stay nightly/weekly/release-only (see job map below). Enforced by
 Manual `@coderabbitai` calls are no longer required (kept as a fallback):
 
 - `coderabbit-call` (CI job, `pull-requests: write` only) fires on PR
-  `opened` / `synchronize` / `labeled(review-ready)` only. It checks
-  stargazers via `gh api repos/Aero123421/OwnMesh --jq .stargazers_count`
+  `opened`, `synchronize`, `ready_for_review`, and `labeled(review-ready)` events.
+  It checks stargazers via `gh api repos/Aero123421/OwnMesh --jq .stargazers_count`
   (<10 stars has a manual-call restriction, so CI posts the call; >=10
   behaves identically) and posts `@coderabbitai review` (`full review` when
   `review-ready` is present). No token logging, no `secrets:inherit`, no new
@@ -50,10 +50,10 @@ Manual `@coderabbitai` calls are no longer required (kept as a fallback):
 - Bot-loop guard: the job never fires on `coderabbitai[bot]` actors/senders,
   and it skips re-posting when a call trace already exists in the PR body or
   comments (idempotent).
-- `coderabbit-gate` (CI job, read-only) is fail-closed: it passes when a
-  `@coderabbitai review` / `full review` call trace exists in the PR body or
-  comments, or when a CodeRabbit review (author `coderabbitai`) exists;
-  otherwise it fails. It is aggregated inside `CI / required` (no new
+- The read-only `coderabbit-gate` runs after `coderabbit-call`, including when
+  the call job is skipped. It requires a review call trace in the PR body
+  or comments, or a submitted review from `coderabbitai[bot]`.
+  `CI / required` includes the gate (no new
   required context; branch protection keeps exactly `CI / required` +
   `CI / security-required`).
 - Exemptions: non-PR events pass; `draft` PRs pass (not mergeable yet);
@@ -67,8 +67,8 @@ Manual `@coderabbitai` calls are no longer required (kept as a fallback):
 
 | Job | Runs when | What it proves |
 |---|---|---|
-| `plan` | always | fail-closed tier booleans + labels (`hotfix`/`do_not_merge`/`heavy_deferred`) + `ci-plan.json` |
-| `coderabbit-call` | PR opened/sync/labeled(review-ready) | auto-posts `@coderabbitai review` (star-limit bypass, idempotent) |
+| `plan` | always | source ratchet, CI script tests, and fail-closed tier booleans and labels in `ci-plan.json` |
+| `coderabbit-call` | PR opened, synchronized, marked ready, or labeled `review-ready` | auto-posts `@coderabbitai review` (star-limit bypass, idempotent) |
 | `rust-linux` | Rust changes | sole full correctness (fmt/clippy/test/bins) |
 | `rust-linux-stateful` | Rust changes | daemon/PTY phases, no test-binary rerun |
 | `typescript` | TS/schema changes | test/typecheck/lint/dry-run, typecheck once |
@@ -90,6 +90,7 @@ same entrypoint. Do not duplicate suite commands directly in YAML.
 
 | Suite | Invoked as | Source |
 |---|---|---|
+| `hygiene` | `python3 scripts/ci/run.py hygiene` | `suites.toml [hygiene]` |
 | `rust-linux` | `python3 scripts/ci/run.py rust-linux` | `suites.toml [rust-linux]` |
 | `rust-linux-stateful` | `python3 scripts/ci/run.py rust-linux-stateful` | `suites.toml [rust-linux-stateful]` |
 | `typescript` | `python3 scripts/ci/run.py typescript` | `suites.toml [typescript]` |

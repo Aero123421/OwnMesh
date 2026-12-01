@@ -34,10 +34,10 @@ This ADR locks the *method* so packaging work (checklist chapter 16) and securit
 ### 2. SBOM
 
 - Produce an SPDX 2.3 **or** CycloneDX 1.5 SBOM (JSON) per release train:
-  - **Rust workspace:** `cargo-cyclonedx` or `cargo-auditable` + CycloneDX export for binary crates that ship.
-  - **TypeScript control plane:** `pnpm` / `syft` / `@cyclonedx/pnpm` style generation for `packages/control-plane` deploy bundle.
+  - **Rust workspace:** Use locked Cargo metadata for crate versions and licenses, and `Cargo.lock` for registry archive checksums.
+  - **TypeScript control plane:** Use the installed `packages/control-plane` dependency graph, including build tools, for package versions and license declarations. Use `pnpm-lock.yaml` for registry archive checksums.
 - Attach SBOMs as release assets: `sbom-rust.cdx.json`, `sbom-control-plane.cdx.json` (names may gain version suffixes).
-- SBOM generation is a required release-job step; missing SBOM fails the release pipeline.
+- The release and weekly security workflows check both inventories for component versions, more than 80% license coverage, valid digest lengths, and absence of absolute runner paths.
 - License field on all first-party crates/packages remains **Apache-2.0**.
 
 ### 3. Provenance

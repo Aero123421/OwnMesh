@@ -20,6 +20,7 @@ on:
       - "Cargo.lock"
       - "pnpm-lock.yaml"
       - "Cargo.toml"
+      - "deny.toml"
       - "package.json"
       - "packages/*/package.json"
 
@@ -51,7 +52,7 @@ jobs:
       - name: cargo audit (blocking)
         run: |
           set -euo pipefail
-          cargo audit --json | tee cargo-audit.json
+          cargo audit --deny unsound --deny yanked --json | tee cargo-audit.json
       - name: Upload cargo-audit report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -60,6 +61,12 @@ jobs:
           path: cargo-audit.json
           if-no-files-found: ignore
           retention-days: 30
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        with:
+          tool: cargo-deny@0.22.2
+      - name: Check Rust dependency licenses, bans, and sources
+        run: cargo deny --locked check licenses bans sources
 
   js-dependency-audit:
     name: JS dependency audit (pnpm)
@@ -119,35 +126,14 @@ jobs:
           corepack prepare pnpm@9.15.0 --activate
       - name: pnpm install (frozen lockfile)
         run: pnpm install --frozen-lockfile
-      - name: Generate Rust workspace SBOM (validated, no fallback)
+      - name: Generate CycloneDX SBOMs from locked dependencies
         run: |
           set -euo pipefail
-          rm -rf sbom
-          mkdir sbom
-          pnpm dlx @cyclonedx/cdxgen@11.0.1 -t rust --no-install-deps --fail-on-error --validate \
-            -o sbom/sbom-rust.cdx.json --spec-version 1.5 .
-      - name: Generate control-plane SBOM via cdxgen (validated, no fallback)
-        run: |
-          set -euo pipefail
-          pnpm dlx @cyclonedx/cdxgen@11.0.1 -t pnpm --no-install-deps --fail-on-error --validate \
-            -o sbom/sbom-control-plane.cdx.json --spec-version 1.5 .
-      - name: Validate non-empty CycloneDX structure
-        run: |
-          set -euo pipefail
-          python3 <<'PY'
-          import json
-          for path in ["sbom/sbom-rust.cdx.json", "sbom/sbom-control-plane.cdx.json"]:
-              with open(path, encoding="utf-8") as handle:
-                  data = json.load(handle)
-              assert data.get("bomFormat") == "CycloneDX", path
-              assert data.get("specVersion") == "1.5", path
-              assert isinstance(data.get("version"), int) and data["version"] > 0, path
-              components = data.get("components")
-              assert isinstance(components, list) and components, f"empty SBOM: {path}"
-              for component in components:
-                  assert component.get("type") and component.get("name"), (path, component)
-              print(path, "validated components=", len(components))
-          PY
+          python3 -m venv "$RUNNER_TEMP/sbom-venv"
+          "$RUNNER_TEMP/sbom-venv/bin/pip" install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3
+          "$RUNNER_TEMP/sbom-venv/bin/python" scripts/generate_sbom.py --output-dir sbom
+      - name: Validate CycloneDX SBOMs
+        run: python3 scripts/verify_sbom.py sbom/sbom-rust.cdx.json sbom/sbom-control-plane.cdx.json
       - name: Upload SBOM artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

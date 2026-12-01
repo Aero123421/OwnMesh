@@ -7,6 +7,7 @@ each suite via `python3 scripts/ci/run.py <suite>`; CONTRIBUTING.md and local
 runs use the same entrypoint. Thin argv-list layer only.
 
 Usage:
+    python scripts/ci/run.py hygiene
     python scripts/ci/run.py rust-linux
     python scripts/ci/run.py rust-linux-stateful
     python scripts/ci/run.py typescript
@@ -108,7 +109,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     commands: list[str] = []
-    if args.suite == "rust-linux":
+    if args.suite == "hygiene":
+        commands = list(suites["hygiene"]["commands"])
+    elif args.suite == "rust-linux":
         commands = cmd_rust_linux(suites)
     elif args.suite == "rust-linux-stateful":
         commands = cmd_rust_linux_stateful(suites)

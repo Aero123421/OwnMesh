@@ -442,6 +442,14 @@ class CheckerMutationTests(unittest.TestCase):
             _must_fail("docs omit manifest authority")
 
     # --- security SBOM / permissions -------------------------------------
+    def test_mutation_sbom_validator_removed_fails(self) -> None:
+        def mutate(text: str) -> str:
+            return text.replace("run: python3 scripts/verify_sbom.py sbom/", "run: echo sbom/", 1)
+
+        for workflow in ("release.yml", "security.yml"):
+            with self.subTest(workflow=workflow), _Mutation(f".github/workflows/{workflow}", mutate):
+                _must_fail(f"{workflow} SBOM validator removed")
+
     def test_mutation_empty_sbom_fallback_fails(self) -> None:
         def mutate(text: str) -> str:
             # inject forbidden empty-components fallback marker

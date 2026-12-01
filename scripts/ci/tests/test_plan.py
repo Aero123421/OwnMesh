@@ -6,6 +6,7 @@ asserts that an adversarial or malformed input falls back to full.
 
 import sys
 import unittest
+from itertools import combinations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -72,6 +73,33 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(p["full"])
         self.assertFalse(p.get("docs_only", False))
         self.assertIn("reason", p)
+
+    def test_unknown_path_mixed_with_known_is_full_in_either_order(self):
+        known = "packages/control-plane/src/index.ts"
+        for unknown in ("justfile", ".gitleaks.toml", "foo/bar.unknown", "foo/protocol.unknown"):
+            with self.subTest(unknown=unknown):
+                mixed = plan.plan_from_files([known, unknown])
+                self.assertTrue(mixed["full"])
+                self.assertEqual(mixed, plan.plan_from_files([unknown, known]))
+
+    def test_adding_paths_preserves_required_gates(self):
+        paths = (
+            "README.md",
+            "packages/control-plane/src/index.ts",
+            "spec-bundle/schemas/mcp.json",
+            "installers/ownmesh-installer.sh",
+            "docs/release-keys/minisign.pub",
+            "scripts/ci/plan.py",
+            "justfile",
+        )
+        gates = set(plan.full_plan("test")) - {"schema_version", "docs_only", "reason"}
+        for size in range(1, len(paths)):
+            for subset in combinations(paths, size):
+                base = plan.plan_from_files(list(subset))
+                for extra in set(paths) - set(subset):
+                    with self.subTest(subset=subset, extra=extra):
+                        expanded = plan.plan_from_files([*subset, extra])
+                        self.assertTrue(all(expanded[gate] for gate in gates if base[gate]))
 
     def test_empty_file_list_is_full(self):
         p = plan.plan_from_files([])
@@ -231,14 +259,16 @@ class DiffRangeTests(unittest.TestCase):
 
         def fake(*args: str) -> str:
             seen.append(list(args))
-            return "crates/ownmesh-fs/src/lib.rs\n"
+            return "crates/ownmesh-fs/src/lib.rs\0unknown\npath\0"
 
         plan.sh = fake  # type: ignore[method-assign]
         try:
             files = plan.changed_files("base", "head", "push")
         finally:
             plan.sh = orig  # type: ignore[method-assign]
-        self.assertEqual(files, ["crates/ownmesh-fs/src/lib.rs"])
+        self.assertEqual(files, ["crates/ownmesh-fs/src/lib.rs", "unknown\npath"])
+        self.assertIn("--no-renames", seen[0])
+        self.assertIn("-z", seen[0])
         self.assertIn("base..head", seen[0])
         self.assertNotIn("base...head", seen[0])
 
@@ -248,7 +278,7 @@ class DiffRangeTests(unittest.TestCase):
 
         def fake(*args: str) -> str:
             seen.append(list(args))
-            return "crates/ownmesh-fs/src/lib.rs\n"
+            return "crates/ownmesh-fs/src/lib.rs\0"
 
         plan.sh = fake  # type: ignore[method-assign]
         try:
@@ -264,8 +294,9 @@ class SuitesTests(unittest.TestCase):
             import tomllib
         except ModuleNotFoundError:
             import tomli as tomllib  # type: ignore[no-redef]
-        suites = tomllib.load(open(Path(__file__).parents[1] / "suites.toml", "rb"))
-        for name in ("rust-linux", "rust-linux-stateful", "typescript",
+        with (Path(__file__).parents[1] / "suites.toml").open("rb") as handle:
+            suites = tomllib.load(handle)
+        for name in ("hygiene", "rust-linux", "rust-linux-stateful", "typescript",
                      "platform-windows", "platform-macos", "security-fast",
                      "security-boundary", "release-policy", "tui-i18n",
                      "scale-filesystem"):
@@ -280,7 +311,8 @@ class SuitesTests(unittest.TestCase):
     def test_ci_invokes_via_canonical_runner(self):
         ci = (Path(__file__).parents[3] / ".github/workflows/ci.yml").read_text(
             encoding="utf-8")
-        for needle in ("scripts/ci/run.py rust-linux",
+        for needle in ("scripts/ci/run.py hygiene",
+                       "scripts/ci/run.py rust-linux",
                        "scripts/ci/run.py typescript",
                        "scripts/ci/run.py platform-windows",
                        "scripts/ci/run.py release-policy",

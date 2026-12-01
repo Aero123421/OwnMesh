@@ -28,6 +28,7 @@ Label branching (4th argv, comma-separated PR labels):
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -115,7 +116,7 @@ MACOS_SENSITIVE = (
 )
 
 # TypeScript / schema ownership.
-TS_PREFIXES = ("packages/", "pnpm-lock.yaml", "pnpm-workspace.yaml")
+TS_PREFIXES = ("packages/",)
 SCHEMA_PREFIXES = ("spec-bundle/schemas/", "packages/ownmesh-schema/")
 
 # Release trust graph ownership (CODEOWNERS / review automation / PR contract
@@ -130,6 +131,8 @@ RELEASE_PREFIXES = (
     "scripts/tests/test_installers.py",
     "scripts/render_distribution.py",
     "scripts/generate_release_evidence.py",
+    "scripts/generate_sbom.py",
+    "scripts/verify_sbom.py",
     "installers/",
     "packaging/",
     "release/",
@@ -160,12 +163,11 @@ def with_label_metadata(plan: dict, labels: set[str]) -> dict:
 
 
 def sh(*args: str) -> str:
-    out = subprocess.run(
-        list(args), cwd=str(ROOT), capture_output=True, text=True, check=False
-    )
+    out = subprocess.run(list(args), cwd=ROOT, capture_output=True, check=False)
     if out.returncode != 0:
-        raise RuntimeError(f"command failed: {' '.join(args)}: {out.stderr[:500]}")
-    return out.stdout.strip()
+        error = out.stderr[:500].decode("utf-8", errors="replace")
+        raise RuntimeError(f"command failed: {' '.join(args)}: {error}")
+    return os.fsdecode(out.stdout)
 
 
 def diff_range(base: str, head: str, event: str) -> str:
@@ -183,9 +185,9 @@ def diff_range(base: str, head: str, event: str) -> str:
 
 def changed_files(base: str, head: str, event: str = "pull_request") -> list[str]:
     """Fail-closed diff listing. Any git failure raises -> caller falls back to full."""
-    out = sh("git", "diff", "--name-only", diff_range(base, head, event))
-    files = [line.strip() for line in out.splitlines() if line.strip()]
-    return files
+    # Report both sides of renames and preserve whitespace in path names.
+    out = sh("git", "diff", "--name-only", "--no-renames", "-z", diff_range(base, head, event))
+    return out.removesuffix("\0").split("\0") if out else []
 
 
 def plan_from_files(files: list[str] | None, labels: set[str] | None = None) -> dict:
@@ -207,6 +209,32 @@ def plan_from_files(files: list[str] | None, labels: set[str] | None = None) -> 
     return plan_for_file_set(files, labels)
 
 
+def path_gates(path: str) -> set[str]:
+    gates = {
+        gate
+        for gate, prefixes in (
+            ("rust", ("crates/",)),
+            ("rust_platform_windows", WINDOWS_SENSITIVE),
+            ("rust_platform_macos", MACOS_SENSITIVE),
+            ("typescript", TS_PREFIXES),
+            ("schemas", SCHEMA_PREFIXES),
+            ("security_boundary", SECURITY_PREFIXES),
+            ("release_policy", RELEASE_PREFIXES),
+            ("installers", INSTALLER_PREFIXES),
+            ("workflows", (".github/",)),
+        )
+        if path.startswith(prefixes)
+    }
+    # Protocol/catalog/fixture changes in owned paths reach both implementations.
+    if "schemas" in gates or path.startswith("spec-bundle/") or (
+        gates and any(hint in path for hint in ("protocol", "catalog", "fixture"))
+    ):
+        gates.update(("rust", "typescript"))
+    if "rust" in gates:
+        gates.update(("rust_platform_windows", "rust_platform_macos", "security_boundary"))
+    return gates
+
+
 def plan_for_file_set(files: list[str], labels: set[str] | None = None) -> dict:
     # Canonical review-ready branch (single aggregation point; see
     # plan_from_files note). Normalized for case/whitespace robustness.
@@ -214,107 +242,37 @@ def plan_for_file_set(files: list[str], labels: set[str] | None = None) -> dict:
     # review-ready forces full regardless of paths (heavier pre-merge signal).
     if LABEL_REVIEW_READY in labels:
         return with_label_metadata(full_plan("label review-ready (full)", labels), labels)
-    # Docs-only fast path: only markdown/docs/assets, no code/workflows.
-    # Release-governance files (.github/CODEOWNERS, PR template, review
-    # automation) are never docs-only even when they end in .md: they alter
-    # who gates releases and must set release_policy=true below.
-    def _is_docs_only_path(f: str) -> bool:
-        if f.startswith(RELEASE_PREFIXES):
-            return False
-        return (
-            f.endswith(".md")
-            or f.startswith("docs/")
-            or f.startswith("assets/")
-            or f == "NOTICE"
-        )
-
-    non_docs = [f for f in files if not _is_docs_only_path(f)]
-    if files and not non_docs:
-        return with_label_metadata({
-            "schema_version": SCHEMA_VERSION,
-            "full": False,
-            "docs_only": True,
-            "rust": False,
-            "rust_platform_windows": False,
-            "rust_platform_macos": False,
-            "typescript": False,
-            "schemas": False,
-            "security_boundary": False,
-            "release_policy": False,
-            "installers": False,
-            "workflows": False,
-            "reason": "docs-only",
-        }, labels)
-
-    def any_prefix(prefixes: tuple[str, ...]) -> bool:
-        return any(f.startswith(p) for f in files for p in prefixes)
-
-    def any_exact(names: set[str]) -> bool:
-        return any(f in names for f in files)
-
-    # Full triggers (fail-closed).
     if any(f.startswith(WORKFLOW_PREFIXES) for f in files):
         return with_label_metadata(full_plan("workflow/planner change", labels), labels)
-    if any_exact(ROOT_FULL_FILES):
+    if ROOT_FULL_FILES.intersection(files):
         return with_label_metadata(full_plan("root lock/toolchain/workspace change", labels), labels)
-    # Unknown/empty-path safety: git may emit quoted/renamed paths; any path
-    # we cannot classify keeps full via the fallthrough below. Explicitly
-    # empty file names are impossible here (filtered), so proceed.
-
-    has_rust = any(f.startswith("crates/") or f == "Cargo.toml" or f == "Cargo.lock" for f in files)
-    has_ts = any_prefix(TS_PREFIXES)
-    has_schema = any_prefix(SCHEMA_PREFIXES)
-    # Protocol/catalog/fixture changes require both implementations + schema.
-    protocol_like = any(
-        s in f
-        for f in files
-        for s in ("protocol", "catalog", "fixture", "spec-bundle/")
-    )
-    if protocol_like or has_schema:
-        has_rust = True
-        has_ts = True
-
-    has_windows = any(f.startswith(p) for f in files for p in WINDOWS_SENSITIVE) or has_rust
-    # Windows/macOS compat always runs `cargo check` on Rust changes (cheap
-    # compile evidence); focused native tests run only on sensitive paths.
-    # The plan keeps the bool coarse; the job itself narrows to affected crates.
-    has_macos = any(f.startswith(p) for f in files for p in MACOS_SENSITIVE) or has_rust
-    has_security = any(f.startswith(p) for f in files for p in SECURITY_PREFIXES)
-    has_release = any(f.startswith(p) for f in files for p in RELEASE_PREFIXES)
-    has_installers = any(f.startswith(p) for f in files for p in INSTALLER_PREFIXES)
-    has_workflows = any(f.startswith(".github/") for f in files)
-
-    # Conservative: any Rust change keeps security-fast required (it runs the
-    # affected boundary subset, not the full deep suite). Pure TS-only changes
-    # still run security-fast only if they touch a security prefix.
-    if has_rust:
-        has_security = True
-
-    # Fail-closed: any non-docs file outside every known tier forces full.
-    # Without this, a new top-level directory or renamed path would silently
-    # produce an empty plan and let the aggregators allow all skips.
-    known = (
-        has_rust or has_ts or has_schema or has_windows or has_macos
-        or has_security or has_release or has_installers or has_workflows
-        or protocol_like
-    )
-    if files and not known:
-        return with_label_metadata(full_plan("unknown path (fail-closed)", labels), labels)
-
+    selected: set[str] = set()
+    docs_only = True
+    for path in files:
+        gates = path_gates(path)
+        is_doc = "release_policy" not in gates and (
+            path.endswith(".md") or path.startswith(("docs/", "assets/")) or path == "NOTICE"
+        )
+        if not gates and not is_doc:
+            return with_label_metadata(full_plan("unknown path (fail-closed)", labels), labels)
+        docs_only = docs_only and is_doc
+        selected.update(gates)
+    if docs_only:
+        selected.clear()
     return with_label_metadata({
         "schema_version": SCHEMA_VERSION,
         "full": False,
-        "docs_only": False,
-        "rust": has_rust,
-        "rust_platform_windows": has_windows,
-        "rust_platform_macos": has_macos,
-        "typescript": has_ts,
-        "schemas": has_schema,
-        "security_boundary": has_security,
-        "release_policy": has_release,
-        "installers": has_installers,
-        "workflows": has_workflows,
-        "reason": "path-filtered",
+        "docs_only": docs_only,
+        "rust": "rust" in selected,
+        "rust_platform_windows": "rust_platform_windows" in selected,
+        "rust_platform_macos": "rust_platform_macos" in selected,
+        "typescript": "typescript" in selected,
+        "schemas": "schemas" in selected,
+        "security_boundary": "security_boundary" in selected,
+        "release_policy": "release_policy" in selected,
+        "installers": "installers" in selected,
+        "workflows": "workflows" in selected,
+        "reason": "docs-only" if docs_only else "path-filtered",
     }, labels)
 
 
