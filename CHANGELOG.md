@@ -1,5 +1,62 @@
 # Changelog
 
+## v2.0.2 — 2026-12-01
+
+Cross-OS user-service lifecycle, remote CLI MCP v2 alignment, daemon state
+atomicity, and multi-OS CI/E2E hardening release on the v2.0 line. The shipped
+contract is `release/SUPPORTED_SURFACES.json`; release evidence keeps
+`completeness_claim: false`. See `docs/RELEASE_NOTES_v2.0.2.md`.
+
+- **macOS & Windows User-Service Lifecycle Fixes (#427, #429)**:
+  - Fixed macOS `LaunchAgent` install/start/restart/stop/uninstall lifecycle:
+    automatic `gui/<uid>` → `user/<uid>` fallback on headless sessions,
+    `launchctl bootstrap` race recovery when already loaded, automatic runtime
+    directory creation before path canonicalization, and full TUI stderr
+    diagnostics when `Agentを修復` / setup service steps fail.
+  - Fixed Windows Scheduled Task `ownmesh service install` post-install
+    verification by stripping Windows `\\?\` verbatim canonical prefixes before
+    rendering Task XML and applying Task Scheduler 2.0 XSD defaults (such as
+    omitted `<RunLevel>LeastPrivilege</RunLevel>` and `<Enabled>true</Enabled>`)
+    in `windows_task_identity` with field-level drift diagnostics.
+  - Hardened Windows `service uninstall` to run `schtasks /End` before
+    `/Delete /F` and verify IPC is offline before removing `user-service.json`,
+    made Windows `stop()` locale-independent, and fixed Linux `probe_linux` /
+    `descriptor_state` handling of disabled units and unreachable user buses.
+- **Remote CLI × MCP v2 Alignment, Daemon Atomicity & Cross-OS Safety (#428, #429)**:
+  - Migrated all remote CLI commands (`exec`, `session`, `transfer`, `cp`,
+    `grants`, `lockdown`, `policy`, `approval`) to the compact MCP v2 tool
+    surface (`ownmesh_exec`, `ownmesh_session_control`, `ownmesh_copy`,
+    `ownmesh_artifact`, `ownmesh_ops_read`, `ownmesh_admin`) with strict
+    `<untrusted-device-output>` unwrapping (`mcp_v2_codec`) and exact numeric
+    error-code fidelity.
+  - Fixed `ownmeshd` workspace mutation rollback when `persist_workspaces()`
+    fails, enforced persisted `wiped.flag` exit `78` before corrupt-config
+    loading, and withheld `/wipe-ack` if `wiped.flag` fails to persist.
+  - Added `SERVICE_STEP_TIMEOUT` (60s) and concrete stderr summarization in
+    `ownmesh-tui` service steps.
+  - Passed explicit or non-root `SUDO_UID`/`SUDO_GID` `--daemon-uid`/`--daemon-gid`
+    and `--json` envelopes in `ownmesh privileged`, used sequence-numbered
+    `<name>.old.<pid>.<seq>` parked update images with strict numeric cleanup in
+    `ownmesh-update`, and switched Windows IPC path normalization to Unicode
+    case-insensitive `.to_lowercase()`.
+- **CI Precision, Live 3-OS Lifecycle/E2E Coverage & Speedups (#427, #429, #431, #432)**:
+  - Added live macOS `LaunchAgent` + `ownmeshd` IPC CI (`test_macos_service_lifecycle.py`)
+    and live Windows Scheduled Task + `ownmeshd.exe` Named Pipe CI
+    (`test_windows_service_lifecycle.py`).
+  - Added PR fast real-binary × local `workerd` loopback smoke
+    (`test_pr_workerd_smoke.py`), nightly Windows/macOS native crate suites
+    (`nightly-native.yml`), and nightly/RC multi-process containment E2E
+    (`test_e2_containment_loopback.py`: break-glass global lockdown + remote wipe
+    exit `78`).
+  - Wired `test_client_compatibility`, `test_integration_bundles`, and
+    `test_probe_classification` into `release-policy`, added `tsconfig.e2e.json`
+    typecheck for `workerd-core.ts`, enforced `OWNMESH_REQUIRE_LINUX_SANDBOX=1`
+    and `--test-threads=1` on `ownmeshd`, split `build-linux-x64` in `release.yml`
+    to parallelize RC E2E with cross-OS builds, adopted pinned `cargo-nextest`
+    with doctest parity, folded `tui-i18n` and deduplicated `security-boundary`,
+    enforced `suites.toml` timeouts in `run.py`, and refreshed `README.md` /
+    `README.ja.md` (#426).
+
 ## v2.0.1 — 2026-12-01
 
 Security, durability, cross-OS, MCP interoperability, and release-integrity hotfix
