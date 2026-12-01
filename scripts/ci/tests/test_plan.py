@@ -72,6 +72,31 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(win_inst["rust_platform_windows"])
         win_svc = plan.plan_from_files(["scripts/tests/test_windows_service_lifecycle.py"])
         self.assertTrue(win_svc["rust_platform_windows"])
+        # Cross-layer CLI/daemon/control-plane/schema edits trigger PR workerd-smoke.
+        for path in (
+            "crates/ownmeshd/src/daemon.rs",
+            "packages/control-plane/src/mcp.ts",
+            "crates/ownmesh/src/commands/exec.rs",
+            "scripts/tests/fixtures/workerd-core.ts",
+            "scripts/tests/test_pr_workerd_smoke.py",
+        ):
+            with self.subTest(workerd_smoke=path):
+                self.assertTrue(plan.plan_from_files([path])["workerd_smoke"])
+        # E2E workerd-core.ts fixture triggers TypeScript typecheck too.
+        self.assertTrue(plan.plan_from_files(["scripts/tests/fixtures/workerd-core.ts"])["typescript"])
+        # Wired Python regression suites and integration bundles route to release-policy.
+        for path in (
+            "integrations/chatgpt/README.md",
+            "docs/client-compatibility.md",
+            "scripts/probe_machine_endpoints.py",
+            "scripts/tests/test_client_compatibility.py",
+            "scripts/tests/test_integration_bundles.py",
+            "scripts/tests/test_probe_classification.py",
+        ):
+            with self.subTest(release_policy=path):
+                p_rel = plan.plan_from_files([path])
+                self.assertTrue(p_rel["release_policy"])
+                self.assertFalse(p_rel["docs_only"])
 
     def test_schema_change_enables_both_implementations(self):
         p = plan.plan_from_files(["spec-bundle/schemas/mcp.json"])

@@ -56,6 +56,7 @@ jobs:
       security_boundary: ${{ steps.plan.outputs.security_boundary }}
       release_policy: ${{ steps.plan.outputs.release_policy }}
       installers: ${{ steps.plan.outputs.installers }}
+      workerd_smoke: ${{ steps.plan.outputs.workerd_smoke }}
       workflows: ${{ steps.plan.outputs.workflows }}
       hotfix: ${{ steps.plan.outputs.hotfix }}
       do_not_merge: ${{ steps.plan.outputs.do_not_merge }}
@@ -94,7 +95,7 @@ jobs:
           fi
           PLAN_JSON=$(python3 scripts/ci/plan.py "$EVENT" "$BASE" "$HEAD" "$LABELS")
           echo "$PLAN_JSON" | python3 -c "import json,sys; print(json.dumps(json.load(sys.stdin), indent=2))"
-          for key in full docs_only rust rust_platform_windows rust_platform_macos typescript schemas security_boundary release_policy installers workflows hotfix do_not_merge heavy_deferred; do
+          for key in full docs_only rust rust_platform_windows rust_platform_macos typescript schemas security_boundary release_policy installers workerd_smoke workflows hotfix do_not_merge heavy_deferred; do
             val=$(echo "$PLAN_JSON" | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('$key', False)).lower())")
             # GitHub outputs require true/false lowercase.
             if [ "$val" = "True" ]; then val="true"; fi
@@ -138,6 +139,8 @@ jobs:
       # Suite commands are single-sourced from scripts/ci/suites.toml via the
       # canonical runner (no direct cargo duplication here).
       - name: Rust correctness via canonical runner
+        env:
+          OWNMESH_REQUIRE_LINUX_SANDBOX: "1"
         run: python3 scripts/ci/run.py rust-linux
 
       - name: Daemon/PTY stateful via canonical runner
@@ -340,6 +343,39 @@ jobs:
       - name: Release policy via canonical runner (once each)
         run: python3 scripts/ci/run.py release-policy
 
+  workerd-smoke:
+    name: PR workerd loopback smoke
+    needs: [plan]
+    if: needs.plan.outputs.workerd_smoke == 'true' || needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.92 toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.92.0"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+
+      - name: Enable corepack (pnpm 9.15.0)
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.0 --activate
+
+      - name: pnpm install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: PR real-binary × local workerd smoke via canonical runner
+        run: python3 scripts/ci/run.py workerd-smoke
+
   tui-i18n:
     name: TUI i18n completeness
     needs: [plan]
@@ -511,7 +547,7 @@ jobs:
 
   required:
     name: CI / required
-    needs: [plan, rust-linux, typescript, platform-windows, platform-macos, release-policy, tui-i18n, coderabbit-gate]
+    needs: [plan, rust-linux, typescript, platform-windows, platform-macos, release-policy, workerd-smoke, tui-i18n, coderabbit-gate]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -556,6 +592,7 @@ jobs:
           need("platform-windows", "rust_platform_windows")
           need("platform-macos", "rust_platform_macos")
           need("release-policy", "release_policy")
+          need("workerd-smoke", "workerd_smoke")
           need("tui-i18n", "rust")
           print("required: all needed jobs succeeded; unneeded skips allowed")
           PY

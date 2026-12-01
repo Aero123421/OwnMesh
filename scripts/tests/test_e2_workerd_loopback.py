@@ -658,8 +658,9 @@ def main() -> int:
         )
         artifact_dir_raw = os.environ.get("OWNMESH_E2E_ARTIFACT_DIR")
         artifact_dir = Path(artifact_dir_raw).resolve() if artifact_dir_raw else None
-        if artifact_dir and not (artifact_dir / "ownmeshd").is_file():
-            raise RuntimeError(f"release artifact directory lacks ownmeshd: {artifact_dir}")
+        daemon_name = "ownmeshd.exe" if os.name == "nt" else "ownmeshd"
+        if artifact_dir and not (artifact_dir / daemon_name).is_file():
+            raise RuntimeError(f"release artifact directory lacks {daemon_name}: {artifact_dir}")
         path_parts: list[str] = []
         if artifact_dir:
             path_parts.append(str(artifact_dir))
@@ -794,7 +795,7 @@ def main() -> int:
 
             check_v2_discovery(issuer, access_token, access_token_other)
 
-            binary = artifact_dir / "ownmeshd" if artifact_dir else ROOT / "target" / "debug" / ("ownmeshd.exe" if os.name == "nt" else "ownmeshd")
+            binary = artifact_dir / daemon_name if artifact_dir else ROOT / "target" / "debug" / daemon_name
             daemon_process = start_daemon(binary, base_env, log_path)
             state0 = wait_for_ready(daemon_process, log_path)
 

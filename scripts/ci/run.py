@@ -91,6 +91,10 @@ def cmd_tui_i18n(suites: dict) -> list[str]:
     return list(suites["tui-i18n"]["commands"])
 
 
+def cmd_workerd_smoke(suites: dict) -> list[str]:
+    return list(suites["workerd-smoke"]["commands"])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OwnMesh canonical CI runner")
     parser.add_argument("--list", action="store_true", help="list known suites")
@@ -146,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
         commands = cmd_security_boundary(suites)
     elif args.suite == "tui-i18n":
         commands = cmd_tui_i18n(suites)
+    elif args.suite == "workerd-smoke":
+        commands = cmd_workerd_smoke(suites)
     elif args.suite == "scale":
         if args.scale_suite == "filesystem":
             commands = list(suites["scale-filesystem"]["commands"])

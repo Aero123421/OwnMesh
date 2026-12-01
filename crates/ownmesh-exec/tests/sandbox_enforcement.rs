@@ -234,15 +234,35 @@ mod live {
         assert_eq!(probes["udp_socket"], "ok");
     }
 
+    fn require_linux_sandbox() -> bool {
+        std::env::var("OWNMESH_REQUIRE_LINUX_SANDBOX").is_ok_and(|value| value == "1")
+    }
+
+    fn assert_enforcement_or_fail_closed(
+        capabilities: &ownmesh_exec::sandbox::SandboxCapabilities,
+        result: &Result<RunResult, ownmesh_exec::ExecError>,
+    ) -> bool {
+        if capabilities.can_enforce() {
+            return true;
+        }
+        assert!(
+            !require_linux_sandbox(),
+            "OWNMESH_REQUIRE_LINUX_SANDBOX=1 but host sandbox cannot enforce: {capabilities:?}"
+        );
+        let error = result
+            .as_ref()
+            .expect_err("unenforceable sandbox must fail closed");
+        assert!(error.to_string().contains("sandbox required"), "{error}");
+        false
+    }
+
     #[tokio::test]
     async fn landlock_and_seccomp_confine_an_ordinary_launch() {
         let fixture = fixture();
         let capabilities = probe_host_sandbox();
         let req = request(&fixture, &fixture.helper, Some(profile(&fixture, true)));
         let result = run_command(&req, None).await;
-        if !capabilities.can_enforce() {
-            let error = result.expect_err("unenforceable sandbox must fail closed");
-            assert!(error.to_string().contains("sandbox required"), "{error}");
+        if !assert_enforcement_or_fail_closed(&capabilities, &result) {
             return;
         }
         assert_confined(&probes(&result.unwrap()), true);
@@ -255,8 +275,7 @@ mod live {
         let capabilities = probe_host_sandbox();
         let req = request(&fixture, &fixture.helper, Some(profile(&fixture, false)));
         let result = run_command(&req, None).await;
-        if !capabilities.can_enforce() {
-            assert!(result.is_err(), "unenforceable sandbox must fail closed");
+        if !assert_enforcement_or_fail_closed(&capabilities, &result) {
             return;
         }
         // ws_write == EACCES, ws_read/tmp_write == ok (asserted inside).
@@ -279,8 +298,7 @@ mod live {
             Some(SandboxProfile::workspace(&fixture.workspace)),
         );
         let result = run_prepared_command_cancellable(&req, prepared, None, None).await;
-        if !capabilities.can_enforce() {
-            assert!(result.is_err(), "unenforceable sandbox must fail closed");
+        if !assert_enforcement_or_fail_closed(&capabilities, &result) {
             return;
         }
         assert_confined(&probes(&result.unwrap()), false);

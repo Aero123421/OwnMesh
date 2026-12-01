@@ -87,8 +87,44 @@ impl SessionPaths {
 /// Open the preferred secret store (OS keychain with encrypted file fallback).
 pub fn open_secret_store(paths: &OwnMeshPaths) -> Result<PreferredSecretStore> {
     paths.ensure_layout()?;
-    PreferredSecretStore::open(DEFAULT_KEYCHAIN_SERVICE, paths.keystore_dir())
+    let service = resolve_keychain_service(paths);
+    PreferredSecretStore::open(service, paths.keystore_dir())
         .map_err(|err| anyhow!("open secret store: {err}"))
+}
+
+fn resolve_keychain_service(paths: &OwnMeshPaths) -> String {
+    #[cfg(debug_assertions)]
+    {
+        let loopback_active = ownmesh_config::load_config(paths)
+            .ok()
+            .and_then(|cfg| {
+                cfg.active_instance
+                    .as_deref()
+                    .and_then(|id| cfg.instances.iter().find(|instance| instance.id == id))
+                    .and_then(|instance| url::Url::parse(&instance.base_url).ok())
+            })
+            .is_some_and(|url| {
+                matches!(
+                    url.host_str().unwrap_or("").to_ascii_lowercase().as_str(),
+                    "127.0.0.1" | "localhost" | "::1" | "[::1]"
+                )
+            });
+        if loopback_active {
+            if let Ok(service) = std::env::var("OWNMESH_LOOPBACK_TEST_KEYCHAIN_SERVICE") {
+                if service.starts_with("dev.ownmesh.loopback-test.")
+                    && service.len() <= 128
+                    && service
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ".-_".contains(ch))
+                {
+                    return service;
+                }
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = paths;
+    DEFAULT_KEYCHAIN_SERVICE.to_owned()
 }
 
 /// Validate a control-plane issuer / base URL.

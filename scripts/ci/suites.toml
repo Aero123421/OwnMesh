@@ -6,9 +6,10 @@
 # argv lists (no shell string concatenation).
 
 [hygiene]
-description = "Source ratchet and CI script unit tests"
+description = "Source ratchet, release-quality invariants, and CI script unit tests"
 commands = [
   "python3 scripts/ci/anti_slop.py",
+  "python3 scripts/check_release_quality.py",
   "python3 -m unittest discover -s scripts/ci/tests -p 'test_*.py'",
 ]
 timeout_minutes = 5
@@ -26,12 +27,12 @@ timeout_minutes = 15
 [rust-linux-stateful]
 description = "Linux-only daemon/PTY stateful phases (same runner, no test-binary rerun)"
 commands = [
-  "cargo test -p ownmeshd --bin ownmeshd --locked",
-  "cargo test -p ownmeshd --test adversarial_security --locked -- --skip runtime::",
-  "cargo test -p ownmeshd --test lease_expiry --locked -- --skip runtime::",
-  "cargo test -p ownmeshd --test persist_rollback --locked -- --skip runtime::",
-  "cargo test -p ownmeshd --test broker_capability_forgery --locked",
-  "cargo test -p ownmeshd --test platform_endpoint_security --locked",
+  "cargo test -p ownmeshd --bin ownmeshd --locked -- --test-threads=1",
+  "cargo test -p ownmeshd --test adversarial_security --locked -- --skip runtime:: --test-threads=1",
+  "cargo test -p ownmeshd --test lease_expiry --locked -- --skip runtime:: --test-threads=1",
+  "cargo test -p ownmeshd --test persist_rollback --locked -- --skip runtime:: --test-threads=1",
+  "cargo test -p ownmeshd --test broker_capability_forgery --locked -- --test-threads=1",
+  "cargo test -p ownmeshd --test platform_endpoint_security --locked -- --test-threads=1",
   "cargo test -p ownmesh-session-host --all-targets --locked -- --test-threads=1",
 ]
 timeout_minutes = 20
@@ -42,6 +43,7 @@ commands = [
   "pnpm install --frozen-lockfile",
   "pnpm -r test",
   "pnpm -r typecheck",
+  "pnpm --dir packages/control-plane exec tsc -p tsconfig.e2e.json --noEmit",
   "pnpm -r lint",
   "pnpm --dir packages/control-plane exec wrangler deploy --dry-run",
 ]
@@ -105,6 +107,13 @@ commands = [
   "cargo run --locked -p ownmesh-tui -- --check-i18n",
 ]
 timeout_minutes = 10
+
+[workerd-smoke]
+description = "PR fast real-binary ownmesh + ownmeshd + local workerd loopback smoke"
+commands = [
+  "python3 scripts/tests/test_pr_workerd_smoke.py",
+]
+timeout_minutes = 15
 
 [scale-filesystem]
 description = "Production-scale filesystem boundaries (nightly/weekly/manual only)"
