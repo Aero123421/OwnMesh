@@ -59,6 +59,7 @@ where
             let program = command.first().cloned();
             let args = command.get(1..).unwrap_or_default();
             let mut payload = json!({
+                "action": "open",
                 "device_id": device,
                 "title": "cli",
                 "program": program,
@@ -72,7 +73,7 @@ where
                     .remove("program");
             }
             let value = call_remote(
-                "ownmesh_session_open",
+                "ownmesh_session_control",
                 device,
                 payload,
                 Duration::from_secs(60),
@@ -89,7 +90,7 @@ where
                                 "code": "OWNMESH_E_APPROVAL_REQUIRED",
                                 "message": "the session is queued and needs an approval decision",
                             },
-                            "tool": "ownmesh_session_open",
+                            "tool": "ownmesh_session_control",
                             "result": value,
                         })
                     );
@@ -114,7 +115,7 @@ where
                     json!({
                         "schema_version": 1,
                         "ok": true,
-                        "tool": "ownmesh_session_open",
+                        "tool": "ownmesh_session_control",
                         "result": value,
                     })
                 );
@@ -285,7 +286,8 @@ mod tests {
             },
             |tool, device, payload, _| {
                 remote_attempted.set(true);
-                assert_eq!(tool, "ownmesh_session_open");
+                assert_eq!(tool, "ownmesh_session_control");
+                assert_eq!(payload["action"], "open");
                 assert_eq!(device, "dev_remote");
                 assert_eq!(payload["idempotency_key"], "session-1");
                 assert_eq!(payload["program"], "echo");

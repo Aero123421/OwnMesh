@@ -47,20 +47,14 @@ fn dispatch_approval_with(
             if *grant {
                 payload["grant_seconds"] = json!(grant_seconds.unwrap_or(3_600));
             }
-            run_admin_operation(
-                cli,
-                "ownmesh_request_approval",
-                payload,
-                "approval applied",
-                false,
-            )
+            run_admin_operation(cli, "request_approval", payload, "approval applied", false)
         }
         ApprovalCmd::Deny {
             id,
             idempotency_key,
         } => run_admin_operation(
             cli,
-            "ownmesh_request_approval",
+            "request_approval",
             json!({
                 "approval_id": id,
                 "requested_decision": "deny",

@@ -59,9 +59,20 @@ where
             validate_remote_text("command argument", value, MAX_REMOTE_TEXT_BYTES)
                 .map_err(|message| emit_validation_code(cli, &message))?;
         }
+        if let Some(workspace) = &args.workspace {
+            validate_remote_text("workspace", workspace, 256)
+                .map_err(|message| emit_validation_code(cli, &message))?;
+        }
         if let Some(cwd) = &args.cwd {
             validate_remote_text("cwd", cwd, MAX_REMOTE_TEXT_BYTES)
                 .map_err(|message| emit_validation_code(cli, &message))?;
+        }
+
+        if args.elevated {
+            return emit_validation(
+                cli,
+                "remote --elevated is not supported on the public v2 /mcp surface",
+            );
         }
 
         let (tool, mut payload) = if args.raw_shell {
@@ -72,31 +83,38 @@ where
                 );
             }
             (
-                "ownmesh_command_shell",
+                "ownmesh_exec",
                 json!({
+                    "action": "shell",
                     "device_id": device,
                     "command": args.command[0],
                     "cwd": args.cwd,
                     "idempotency_key": idempotency_key,
                     "timeout_ms": args.effective_timeout_ms(),
-                    "async": false,
                 }),
             )
         } else {
             (
-                "ownmesh_command_run",
+                "ownmesh_exec",
                 json!({
+                    "action": "run",
                     "device_id": device,
                     "program": args.command[0],
                     "args": &args.command[1..],
                     "cwd": args.cwd,
                     "idempotency_key": idempotency_key,
                     "timeout_ms": args.effective_timeout_ms(),
-                    "elevated": args.elevated,
-                    "async": false,
                 }),
             )
         };
+        if let Some(workspace_id) =
+            resolve_remote_workspace_id(args.workspace.as_deref(), args.cwd.as_deref())
+        {
+            payload.as_object_mut().expect("payload object").insert(
+                "workspace_id".into(),
+                Value::String(workspace_id.to_owned()),
+            );
+        }
         if args.cwd.is_none() {
             payload
                 .as_object_mut()
@@ -328,6 +346,30 @@ pub(super) fn emit_mcp_error(cli: &Cli, error: &McpClientError) -> ExitCode {
     error.code.exit_code()
 }
 
+fn is_absolute_remote_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    trimmed.starts_with('/')
+        || trimmed.starts_with(r"\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+fn resolve_remote_workspace_id<'a>(
+    explicit: Option<&'a str>,
+    cwd: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(workspace) = explicit {
+        return Some(workspace);
+    }
+    if cwd.is_some_and(is_absolute_remote_path) {
+        return None;
+    }
+    Some("ws_default")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +406,11 @@ mod tests {
             },
             |tool, device, payload, _| {
                 remote_attempted.set(true);
-                assert_eq!(tool, "ownmesh_command_run");
+                assert_eq!(tool, "ownmesh_exec");
+                assert_eq!(payload["action"], "run");
+                assert_eq!(payload["workspace_id"], "ws_default");
+                assert!(payload.get("async").is_none());
+                assert!(payload.get("elevated").is_none());
                 assert_eq!(device, "dev_remote");
                 assert_eq!(payload["program"], "echo");
                 assert_eq!(payload["idempotency_key"], "exec-1");
@@ -388,6 +434,7 @@ mod tests {
         };
         let args = ExecArgs {
             device: None,
+            workspace: None,
             cwd: None,
             idempotency_key: None,
             raw_shell: false,
@@ -431,5 +478,27 @@ mod tests {
         );
         assert_eq!(result, Err(ExitCode::UsageConfig));
         assert!(!remote_attempted.get());
+    }
+
+    #[test]
+    fn remote_workspace_resolution_matches_v2_path_contract() {
+        assert_eq!(resolve_remote_workspace_id(None, None), Some("ws_default"));
+        assert_eq!(
+            resolve_remote_workspace_id(None, Some("subdir/app")),
+            Some("ws_default")
+        );
+        assert_eq!(resolve_remote_workspace_id(None, Some("/tmp/work")), None);
+        assert_eq!(
+            resolve_remote_workspace_id(None, Some(r"C:\work\repo")),
+            None
+        );
+        assert_eq!(
+            resolve_remote_workspace_id(Some("ws_custom"), Some("/tmp/work")),
+            Some("ws_custom")
+        );
+        assert_eq!(
+            resolve_remote_workspace_id(Some("ws_custom"), None),
+            Some("ws_custom")
+        );
     }
 }

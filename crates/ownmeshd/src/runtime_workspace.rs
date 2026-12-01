@@ -393,6 +393,7 @@ impl DaemonRuntime {
             .clone()
             .unwrap_or_else(|| self.workspaces[idx].root.clone());
         self.gate_workspace_mutation("workspace.update", &gated_root, client)?;
+        let previous = self.workspaces.clone();
         if let Some(root) = new_root {
             if self.workspaces[idx].root != root {
                 self.workspaces[idx].root = root;
@@ -403,7 +404,10 @@ impl DaemonRuntime {
             let label = label.trim().to_owned();
             self.workspaces[idx].label = if label.is_empty() { None } else { Some(label) };
         }
-        self.persist_workspaces()?;
+        if let Err(err) = self.persist_workspaces() {
+            self.workspaces = previous;
+            return Err(err);
+        }
         // #146: a root change regenerates the generation — publish it.
         self.notify_workspace_registry_changed();
         let stored = self.workspaces[idx].clone();
@@ -455,8 +459,12 @@ impl DaemonRuntime {
                 message: format!("unknown workspace_id: {id}"),
             })?;
         self.gate_workspace_mutation("workspace.remove", &root, client)?;
+        let previous = self.workspaces.clone();
         self.workspaces.retain(|w| w.id != id);
-        self.persist_workspaces()?;
+        if let Err(err) = self.persist_workspaces() {
+            self.workspaces = previous;
+            return Err(err);
+        }
         // #146: removal must deactivate the workspace on the control plane.
         self.notify_workspace_registry_changed();
         self.append_audit(

@@ -214,6 +214,7 @@ async fn plan(
     expected_sha256: Option<&str>,
 ) -> Result<Planned, CliError> {
     let mut args = json!({
+        "action": "plan",
         "source_device_id": source.device,
         "destination_device_id": destination.device,
         "source_workspace_id": source.workspace,
@@ -227,7 +228,7 @@ async fn plan(
         args["overwrite_expected_sha256"] = json!(hash);
     }
     let planned = client
-        .call_tool_value(json!(1), "ownmesh_transfer_plan", args)
+        .call_tool_value(json!(1), "ownmesh_copy", args)
         .await
         .map_err(client_error)?;
     let id = transfer_id(&planned).ok_or_else(|| {
@@ -256,8 +257,8 @@ async fn drive(
         let sent = client
             .call_tool_value(
                 json!(2),
-                "ownmesh_transfer_send",
-                json!({ "transfer_id": planned.id, "idempotency_key": planned.send_key }),
+                "ownmesh_copy",
+                json!({ "action": "send", "transfer_id": planned.id, "idempotency_key": planned.send_key }),
             )
             .await
             .map_err(client_error)?;
@@ -407,7 +408,11 @@ pub fn run_transfers(cli: &Cli, args: &TransfersArgs) -> Result<(), ExitCode> {
             match &args.command {
                 None | Some(TransfersCmd::Ls) => {
                     let value = client
-                        .call_tool_value(json!(1), "ownmesh_transfer_list", json!({ "limit": 50 }))
+                        .call_tool_value(
+                            json!(1),
+                            "ownmesh_artifact",
+                            json!({ "action": "list", "limit": 50 }),
+                        )
                         .await
                         .map_err(client_error)?;
                     Ok(render_list(value))
@@ -419,8 +424,8 @@ pub fn run_transfers(cli: &Cli, args: &TransfersArgs) -> Result<(), ExitCode> {
                     let value = client
                         .call_tool_value(
                             json!(1),
-                            "ownmesh_transfer_cancel",
-                            json!({ "transfer_id": id, "idempotency_key": idempotency_key("cancel") }),
+                            "ownmesh_copy",
+                            json!({ "action": "cancel", "transfer_id": id, "idempotency_key": idempotency_key("cancel") }),
                         )
                         .await
                         .map_err(client_error)?;

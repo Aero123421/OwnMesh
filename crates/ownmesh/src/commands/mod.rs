@@ -17,6 +17,7 @@ pub(crate) mod login;
 mod logs_cmd;
 mod mcp;
 mod mcp_client;
+mod mcp_v2_codec;
 mod notify_cmd;
 mod notify_webhook;
 mod passkey_cmd;

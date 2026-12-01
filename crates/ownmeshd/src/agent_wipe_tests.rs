@@ -292,3 +292,28 @@ async fn wipe_ack_reaches_an_ipv6_literal_issuer() {
         "{request}"
     );
 }
+
+#[test]
+fn persisted_wipe_completes_even_when_config_is_missing_or_corrupt() {
+    let dir = tempdir().unwrap();
+    let paths = ownmesh_config::OwnMeshPaths::for_base(dir.path());
+    paths.ensure_layout().unwrap();
+    std::fs::write(paths.config_file(), b"not valid toml = = =").unwrap();
+    std::fs::write(
+        paths.state_dir.join("agent-transport-state.json"),
+        b"{\"stale\":1}",
+    )
+    .unwrap();
+    let device = DeviceId::parse("dev_wipe_corrupt_cfg").unwrap();
+    let (_, persisted) = containment::enforce(
+        &paths.state_dir,
+        &device,
+        containment::Signal::WipeFrame,
+        true,
+    );
+    assert!(persisted.is_ok());
+
+    assert!(enforce_persisted_wipe(&paths, None));
+    assert!(!paths.state_dir.join("agent-transport-state.json").exists());
+    assert!(containment::wiped_flag(&paths.state_dir).is_some());
+}

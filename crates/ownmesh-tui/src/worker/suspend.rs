@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 /// Bound on the browser/passkey approval wait.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(6 * 60 + 30);
+/// Bound on `ownmesh service install` / `service start` invoked by setup.
+pub const SERVICE_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
 /// Everything a job needs; owned so it can move to a blocking thread.
@@ -172,13 +174,35 @@ fn run_step_with_stderr(
     let captured = reader
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
-    let summary = captured
+    (exit, summarize_stderr(&captured))
+}
+
+fn summarize_stderr(captured: &str) -> String {
+    let lines: Vec<&str> = captured
         .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(cause) = lines.iter().rev().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        !lower.starts_with("hint:")
+            && (lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("service install:")
+                || lower.contains("service start:")
+                || lower.contains("launchctl")
+                || lower.contains("schtasks")
+                || lower.contains("systemctl"))
+    }) {
+        return (*cause).to_string();
+    }
+    lines
+        .iter()
         .rev()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_string())
-        .unwrap_or_default();
-    (exit, summary)
+        .find(|line| !line.to_ascii_lowercase().starts_with("hint:"))
+        .or_else(|| lines.last())
+        .map(|line| (*line).to_string())
+        .unwrap_or_default()
 }
 
 fn missing_cli(lang: Lang) -> SafeText {
@@ -223,7 +247,13 @@ fn setup(context: &JobContext, request: &SetupRequest, cancel: &AtomicBool) -> S
     if request.install_agent {
         for verb in ["install", "start"] {
             let args: Vec<OsString> = vec![OsString::from("service"), OsString::from(verb)];
-            match run_step_with_stderr(cli, &args, Stdio::inherit(), None, cancel) {
+            match run_step_with_stderr(
+                cli,
+                &args,
+                Stdio::inherit(),
+                Some(SERVICE_STEP_TIMEOUT),
+                cancel,
+            ) {
                 (Exit::Success, _) => {}
                 (Exit::Cancelled, _) => return SetupOutcome::Cancelled,
                 (Exit::TimedOut, _) => {
@@ -339,5 +369,40 @@ mod tests {
             &cancel,
         );
         assert_eq!(exit, Exit::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_capture_prefers_root_error_over_trailing_hint() {
+        let cancel = AtomicBool::new(false);
+        let (exit, summary) = run_step_with_stderr(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "echo 'service start: launchctl bootstrap failed: 5: Input/output error' >&2; echo 'hint: check permissions' >&2; exit 1".into(),
+            ],
+            Stdio::null(),
+            Some(Duration::from_secs(5)),
+            &cancel,
+        );
+        assert_eq!(exit, Exit::Failure);
+        assert!(
+            summary.contains("launchctl bootstrap failed"),
+            "expected concrete error line, got: {summary:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_step_times_out_on_hanging_child() {
+        let cancel = AtomicBool::new(false);
+        let (exit, _) = run_step_with_stderr(
+            Path::new("/bin/sleep"),
+            &["5".into()],
+            Stdio::null(),
+            Some(Duration::from_millis(150)),
+            &cancel,
+        );
+        assert_eq!(exit, Exit::TimedOut);
     }
 }

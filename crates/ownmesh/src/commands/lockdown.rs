@@ -19,7 +19,7 @@ pub fn run_lockdown(cli: &Cli) -> Result<(), ExitCode> {
 pub fn run_unlock(cli: &Cli, args: &UnlockArgs) -> Result<(), ExitCode> {
     run_admin_operation(
         cli,
-        "ownmesh_daemon_unlock",
+        "daemon_unlock",
         json!({ "idempotency_key": args.idempotency_key }),
         "lockdown lifted",
         false,
@@ -41,7 +41,7 @@ pub fn dispatch_tokens(cli: &Cli, cmd: &TokensCmd) -> Result<(), ExitCode> {
             }
             run_admin_operation(
                 cli,
-                "ownmesh_token_revoke",
+                "token_revoke",
                 json!({
                     "target_principal": canonical,
                     "idempotency_key": idempotency_key,

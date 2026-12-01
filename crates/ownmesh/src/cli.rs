@@ -368,6 +368,9 @@ pub struct ExecArgs {
     /// Target device id (optional; default local).
     #[arg(long)]
     pub device: Option<String>,
+    /// Target workspace id for remote execution (defaults to `ws_default` unless `--cwd` is absolute).
+    #[arg(long)]
+    pub workspace: Option<String>,
     /// Working directory.
     #[arg(long)]
     pub cwd: Option<String>,
