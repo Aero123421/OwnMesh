@@ -23,6 +23,7 @@ import {
   type SchemaReadiness,
 } from "./store.ts";
 import {
+  canonicalMcpResource,
   captureAuthorizeRequestReceipt,
   handleAuthorize,
   handleDeviceAuthorization,
@@ -38,9 +39,6 @@ import {
 import {
   handleApprove,
   MCP_TOOLS,
-  mcpCatalogRevision,
-  MCP_CATALOG_VERSION,
-  PUBLISHED_MCP_TOOLS,
 } from "./mcp.ts";
 import { serveAsset } from "./auth-assets.ts";
 import { unavailablePage } from "./auth-ui.ts";
@@ -48,7 +46,7 @@ import { DeviceRoom } from "./device-room.ts";
 import { isRetryableStorageError } from "./d1-errors.ts";
 import { checkBudget, peekBudget } from "./quota-guard.ts";
 import { approvalCommitmentForIds, handleChatGptConnector, ownerLoginRedirect, ownerPresenceRedirect, parseApprovalSelection } from "./owner-auth.ts";
-import { routeOwner } from "./owner-routes.ts";
+import { isOwnerPath, routeOwner } from "./owner-routes.ts";
 import {
   clearApprovalPresence,
   hasApprovalPresence,
@@ -58,9 +56,11 @@ import {
   type PresenceBinding,
 } from "./owner-session.ts";
 import { servePwa } from "./pwa.ts";
-import { lockdownGate, registerLockdownRoom, routeSre, type SreEnv } from "./sre-routes.ts";
+import { isLockdownMutation, isSrePath, lockdownGate, registerLockdownRoom, routeSre, type SreEnv } from "./sre-routes.ts";
 import { containedWsResponse } from "./device-containment.ts";
-import { MCP_PATHS, serveMcp } from "./mcp-route.ts";
+import { configuredCorsOrigin, corsPreflight, MCP_PATHS, serveMcp, withCors } from "./mcp-route.ts";
+import { mcpV2CatalogRevision, MCP_V2_CATALOG_VERSION, MCP_V2_TOOLS } from "./mcp-v2-catalog.ts";
+import { enforceRateLimit, type RateLimitBinding } from "./rate-limit.ts";
 import { approvalTopic } from "./web-push.ts";
 import {
   TransferRoom,
@@ -116,98 +116,19 @@ export interface Env extends SreEnv {
   MCP_RATE_LIMITER?: RateLimitBinding;
   AUTH_IP_RATE_LIMITER?: RateLimitBinding;
   MCP_IP_RATE_LIMITER?: RateLimitBinding;
+  EMERGENCY_RATE_LIMITER?: RateLimitBinding;
 }
 
-type RateLimitBinding = {
-  limit(options: { key: string }): Promise<{ success: boolean }>;
-};
-
-type RateLimitClass = "auth" | "mcp";
-
-function rateLimitClass(pathname: string, method: string): RateLimitClass | null {
-  if (pathname === "/mcp" || pathname === "/mcp/v2") return "mcp";
-  if (method !== "POST") return null;
-  if (
-    pathname === "/login" ||
-    pathname === "/logout" ||
-    pathname === "/approve" ||
-    pathname === "/oauth/register" ||
-    pathname === "/oauth/authorize" ||
-    pathname === "/oauth/token" ||
-    pathname === "/oauth/revoke" ||
-    pathname === "/oauth/device_authorization" ||
-    pathname === "/oauth/device" ||
-    pathname === "/v2/admin/lockdown" ||
-    pathname === "/v2/admin/lockdown/lift" ||
-    /^\/(auth|settings)\//.test(pathname) ||
-    /^\/v1\/devices\/[^/]+\/(contain|wipe-ack)$/.test(pathname)
-  ) {
-    return "auth";
-  }
-  return null;
-}
-
-async function enforceRateLimit(
-  request: Request,
-  env: Env,
-  issuer: string,
-  pathname: string,
-): Promise<Response | null> {
-  if (devBypass(env, request)) return null;
-  const category = rateLimitClass(pathname, request.method.toUpperCase());
-  if (!category) return null;
-  const credentialLimiter = category === "mcp" ? env.MCP_RATE_LIMITER : env.AUTH_RATE_LIMITER;
-  const addressLimiter =
-    category === "mcp" ? env.MCP_IP_RATE_LIMITER : env.AUTH_IP_RATE_LIMITER;
-
-  const issuerHost = new URL(issuer).host;
-  try {
-    const address = request.headers.get("cf-connecting-ip") || "anonymous";
-    const credential = request.headers.get("authorization") || request.headers.get("cookie");
-    const checks: Array<{ limiter: RateLimitBinding; key: string }> = [];
-    if (credential) {
-      // Authenticated traffic gets a tight per-credential budget and a separate,
-      // deliberately coarser address ceiling. Random credentials therefore
-      // cannot bypass abuse protection, while ordinary unauthenticated traffic
-      // cannot consume a valid credential's budget behind shared NAT egress.
-      if (addressLimiter) {
-        checks.push({
-          limiter: addressLimiter,
-          key: `${issuerHost}:${category}:addr:${await sha256Hex(address)}`,
-        });
-      }
-      if (credentialLimiter) {
-        checks.push({
-          limiter: credentialLimiter,
-          key: `${issuerHost}:${category}:cred:${await sha256Hex(credential)}`,
-        });
-      }
-    } else if (credentialLimiter) {
-      // Bootstrap traffic has no stable credential, so retain the tighter
-      // address-keyed budget on the primary limiter.
-      checks.push({
-        limiter: credentialLimiter,
-        key: `${issuerHost}:${category}:addr:${await sha256Hex(address)}`,
-      });
-    }
-    if (checks.length === 0) return null;
-
-    const results = await Promise.all(checks.map(({ limiter, key }) => limiter.limit({ key })));
-    if (results.every((result) => result.success)) return null;
-  } catch {
-    // This is an abuse/cost guard, not an authorization boundary. Preserve
-    // availability if Cloudflare's approximate counter is temporarily absent.
-    return null;
-  }
-  return json(
-    { error: "rate_limited", retry_after: 60 },
-    {
-      status: 429,
-      noStore: true,
-      headers: { "retry-after": "60" },
-    },
-  );
-}
+const MCP_METADATA = new Set([
+  "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+  "/.well-known/oauth-protected-resource/mcp/v2",
+]);
+const WORKER_PATHS = new Set([
+  "/connect/chatgpt", "/oauth/register", "/oauth/authorize", "/oauth/token", "/oauth/revoke",
+  "/oauth/device_authorization", "/oauth/device", "/approve", "/transfer/connect", "/agent/connect",
+  "/v1/devices", "/v1/devices/enroll/proof", "/v1/migrations/status", "/v1/audit",
+]);
+const DEVICE_PATH = /^\/v1\/devices\/[A-Za-z0-9_-]{1,128}(?:\/ws)?$/;
 
 export { DeviceRoom, TransferRoom, MCP_TOOLS };
 export { OperationRoom } from "./device-room.ts";
@@ -616,12 +537,16 @@ async function handleFetch(
     const issuer = env.OAUTH_ISSUER || url.origin;
 
     if (request.method === "OPTIONS") {
-      return json({ error: "cors_not_enabled" }, { status: 405 });
+      if (configuredCorsOrigin(request, env)) return corsPreflight(request);
+      return json({ error: "cors_not_enabled" }, { status: 405, noStore: true, headers: { allow: "GET, POST, DELETE" } });
     }
 
-    const rateLimited = await enforceRateLimit(request, env, issuer, url.pathname);
-    if (rateLimited) return rateLimited;
-
+    const lockdownMutation = isLockdownMutation(url.pathname, request.method);
+    const limitRequest = () => devBypass(env, request) ? Promise.resolve(null) : enforceRateLimit(request, env, issuer, url.pathname);
+    if (!lockdownMutation) {
+      const limited = await limitRequest();
+      if (limited) return limited;
+    }
     const builtInAsset = serveAsset(request) ?? servePwa(request);
     if (builtInAsset) return builtInAsset;
 
@@ -637,9 +562,9 @@ async function handleFetch(
         // the Worker now serving traffic is the release it just published and
         // an operator can compare a client snapshot without a bearer token.
         mcp_catalog: {
-          revision: await mcpCatalogRevision(),
-          version: MCP_CATALOG_VERSION,
-          tools: PUBLISHED_MCP_TOOLS.length,
+          revision: await mcpV2CatalogRevision(),
+          version: MCP_V2_CATALOG_VERSION,
+          tools: MCP_V2_TOOLS.length,
         },
       });
     }
@@ -702,15 +627,17 @@ async function handleFetch(
         allowDynamicRegistration: env.ALLOW_DYNAMIC_CLIENT_REGISTRATION === "true",
       }));
     }
-    if (url.pathname === "/.well-known/oauth-protected-resource") {
-      return json(protectedResourceMetadata(issuer, issuer));
-    }
-    if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
-      return json(protectedResourceMetadata(`${issuer}/mcp`, issuer));
+    const path = url.pathname;
+    if (MCP_METADATA.has(path)) {
+      const resource = canonicalMcpResource(issuer);
+      return resource ? json(protectedResourceMetadata(resource, issuer)) : json({ error: "invalid_issuer" }, { status: 503 });
     }
 
-    // #374/#375: SRE admin + containment routes (break-glass never builds a store), then the kill-switch gate.
-    const sre = await routeSre(request, env, url, issuer, () => storeFor(env)) ?? await lockdownGate(request, env, url, issuer, () => storeFor(env));
+    if (!WORKER_PATHS.has(path) && !DEVICE_PATH.test(path) && !MCP_PATHS.has(path) && !isOwnerPath(path) && !isSrePath(path)) {
+      return json({ error: "not_found", path }, { status: 404 });
+    }
+    const lazyStore = () => storeFor(env);
+    const sre = await routeSre(request, env, url, issuer, lazyStore, limitRequest) ?? await lockdownGate(request, env, url, issuer, lazyStore);
     if (sre) return sre;
 
     let store: ControlPlaneStore;
@@ -1061,12 +988,15 @@ function storageUnavailableResponse(request: Request): Response {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    let response: Response;
     try {
-      return await handleFetch(request, env, ctx);
+      response = await handleFetch(request, env, ctx);
     } catch (error) {
       if (!isD1UnavailableError(error)) throw error;
-      return storageUnavailableResponse(request);
+      response = storageUnavailableResponse(request);
     }
+    const origin = configuredCorsOrigin(request, env);
+    return origin && response.status !== 101 ? withCors(response, origin) : response;
   },
   /**
    * Issue #224 (P1/P4): scheduled retention drain so request traffic stops

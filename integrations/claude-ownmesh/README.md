@@ -59,12 +59,17 @@ provisions a client per `docs/mcp-clients.md` (route 1 or authenticated
 DCR route 2) and you log in against that client ID. Do not paste tokens
 or device IDs into shared files.
 
-## Timeout and catalog notes
+## Compact MCP catalog
 
-- Per-server tool/idle timeouts apply client-side. For long work pass
-  `async: true` (or `detach: true`) and poll `ownmesh_get_operation`.
-- If tools look stale or disappear, re-initialize and compare
-  `catalog_revision` (`GET /mcp` vs `tools/list`) before changing anything.
+Both `/mcp` and `/mcp/v2` publish the same 11 core tools. Use `tools/list` to
+discover each tool's `mode`, `action`, or `target` values. The
+`ownmesh_admin` tool appears for grants with `ownmesh.admin`.
+See the [OwnMesh skill](skills/ownmesh/SKILL.md) for the tool list.
+
+For long commands, use `ownmesh_exec` with `detach: true` where appropriate.
+Poll the returned `operation_id` with `ownmesh_ops_read` and `mode: "get"`.
+If tools look stale, refresh them with `tools/list`. The deployment reports
+its public catalog revision in `mcp_catalog.revision` at `GET /health`.
 
 ## Safety
 

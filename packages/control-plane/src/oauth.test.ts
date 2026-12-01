@@ -388,7 +388,7 @@ test("device authorization grant end-to-end", async () => {
     new Request("https://cp.test/oauth/device_authorization", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ client_id: "client_ownmesh_cli", scope: "ownmesh.read" }),
+      body: JSON.stringify({ client_id: "client_ownmesh_cli" }),
     }),
     store,
     "https://cp.test",
@@ -434,7 +434,7 @@ test("device authorization grant end-to-end", async () => {
   );
   assert.equal(done.status, 200);
   const tok = (await done.json()) as { access_token: string; refresh_token?: string };
-  assert.ok(await store.getAccess(tok.access_token));
+  assert.equal((await store.getAccess(tok.access_token))?.scope, "ownmesh.read");
   assert.equal(tok.refresh_token, undefined);
 });
 

@@ -296,7 +296,7 @@ async function postflight(origin) {
  *
  * Computed in a child Node with type stripping enabled rather than from a
  * generated file, so there is no second copy to fall out of sync with
- * `PUBLISHED_MCP_TOOLS`.
+ * the public compact catalog.
  *
  * `--experimental-strip-types` requires Node >= 22.6, which is why the
  * workspace `engines.node` states that rather than a bare `>=22`: on 22.0-22.5
@@ -306,7 +306,7 @@ async function postflight(origin) {
  * "could not compute".
  */
 async function readLocalCatalogRevision() {
-  const entry = fileURLToPath(new URL("../src/mcp.ts", import.meta.url));
+  const entry = fileURLToPath(new URL("../src/mcp-v2-catalog.ts", import.meta.url));
   const child = spawnSync(
     process.execPath,
     [
@@ -314,7 +314,7 @@ async function readLocalCatalogRevision() {
       "--no-warnings",
       "-e",
       `const m = await import(${JSON.stringify(pathToFileURL(entry).href)});` +
-        "process.stdout.write(await m.mcpCatalogRevision());",
+        "process.stdout.write(await m.mcpV2CatalogRevision());",
     ],
     { encoding: "utf8", windowsHide: true },
   );

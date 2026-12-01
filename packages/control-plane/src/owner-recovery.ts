@@ -132,6 +132,10 @@ const RECOVERY_ROUTES: Record<string, typeof generate> = {
   "/auth/passkey/recover/verify": recoverVerify,
 };
 
+export function isRecoveryPath(path: string): boolean {
+  return Object.hasOwn(RECOVERY_ROUTES, path);
+}
+
 /** Recovery-code POST endpoints; null for any other path. */
 export function routeRecovery(
   request: Request,

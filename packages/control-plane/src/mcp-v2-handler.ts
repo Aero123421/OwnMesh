@@ -1,5 +1,5 @@
 /**
- * `/mcp/v2`: compact catalog adapter over the legacy MCP core (#365/#368).
+ * Public MCP compact catalog adapter over the internal MCP core (#365/#368).
  *
  * v2 answers discovery (GET, initialize, tools/list) itself. For `tools/call`
  * it first requires a bearer (else the legacy 401 challenge), then applies the
@@ -11,18 +11,24 @@
  * and validation failures inside a call become recoverable `isError` results
  * (INV-8).
  */
-import { handleMcp, mcpBearerChallenge, type McpHandleOptions, type OperationRouter } from "./mcp.ts";
+import {
+  handleMcp, mcpBearerChallenge, MCP_MODERN_PROTOCOL_VERSION, MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  modernizeMcpResponse, supportsMcpProtocolVersion, validateModernRequest,
+  type McpHandleOptions, type OperationRouter,
+} from "./mcp.ts";
 import {
   findV2Tool,
   legacyArguments,
   MCP_V2_TOOLS,
+  MCP_V2_CATALOG_VERSION,
+  mcpV2CatalogRevision,
   mcpV2ToolList,
   resolveV2Route,
   unknownV2Arguments,
   type V2Route,
   type V2Tool,
 } from "./mcp-v2-catalog.ts";
-import { recoverableToolError, secureToolResult, taintSessionKey, TaintTracker } from "./mcp-v2-security.ts";
+import { recoverableToolError, secureToolResult, taintGrantKey, TaintTracker } from "./mcp-v2-security.ts";
 import type { ControlPlaneStore, TokenRecord } from "./store.ts";
 import { copyLegacyArguments } from "./transfer-v2.ts";
 import {
@@ -39,7 +45,9 @@ import {
 } from "./util.ts";
 
 /** Client protocol versions v2 negotiates (JSON-RPC over Streamable HTTP POST). */
-export const MCP_V2_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"] as const;
+export const MCP_V2_PROTOCOL_VERSIONS = MCP_SUPPORTED_PROTOCOL_VERSIONS;
+const ALLOW = "GET, POST, DELETE";
+const methodNotAllowed = (allow = ALLOW) => json({ error: "method_not_allowed" }, { status: 405, headers: { allow } });
 
 const INSTRUCTIONS =
   "OwnMesh v2 exposes user-owned devices through 11 compact tools. Scopes and device-local policy are the authority; " +
@@ -124,12 +132,12 @@ async function callTool(
       },
     );
   }
-  const rawArgs = body.params?.arguments ?? {};
+  const rawArgs = body.params?.arguments === undefined ? {} : body.params.arguments;
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
     return rpc(id, recoverableToolError("invalid_arguments", { reason: "arguments must be an object", retryable: false, next_action: "fix_arguments", field: "arguments" }));
   }
   const args = rawArgs as Record<string, unknown>;
-  // INV-8 + additionalProperties:false: unknown keys (e.g. elevated, async)
+  // INV-8: unknown keys (e.g. elevated, async)
   // never reach the legacy core, the taint tracker, or the device.
   const unknown = unknownV2Arguments(tool, args);
   if (unknown.length > 0) {
@@ -150,10 +158,16 @@ async function callTool(
       next_action: "fix_arguments",
     }));
   }
+  if (args.env !== undefined && (!args.env || typeof args.env !== "object" || Array.isArray(args.env) ||
+      Object.values(args.env).some((value) => typeof value !== "string"))) {
+    return rpc(id, recoverableToolError("invalid_argument", {
+      field: "env", reason: "env must be an object with string values", retryable: false, next_action: "fix_arguments",
+    }));
+  }
   // #350/#351: ownmesh_copy conflict policy + sensitive-path hard deny (legacy re-enforces the deny).
   const copy = tool.name === "ownmesh_copy" ? copyLegacyArguments(resolved.selector, args) : { ok: true as const, args };
   if (!copy.ok) return rpc(id, recoverableToolError(copy.code, { field: copy.field, reason: copy.reason, retryable: false, next_action: "fix_arguments" }));
-  const gate = await securityGate(tool, resolved.route, req, store, access);
+  const gate = await securityGate(tool, resolved.route, store, access);
   if (gate) return rpc(id, gate);
   const legacyBody: Rpc = {
     jsonrpc: "2.0",
@@ -172,7 +186,6 @@ async function callTool(
 async function securityGate(
   tool: V2Tool,
   route: V2Route,
-  req: Request,
   store: ControlPlaneStore,
   access: TokenRecord,
 ): Promise<unknown | null> {
@@ -181,9 +194,11 @@ async function securityGate(
   }
   if (!route.taintGated && !route.untrusted) return null;
   const tracker = trackerFor(store);
-  const sessionKey = await taintSessionKey(access.principal, req.headers.get("mcp-session-id"), access.refresh_family);
+  // Every session header (including omitted or unknown IDs) resolves to
+  // the authenticated OAuth grant. Session IDs carry no authority.
+  const sessionKey = await taintGrantKey(access.principal, access.refresh_family);
   if (route.taintGated && (await tracker.isTainted(sessionKey))) {
-    return freshApprovalRequired("session_read_untrusted_device_output", "start_new_session");
+    return freshApprovalRequired("grant_read_untrusted_device_output", "obtain_fresh_oauth_grant");
   }
   if (route.untrusted && !(await tracker.markBeforeUntrustedRead(sessionKey, access.principal, `${tool.name}:${route.legacy}`))) {
     return recoverableToolError("taint_unavailable", { reason: "session taint could not be recorded", retryable: true, next_action: "retry" });
@@ -198,13 +213,19 @@ export async function handleMcpV2(
   router: OperationRouter | undefined,
   opts: McpHandleOptions = {},
 ): Promise<Response> {
-  if (req.method === "OPTIONS") return json({ error: "cors_not_enabled" }, { status: 405 });
+  const headerVersion = req.headers.get("mcp-protocol-version");
+  const modern = headerVersion === MCP_MODERN_PROTOCOL_VERSION;
+  if (modern && req.method !== "POST") return methodNotAllowed("POST");
   if (req.method === "DELETE") return new Response(null, { status: 204 });
   if (req.method === "GET") {
-    if ((req.headers.get("accept") || "").includes("text/event-stream")) return new Response(null, { status: 405 });
-    return json({ mcp: true, path: url.pathname, catalog: "v2", transport: "streamable-http", tools: MCP_V2_TOOLS.length, service_version: SERVICE_VERSION });
+    if ((req.headers.get("accept") || "").includes("text/event-stream")) return methodNotAllowed("POST, DELETE");
+    return json({
+      mcp: true, path: url.pathname, catalog: "v2", transport: "streamable-http",
+      tools: MCP_V2_TOOLS.length, service_version: SERVICE_VERSION,
+      catalog_version: MCP_V2_CATALOG_VERSION, catalog_revision: await mcpV2CatalogRevision(),
+    });
   }
-  if (req.method !== "POST") return json({ error: "method_not_allowed" }, { status: 405 });
+  if (req.method !== "POST") return methodNotAllowed();
   let body: Rpc;
   try {
     body = await readRequestJsonLimited<Rpc>(req, MAX_REQUEST_BODY_BYTES);
@@ -216,7 +237,13 @@ export async function handleMcpV2(
   }
   const id = body.id ?? null;
   const method = typeof body.method === "string" ? body.method : "";
-  if ((id === null || id === undefined) && method.startsWith("notifications/")) return new Response(null, { status: 202 });
+  if (headerVersion !== null && !supportsMcpProtocolVersion(headerVersion)) {
+    return rpcError(id, -32022, "Unsupported protocol version", { supported: MCP_V2_PROTOCOL_VERSIONS, requested: headerVersion }, 400);
+  }
+  if (modern && method !== "initialize") {
+    const invalid = validateModernRequest(req, body);
+    if (invalid) return invalid;
+  }
 
   const token = bearer(req) ?? "";
   const access = !token
@@ -230,12 +257,25 @@ export async function handleMcpV2(
     return delegate(req, url, { jsonrpc: "2.0", id, method: "ping" }, store, router, opts);
   }
 
+  if (!Object.hasOwn(body, "id")) return new Response(null, { status: 202 });
+
+  const response = await dispatchRequest(req, store, url, router, { ...opts, presolvedAccess: { token, record: access } }, body, access, modern);
+  return modern && method !== "initialize" ? modernizeMcpResponse(response, method) : response;
+}
+
+async function dispatchRequest(
+  req: Request, store: ControlPlaneStore, url: URL, router: OperationRouter | undefined, opts: McpHandleOptions,
+  body: Rpc, access: TokenRecord | null, modern: boolean,
+): Promise<Response> {
+  const id = body.id ?? null;
+  const method = body.method ?? "";
   switch (method) {
+    case "server/discover":
+      if (!modern) return rpcError(id, -32601, "Method not found");
+      return rpc(id, { supportedVersions: MCP_V2_PROTOCOL_VERSIONS, capabilities: { tools: { listChanged: false } }, instructions: INSTRUCTIONS });
     case "initialize": {
       const requested = body.params?.protocolVersion;
-      const protocolVersion = MCP_V2_PROTOCOL_VERSIONS.includes(requested as typeof MCP_V2_PROTOCOL_VERSIONS[number])
-        ? requested
-        : MCP_V2_PROTOCOL_VERSIONS[MCP_V2_PROTOCOL_VERSIONS.length - 1];
+      const protocolVersion = supportsMcpProtocolVersion(requested) ? requested : "2025-11-25";
       return rpc(
         id,
         {
@@ -245,13 +285,19 @@ export async function handleMcpV2(
           instructions: INSTRUCTIONS,
           _meta: { "ownmesh/catalog": "v2", "ownmesh/tool_count": MCP_V2_TOOLS.length },
         },
-        { "mcp-session-id": randomToken("mcp2_") },
+        protocolVersion === MCP_MODERN_PROTOCOL_VERSION ? undefined : { "mcp-session-id": randomToken("mcp2_") },
       );
     }
     case "ping":
       return rpc(id, {});
-    case "tools/list":
-      return rpc(id, { tools: mcpV2ToolList(access !== null && requireScope(access.scope, "ownmesh.admin")) });
+    case "tools/list": {
+      const includeAdmin = access !== null && requireScope(access.scope, "ownmesh.admin");
+      return rpc(id, {
+        tools: mcpV2ToolList(includeAdmin),
+        _meta: { "ownmesh/catalog_revision": await mcpV2CatalogRevision(), "ownmesh/catalog_version": MCP_V2_CATALOG_VERSION },
+        ...(modern && includeAdmin ? { cacheScope: "private" } : {}),
+      });
+    }
     case "resources/list":
       return rpc(id, { resources: [] });
     case "prompts/list":

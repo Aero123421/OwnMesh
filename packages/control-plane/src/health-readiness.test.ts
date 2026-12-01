@@ -11,10 +11,10 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import worker, { __setTestStore } from "./index.ts";
 import {
-  MCP_CATALOG_VERSION,
-  mcpCatalogRevision,
-  PUBLISHED_MCP_TOOLS,
-} from "./mcp.ts";
+  MCP_V2_CATALOG_VERSION,
+  mcpV2CatalogRevision,
+  MCP_V2_TOOLS,
+} from "./mcp-v2-catalog.ts";
 import {
   MemoryStore,
   SqlStore,
@@ -146,31 +146,14 @@ const ALL_SCHEMA_KEYS = [
   ...PLAN_F_SCHEMA_KEYS,
 ] as const;
 
-test("RFC 9728 protected-resource metadata is served at origin and /mcp path", async () => {
-  const origin = await worker.fetch(
-    new Request("https://cp.test/.well-known/oauth-protected-resource"),
-    readyEnv(),
-    ctx,
-  );
-  const mcp = await worker.fetch(
-    new Request("https://cp.test/.well-known/oauth-protected-resource/mcp"),
-    readyEnv(),
-    ctx,
-  );
-  assert.equal(origin.status, 200);
-  assert.equal(mcp.status, 200);
-  const originBody = (await origin.json()) as {
-    resource?: string;
-    authorization_servers?: string[];
-  };
-  const mcpBody = (await mcp.json()) as {
-    resource?: string;
-    authorization_servers?: string[];
-  };
-  assert.equal(originBody.resource, "https://cp.test");
-  assert.deepEqual(originBody.authorization_servers, ["https://cp.test"]);
-  assert.equal(mcpBody.resource, "https://cp.test/mcp");
-  assert.deepEqual(mcpBody.authorization_servers, ["https://cp.test"]);
+test("RFC 9728 aliases publish the canonical MCP resource", async () => {
+  for (const suffix of ["", "/mcp", "/mcp/v2"]) {
+    const response = await worker.fetch(new Request(`https://cp.test/.well-known/oauth-protected-resource${suffix}`), readyEnv(), ctx);
+    assert.equal(response.status, 200);
+    const body = await response.json() as { resource?: string; authorization_servers?: string[] };
+    assert.equal(body.resource, "https://cp.test/mcp");
+    assert.deepEqual(body.authorization_servers, ["https://cp.test"]);
+  }
 });
 
 test("/health is D1-free liveness; concurrent /health/ready checks coalesce one bounded scan", async () => {
@@ -809,7 +792,7 @@ test("#158: /health mcp_catalog self-consistency (health自己整合性)", async
   // Baseline-pinned compat major: single type+value check (no duplicate assert).
   // Cross-surface discovery comparison lives in mcp.test.ts
   // ("MCP publishes one comparable catalog generation across every surface").
-  assert.ok(typeof body.mcp_catalog?.version === "number" && body.mcp_catalog?.version === MCP_CATALOG_VERSION);
-  assert.equal(body.mcp_catalog?.tools, PUBLISHED_MCP_TOOLS.length);
-  assert.equal(body.mcp_catalog?.revision, await mcpCatalogRevision());
+  assert.ok(typeof body.mcp_catalog?.version === "number" && body.mcp_catalog?.version === MCP_V2_CATALOG_VERSION);
+  assert.equal(body.mcp_catalog?.tools, MCP_V2_TOOLS.length);
+  assert.equal(body.mcp_catalog?.revision, await mcpV2CatalogRevision());
 });

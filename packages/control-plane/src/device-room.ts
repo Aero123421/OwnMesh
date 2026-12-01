@@ -240,6 +240,17 @@ function isDetachedCommandPending(p: PendingOperation): boolean {
   return (args as Record<string, unknown>).detach === true;
 }
 
+// One expiry can read by ID and correlation, update by CAS, and check the
+// OperationRoom before falling back to D1. Leave headroom under 50 subrequests.
+const EXPIRED_PENDING_BATCH = 5;
+
+function pendingExpiryMs(pending: PendingOperation): number {
+  const deadline = pendingDeadlineMs(pending);
+  if (pending.live_only) return deadline;
+  if (!Number.isFinite(pending.created_at)) return 0;
+  return isDetachedCommandPending(pending) ? deadline : Math.min(deadline, pending.created_at + PENDING_TTL_MS + 1);
+}
+
 type ApprovalDecisionBinding = {
   target_operation_id: string;
   decision: "approve" | "deny";
@@ -536,6 +547,7 @@ export class DeviceRoomRouter {
   verifyProof: (deviceId: string, message: string, signature: string) => boolean | Promise<boolean>;
   /** Optional hook fired after mutating lastSeq/seen/pending (DO persists here). */
   onStateChange?: () => void | Promise<void>;
+  private readonly durablePendingExpiry: boolean;
 
   constructor(
     deviceId: string,
@@ -545,6 +557,7 @@ export class DeviceRoomRouter {
       sendToRole: (role: SessionRole, data: string) => number;
       verifyProof?: (deviceId: string, message: string, signature: string) => boolean | Promise<boolean>;
       onStateChange?: () => void | Promise<void>;
+      durablePendingExpiry?: boolean;
     },
   ) {
     this.deviceId = deviceId;
@@ -553,6 +566,7 @@ export class DeviceRoomRouter {
     this.sendToRole = opts.sendToRole;
     this.verifyProof = opts.verifyProof || (() => false);
     this.onStateChange = opts.onStateChange;
+    this.durablePendingExpiry = opts.durablePendingExpiry ?? false;
   }
 
   private notifyStateChange(): void {
@@ -772,22 +786,11 @@ export class DeviceRoomRouter {
    */
   pruneExpiredPending(now = Date.now()): PendingOperation[] {
     const removed: PendingOperation[] = [];
-    for (const [key, p] of [...this.pending]) {
-      const expMs = pendingDeadlineMs(p);
-      // A live-only tombstone has no bearer to replay and exists solely to
-      // correlate a genuine long-running transfer result. Its bounded transfer
-      // expiry, rather than the ordinary 15-minute dispatch TTL, controls it.
-      // Detached command.run is the other long-lived pending shape: skip the
-      // 15-minute TTL, but still expire at expires_at (24h dispatch cap).
-      const detached = isDetachedCommandPending(p);
-      const staleByTtl =
-        !p.live_only &&
-        (!Number.isFinite(p.created_at) ||
-          (!detached && now - p.created_at > PENDING_TTL_MS));
-      const staleByExpiry = Number.isFinite(expMs) && expMs <= now;
-      if (staleByTtl || staleByExpiry) {
+    if (this.durablePendingExpiry) return removed;
+    for (const [key, pending] of this.pending) {
+      if (pendingExpiryMs(pending) <= now) {
         this.pending.delete(key);
-        removed.push(p);
+        removed.push(pending);
       }
     }
     // Hard cap: drop oldest first (visible expiry path).
@@ -1323,8 +1326,8 @@ export class DeviceRoomRouter {
         this.pruneExpiredPending();
         // Agent -> waiting clients (or all clients)
         const corr = msg.correlation_id;
-        if (!corr || !this.pending.has(corr)) return { ok: false, error: "unknown_correlation" };
-        const p = this.pending.get(corr)!;
+        const p = corr ? this.pending.get(corr) : undefined;
+        if (!corr || !p || pendingExpiryMs(p) <= Date.now()) return { ok: false, error: "unknown_correlation" };
         const resultOpId = msg.payload?.operation_id != null ? String(msg.payload.operation_id) : undefined;
         const pendingOpId = p.payload?.operation_id != null ? String(p.payload.operation_id) : undefined;
         // Bind operation_id when both sides present — mismatch rejected before forward.
@@ -2012,22 +2015,13 @@ export class DeviceRoom {
       if (this.deviceId !== "unknown") {
         this.router.deviceId = this.deviceId;
       }
-      const expired = this.router.pruneExpiredPending();
-      if (expired.length > 0) {
-        try {
-          await this.reconcileExpiredPending(expired);
-          await this.persistNow();
-        } catch {
-          this.storageBroken = true;
-          this.failClosedAll("storage unavailable", 1013);
-        }
-      } else {
-        try {
+      try {
+        if (this.router.pending.size !== 1 || !await this.drainExpiredPending()) {
           await this.reschedulePendingAlarm();
-        } catch {
-          this.storageBroken = true;
-          this.failClosedAll("storage unavailable", 1013);
         }
+      } catch {
+        this.storageBroken = true;
+        this.failClosedAll("storage unavailable", 1013);
       }
     });
 
@@ -2042,6 +2036,7 @@ export class DeviceRoom {
 
   private buildRouter(deviceId: string): DeviceRoomRouter {
     return new DeviceRoomRouter(deviceId, {
+      durablePendingExpiry: true,
       verifyProof: (_deviceId, message, signature) => verifyEd25519Hex(this.devicePublicKey, message, signature),
       sendToSession: (sessionId, data) => {
         for (const [ws, sid] of this.wsSessions) {
@@ -2194,13 +2189,42 @@ export class DeviceRoom {
     const storage = this.storage();
     let earliest = Number.POSITIVE_INFINITY;
     for (const pending of this.router.pending.values()) {
-      const deadline = pendingDeadlineMs(pending);
+      const deadline = pendingExpiryMs(pending);
       if (Number.isFinite(deadline) && deadline < earliest) earliest = deadline;
     }
     if (Number.isFinite(earliest)) {
-      await storage.setAlarm?.(earliest);
+      await storage.setAlarm?.(Math.max(earliest, Date.now()));
     } else {
       await storage.deleteAlarm?.();
+    }
+  }
+
+  private expiryDrain?: Promise<boolean>;
+
+  private async drainExpiredPending(limit = 1): Promise<boolean> {
+    if (this.expiryDrain) return this.expiryDrain;
+    const now = Date.now();
+    const expired: PendingOperation[] = [];
+    for (const pending of this.router.pending.values()) {
+      if (pendingExpiryMs(pending) <= now) expired.push(pending);
+      if (expired.length === limit) break;
+    }
+    if (expired.length === 0) return false;
+    const drain = async () => {
+      await this.reconcileExpiredPending(expired);
+      for (const pending of expired) {
+        if (this.router.pending.get(pending.correlation_id) === pending) this.router.pending.delete(pending.correlation_id);
+      }
+      // Unprocessed entries remain in the durable snapshot and keep the
+      // alarm due. Each invocation commits progress before continuing.
+      await this.persistNow();
+      return true;
+    };
+    this.expiryDrain = drain();
+    try {
+      return await this.expiryDrain;
+    } finally {
+      this.expiryDrain = undefined;
     }
   }
 
@@ -2210,7 +2234,6 @@ export class DeviceRoom {
    * but must never update an unrelated D1 row.
    */
   private async reconcileExpiredPending(expired: PendingOperation[]): Promise<void> {
-    if (expired.length === 0) return;
     if (!this.env.DB) throw new Error("storage_unavailable");
     const store = createStore(this.env);
     let ops: OperationStore;
@@ -2553,7 +2576,7 @@ export class DeviceRoom {
     });
     let removed = false;
     for (const pending of [...this.router.pending.values()]) {
-      if (pending.live_only) continue;
+      if (pending.live_only || pendingExpiryMs(pending) <= Date.now()) continue;
       const operationId =
         typeof pending.payload.operation_id === "string"
           ? pending.payload.operation_id
@@ -2677,16 +2700,12 @@ export class DeviceRoom {
       if (this.storageBroken) {
         return json({ error: "storage_unavailable", hibernation: true }, { status: 503 });
       }
-      const expired = this.router.pruneExpiredPending();
-      if (expired.length > 0) {
-        try {
-          await this.reconcileExpiredPending(expired);
-          await this.persistNow();
-        } catch {
-          this.storageBroken = true;
-          this.failClosedAll("storage unavailable", 1013);
-          return json({ error: "storage_unavailable", hibernation: true }, { status: 503 });
-        }
+      try {
+        await this.drainExpiredPending();
+      } catch {
+        this.storageBroken = true;
+        this.failClosedAll("storage unavailable", 1013);
+        return json({ error: "storage_unavailable", hibernation: true }, { status: 503 });
       }
       return json({
         ...this.router.status(),
@@ -2786,6 +2805,13 @@ export class DeviceRoom {
         opCtx.claims.correlation_id !== body.correlation_id
       ) {
         return json({ error: "binding_mismatch" }, { status: 403 });
+      }
+      try {
+        await this.drainExpiredPending();
+      } catch {
+        this.storageBroken = true;
+        this.failClosedAll("storage unavailable", 1013);
+        return json({ error: "storage_unavailable" }, { status: 503 });
       }
       const generationCheck = await this.credentialGenerationCurrent(body.payload || {}, {
         principal_id: opCtx.claims.principal_id,
@@ -3037,6 +3063,13 @@ export class DeviceRoom {
         || (opCtx.claims.correlation_id && opCtx.claims.correlation_id !== correlationId)) {
         return json({ error: "binding_mismatch" }, { status: 403 });
       }
+      try {
+        await this.drainExpiredPending();
+      } catch {
+        this.storageBroken = true;
+        this.failClosedAll("storage unavailable", 1013);
+        return json({ error: "storage_unavailable" }, { status: 503 });
+      }
       const generationCheck = await this.credentialGenerationCurrent(payload, {
         principal_id: opCtx.claims.principal_id,
         tenant_id: opCtx.claims.tenant_id,
@@ -3061,18 +3094,6 @@ export class DeviceRoom {
       const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
       if (!Number.isFinite(expiresMs) || expiresMs <= now || expiresMs > now + LIVE_TRANSFER_TOMBSTONE_MAX_TTL_MS) {
         return json({ error: "binding_mismatch" }, { status: 403 });
-      }
-      // Do not let repeated fresh generations accumulate correlation tombstones.
-      // Persist any prune before admitting a new live operation, otherwise a
-      // hibernation between requests could resurrect them and evade the cap.
-      const pruned = this.router.pruneExpiredPending(now);
-      if (pruned.length > 0) {
-        try {
-          await this.reconcileExpiredPending(pruned);
-          await this.persistNow();
-        } catch {
-          return json({ error: "storage_unavailable" }, { status: 503 });
-        }
       }
       if (this.router.pending.size >= MAX_PENDING_OPERATIONS) {
         return json({ status: "rejected", detail: { code: "OWNMESH_E_PENDING_LIMIT" } }, { status: 429 });
@@ -3384,18 +3405,12 @@ export class DeviceRoom {
       return;
     }
 
-    // Reconcile expiry before the router's ingress guards can prune it. This
-    // keeps active-message, alarm, and hibernation-restart paths equivalent.
-    const expiredBeforeMessage = this.router.pruneExpiredPending();
-    if (expiredBeforeMessage.length > 0) {
-      try {
-        await this.reconcileExpiredPending(expiredBeforeMessage);
-        await this.persistNow();
-      } catch {
-        this.storageBroken = true;
-        this.failClosedAll("storage unavailable", 1013);
-        return;
-      }
+    try {
+      await this.drainExpiredPending();
+    } catch {
+      this.storageBroken = true;
+      this.failClosedAll("storage unavailable", 1013);
+      return;
     }
 
     const result = await this.router.handleMessage(sessionId, text);
@@ -3449,19 +3464,6 @@ export class DeviceRoom {
           this.deviceId,
           result.workspace_registry_sync.workspaces,
         );
-      } catch {
-        this.storageBroken = true;
-        this.failClosedAll("storage unavailable", 1013);
-        return;
-      }
-    }
-
-    // Pending TTL/expiry must reach D1 before Agent outbox reconciliation, so
-    // an expired correlation is an authoritative terminal tombstone on this
-    // same reconnect rather than requiring a second connection.
-    if (result.ok && result.expired_pending && result.expired_pending.length > 0) {
-      try {
-        await this.reconcileExpiredPending(result.expired_pending);
       } catch {
         this.storageBroken = true;
         this.failClosedAll("storage unavailable", 1013);
@@ -3704,10 +3706,8 @@ export class DeviceRoom {
   async alarm(): Promise<void> {
     await this.ready;
     if (this.storageBroken) return;
-    const expired = this.router.pruneExpiredPending();
     try {
-      await this.reconcileExpiredPending(expired);
-      await this.persistNow();
+      if (!await this.drainExpiredPending(EXPIRED_PENDING_BATCH)) await this.reschedulePendingAlarm();
     } catch {
       this.storageBroken = true;
       this.failClosedAll("storage unavailable", 1013);

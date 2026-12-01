@@ -10,7 +10,7 @@ import test from "node:test";
 import worker, { __setTestStore } from "./index.ts";
 import { AuditLedgerDO, verifyAuditExport } from "./audit-ledger.ts";
 import { DeviceRoom } from "./device-room.ts";
-import { LockdownCoordinatorDO } from "./lockdown-coordinator.ts";
+import { LockdownCoordinatorDO, lockdownCutoffMs, type LockdownRecord } from "./lockdown-coordinator.ts";
 import { CookieJar, ISSUER, OWNER_CODE, SESSION_SECRET, SoftAuthenticator, ceremony, ownerEnv, sqliteStore, type Fetch } from "./__tests__/owner-harness.ts";
 import { attachment, installWebSocketGlobals, mockSocket, mockState, seedDevice } from "./__tests__/room-harness.ts";
 import { kvState, namespaceOf } from "./__tests__/sre-harness.ts";
@@ -79,6 +79,7 @@ async function stepUp(fetcher: Fetch, jar: CookieJar, authenticator: SoftAuthent
 
 test("owner fresh passkey governs containment and lockdown; a pre-trigger session cannot lift", async () => {
   const f = await setup();
+  const realNow = Date.now;
   try {
     const authenticator = await SoftAuthenticator.create();
     const jar = new CookieJar();
@@ -134,6 +135,10 @@ test("owner fresh passkey governs containment and lockdown; a pre-trigger sessio
     assert.equal(((await staleContain.json()) as { error: string }).error, "session_predates_lockdown");
 
     // A fresh sign-in (sign-in and step-up stay open during lockdown) can read, export, and lift.
+    const record = await f.coordinatorState.storage.get<LockdownRecord>("lockdown");
+    assert.ok(record?.triggered_at_ms);
+    const recoveryTime = lockdownCutoffMs(record.triggered_at_ms) + 1;
+    Date.now = () => Math.max(realNow(), recoveryTime);
     const freshJar = new CookieJar();
     const signedIn = await ceremony(f.fetcher, freshJar, authenticator, "/auth/passkey", "authenticate", { return_to: "/settings/passkeys" });
     assert.equal(signedIn.status, 200);
@@ -152,6 +157,7 @@ test("owner fresh passkey governs containment and lockdown; a pre-trigger sessio
     const after = (await (await get(f.fetcher, freshJar, "/v2/admin/lockdown")).json()) as { active: boolean };
     assert.equal(after.active, false);
   } finally {
+    Date.now = realNow;
     __setTestStore(null);
   }
 });
@@ -186,6 +192,10 @@ test("during lockdown, passkey management is closed and pre-trigger or undatable
     }
 
     // A post-trigger sign-in can step up.
+    const record = await f.coordinatorState.storage.get<LockdownRecord>("lockdown");
+    assert.ok(record?.triggered_at_ms);
+    const recoveryTime = lockdownCutoffMs(record.triggered_at_ms) + 1;
+    Date.now = () => Math.max(realNow(), recoveryTime);
     const freshJar = new CookieJar();
     assert.equal((await ceremony(f.fetcher, freshJar, authenticator, "/auth/passkey", "authenticate", {})).status, 200);
     await stepUp(f.fetcher, freshJar, authenticator);
@@ -199,7 +209,7 @@ test("during lockdown, passkey management is closed and pre-trigger or undatable
 
     // Lift re-reads the coordinator; an outage there is a structured 503, never a stale answer or a 500.
     // The clock is frozen so the route's 1 s cached read stays warm and only lift's fresh read fails.
-    const frozen = realNow();
+    const frozen = Date.now();
     Date.now = () => frozen;
     assert.equal((await get(f.fetcher, freshJar, "/v2/admin/lockdown")).status, 200, "the dated fresh session is unaffected");
     f.setCoordinatorDown(true);

@@ -174,6 +174,10 @@ const MANAGE_ROUTES: Record<string, typeof rename> = {
   "/auth/sessions/revoke-all": revokeAll,
 };
 
+export function isPasskeyManagementPath(path: string): boolean {
+  return Object.hasOwn(MANAGE_ROUTES, path);
+}
+
 /** Passkey management POST endpoints; null for any other path. */
 export function routePasskeyManagement(
   request: Request,

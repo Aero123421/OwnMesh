@@ -3,9 +3,9 @@
  *
  * INV-1 spotlighting: device-originated output is framed between per-response
  *   random boundary markers and labelled `data_trust: "untrusted"`.
- * INV-3 taint: before a session first reads untrusted output, a durable taint
+ * INV-3 taint: before a grant first reads untrusted output, a durable taint
  *   row is written (fail closed if it cannot be). Later taint-gated side
- *   effects in that session are refused with `fresh_approval_required`.
+ *   effects under that grant are refused with `fresh_approval_required`.
  * INV-4 exfiltration: cross-device copy and artifact export always require
  *   fresh human approval; the hold flow is not implemented, so they fail closed.
  * Output strings lose Unicode TAG characters (U+E0000-U+E007F), BiDi
@@ -61,17 +61,17 @@ export function secureToolResult(result: unknown, untrusted: boolean): unknown {
   const clean = sanitizeOutputValue(result) as ToolResult;
   if (!clean || typeof clean !== "object" || !untrusted) return clean;
   const boundary = randomToken("b_").slice(0, 26);
-  const content = (clean.content ?? []).map((item) =>
-    item.type === "text" && typeof item.text === "string" ? { ...item, text: spotlight(item.text, boundary) } : item);
-  const meta = clean._meta && typeof clean._meta === "object" ? clean._meta : {};
-  const ownmesh = meta.ownmesh && typeof meta.ownmesh === "object" ? meta.ownmesh as Record<string, unknown> : {};
+  const content = Array.isArray(clean.content) ? clean.content : [];
+  const text = content
+    .filter((item) => item?.type === "text" && typeof item.text === "string")
+    .map((item) => ({ type: "text", text: spotlight(item.text!, boundary) }));
+  if (text.length === 0 && clean.structuredContent !== undefined) {
+    text.push({ type: "text", text: spotlight(JSON.stringify(clean.structuredContent), boundary) });
+  }
   return {
-    ...clean,
-    content,
-    ...(clean.structuredContent && typeof clean.structuredContent === "object"
-      ? { structuredContent: { ...(clean.structuredContent as Record<string, unknown>), data_trust: "untrusted" } }
-      : {}),
-    _meta: { ...meta, ownmesh: { ...ownmesh, data_trust: "untrusted" } },
+    content: text,
+    ...(clean.isError === true ? { isError: true } : {}),
+    _meta: { ownmesh: { data_trust: "untrusted" } },
   };
 }
 
@@ -168,14 +168,9 @@ export class SqlSessionTaintStore implements SessionTaintStore {
   }
 }
 
-/**
- * Taint key for one AI session. A client-held MCP session id scopes taint to
- * that session; a sessionless (stateless) client is scoped to its whole OAuth
- * grant (refresh family), which only a fresh Passkey-consented grant resets.
- */
-export async function taintSessionKey(principalId: string, mcpSessionId: string | null, refreshFamily: string): Promise<string> {
-  const scope = mcpSessionId && /^[\x21-\x7e]{8,256}$/.test(mcpSessionId) ? `session:${mcpSessionId}` : `grant:${refreshFamily}`;
-  return sha256Hex(`ownmesh.mcp_v2.taint:${principalId}:${scope}`);
+/** All transport sessions for the same OAuth grant share durable taint. */
+export async function taintGrantKey(principalId: string, refreshFamily: string): Promise<string> {
+  return sha256Hex(`ownmesh.mcp_v2.taint:${principalId}:grant:${refreshFamily}`);
 }
 
 const POSITIVE_CACHE_MAX = 1024;

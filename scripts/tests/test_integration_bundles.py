@@ -53,12 +53,13 @@ FORBIDDEN_BYPASS = [
 ]
 
 REQUIRED_SKILL_IDEAS = [
-    "ownmesh_command_run",
-    "async",
-    "ownmesh_get_operation",
-    "ownmesh_list_operations",
+    "ownmesh_exec",
+    "detach: true",
+    "ownmesh_ops_read",
+    'mode: "list"',
     "policy",
-    "catalog_revision",
+    "tools/list",
+    "fresh_approval_required",
     "insufficient_scope",
 ]
 

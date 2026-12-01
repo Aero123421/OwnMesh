@@ -10,7 +10,7 @@ import test from "node:test";
 import worker, { __setTestStore } from "./index.ts";
 import { AuditLedgerDO, verifyAuditExport } from "./audit-ledger.ts";
 import { DeviceRoom } from "./device-room.ts";
-import { breakGlassMessage, LockdownCoordinatorDO, lockdownActive, type LockdownRecord } from "./lockdown-coordinator.ts";
+import { breakGlassMessage, LockdownCoordinatorDO, lockdownActive, lockdownCutoffMs, type LockdownRecord } from "./lockdown-coordinator.ts";
 import { sqliteStore } from "./__tests__/owner-harness.ts";
 import { attachment, installWebSocketGlobals, mockSocket, mockState, ROOM_SECRET } from "./__tests__/room-harness.ts";
 import { ed25519Key, kvState, namespaceOf, type Ed25519TestKey } from "./__tests__/sre-harness.ts";
@@ -81,10 +81,13 @@ function post(env: object, path: string, body: unknown, headers: Record<string, 
 test("break-glass lockdown works with D1 down, closes every room with 4008, and gates traffic", async () => {
   const key = await ed25519Key();
   const f = await fixture(key.publicHex);
+  const realNow = Date.now;
+  const blocked = { limit: async () => ({ success: false }) };
   try {
+    const emergencyEnv = { ...f.env, AUTH_RATE_LIMITER: blocked, EMERGENCY_RATE_LIMITER: blocked };
     const reason = "credential leak suspected";
     const body = { reason, break_glass: await proof(key, "lockdown", reason) };
-    const res = await post(f.env, "/v2/admin/lockdown", body);
+    const res = await post(emergencyEnv, "/v2/admin/lockdown", body);
     assert.equal(res.status, 200);
     const out = (await res.json()) as { lockdown: LockdownRecord; fanout: { notified: number; failed: number; sockets_closed: number }; d1_revoked: boolean };
     assert.equal(out.lockdown.epoch, 1);
@@ -111,6 +114,12 @@ test("break-glass lockdown works with D1 down, closes every room with 4008, and 
     assert.equal((await post(f.env, "/v2/admin/lockdown", body)).status, 409);
 
     // Lift while D1 is down: refused until the cutoff revocation lands.
+    assert.ok(out.lockdown.triggered_at_ms);
+    const cutoff = lockdownCutoffMs(out.lockdown.triggered_at_ms);
+    Date.now = () => cutoff - 1;
+    const windowToken = await f.store.issueTokens("client_ownmesh_cli", "prin_dev", "ownmesh.read");
+    Date.now = () => cutoff + 1;
+    const laterToken = await f.store.issueTokens("client_ownmesh_cli", "prin_dev", "ownmesh.read");
     const liftDown = await post(f.env, "/v2/admin/lockdown/lift", { break_glass: await proof(key, "lift", "") });
     assert.equal(liftDown.status, 409);
     assert.equal(((await liftDown.json()) as { error: string }).error, "revocation_pending");
@@ -122,6 +131,9 @@ test("break-glass lockdown works with D1 down, closes every room with 4008, and 
     assert.deepEqual([liftedBody.lockdown.active, liftedBody.lockdown.epoch, liftedBody.lockdown.revocation_pending], [false, 1, false]);
     // Every token issued before the trigger is revoked; the D1 mirror is updated.
     assert.equal(await f.store.getAccess(f.preLockdown.access_token), null);
+    assert.equal(await f.store.getAccess(windowToken.access_token), null);
+    assert.ok(await f.store.getAccess(laterToken.access_token));
+    assert.equal((await f.store.getPrincipal("prin_dev"))?.revocation_epoch, 2);
     const mirror = f.db.prepare(`SELECT epoch, active FROM lockdown_state WHERE id = 1`).get() as { epoch: number; active: number };
     assert.deepEqual([mirror.epoch, mirror.active], [1, 0]);
     // Traffic flows again.
@@ -133,6 +145,7 @@ test("break-glass lockdown works with D1 down, closes every room with 4008, and 
     const verdict = await verifyAuditExport(ROOM_SECRET, await exported.text());
     assert.deepEqual(verdict.ok && verdict.entries.map((e) => e.kind), ["lockdown.triggered", "lockdown.lifted"]);
   } finally {
+    Date.now = realNow;
     __setTestStore(null);
   }
 });
@@ -255,5 +268,95 @@ test("a warm isolate never serves a stale inactive lockdown after the coordinato
   } finally {
     Date.now = realNow;
     __setTestStore(null);
+  }
+});
+
+
+test("lockdown serializes lift behind trigger fan-out and cleans storage in bounded deletes", async () => {
+  const { store } = sqliteStore();
+  await store.ensureBootstrap();
+  const db = (store as unknown as { db: SqlDatabase }).db;
+  const key = await ed25519Key();
+  const state = kvState();
+  const now = Date.now();
+  for (let i = 0; i < 260; i++) {
+    state.data.set(`bg:expired_${i}`, now - 1);
+    state.data.set(`room:stale_${i}`, 0);
+  }
+  const sizes: number[] = [];
+  const remove = state.storage.delete.bind(state.storage);
+  function checkedDelete(key: string): Promise<boolean>;
+  function checkedDelete(keys: string[]): Promise<number>;
+  function checkedDelete(keys: string | string[]): Promise<boolean | number> {
+    if (typeof keys === "string") return remove(keys);
+    sizes.push(keys.length);
+    assert.ok(keys.length <= 128);
+    return remove(keys);
+  }
+  state.storage.delete = checkedDelete;
+  state.data.set("room:live", now);
+  let releaseFanout!: () => void;
+  let enteredFanout!: () => void;
+  const fanout = new Promise<void>((resolve) => { releaseFanout = resolve; });
+  const entered = new Promise<void>((resolve) => { enteredFanout = resolve; });
+  const coordinator = new LockdownCoordinatorDO(state, {
+    DB: db, SESSION_SECRET: ROOM_SECRET, OWNMESH_BREAK_GLASS_PUBKEY: key.publicHex,
+    DEVICE_ROOM: namespaceOf(() => ({
+      async fetch() {
+        enteredFanout();
+        await fanout;
+        return Response.json({ sockets_closed: 0 });
+      },
+    })),
+  });
+  const control = (path: string, body: Record<string, unknown>) => coordinator.fetch(new Request(`https://lockdown/${path}`, {
+    method: "POST", body: JSON.stringify(body),
+  }));
+  const trigger = control("trigger", { actor: "break_glass", audience: ISSUER, break_glass: await proof(key, "lockdown", "") });
+  const realNow = Date.now;
+  try {
+    await entered;
+    const active = await state.storage.get<LockdownRecord>("lockdown");
+    assert.ok(active?.triggered_at_ms);
+    Date.now = () => lockdownCutoffMs(active.triggered_at_ms!) + 1;
+    const lift = control("lift", { actor: "owner" });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal((await state.storage.get<LockdownRecord>("lockdown"))?.active, true);
+    releaseFanout();
+    assert.equal((await trigger).status, 200);
+    assert.equal((await lift).status, 200);
+    const final = await state.storage.get<LockdownRecord>("lockdown");
+    assert.deepEqual([final?.active, final?.epoch], [false, 1]);
+    assert.equal((await store.getPrincipal("prin_dev"))?.revocation_epoch, 2, "lift does not advance the epoch twice");
+    assert.deepEqual(sizes, [128, 128, 4, 128, 128, 4]);
+  } finally {
+    releaseFanout();
+    Date.now = realNow;
+  }
+});
+
+test("known routes coalesce lockdown state reads while unknown routes skip the coordinator", async () => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const ns = namespaceOf(() => ({
+    async fetch() {
+      await pending;
+      return new Response("{}", { status: 503 });
+    },
+  }));
+  const env = { LOCKDOWN_COORDINATOR: ns };
+  const fetch = (path: string) => worker.fetch(new Request(`${ISSUER}${path}`), env, ctx);
+  try {
+    for (const path of ["/unknown", "/auth/nonexistent", "/settings/webhooks/unknown", "/v2/admin/unknown"]) {
+      assert.equal((await fetch(path)).status, 404);
+    }
+    assert.deepEqual(ns.calls, []);
+    const responses = Promise.all(Array.from({ length: 8 }, () => fetch("/mcp")));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(ns.calls, ["global /state"]);
+    release();
+    assert.ok((await responses).every((response) => response.status === 503));
+  } finally {
+    release();
   }
 });

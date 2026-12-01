@@ -1332,6 +1332,20 @@ test("production-path: DEVICE_ROOM missing fails closed 503 on agent connect (va
   });
 });
 
+async function spotlightedMcpContent(response: Response): Promise<{
+  operation_id: string; correlation_id?: string; status: string; phase?: string; phase_updated_at?: string; data?: unknown;
+}> {
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = await response.json() as { result?: { content: { text: string }[]; structuredContent?: unknown }; error?: unknown };
+  assert.equal(body.error, undefined, JSON.stringify(body.error));
+  assert.equal(body.result?.structuredContent, undefined);
+  const text = body.result?.content[0]?.text ?? "";
+  const payload = text.split("\n").at(2);
+  assert.match(text, /<untrusted-device-output boundary=/);
+  assert.ok(payload, text);
+  return JSON.parse(payload);
+}
+
 test("production-path: DeviceRoom handshake → MCP inject → operation.result updates store → poll", async () => {
   await withStoreAndAdapter(async (store, adapter) => {
     const { publicKeyHex, privateKey } = await ed25519Keypair();
@@ -1354,38 +1368,25 @@ test("production-path: DeviceRoom handshake → MCP inject → operation.result 
     const wenv = workerEnv(adapter, room);
     const createRes = await worker.fetch(
       mcpRpc(
-        "ownmesh_fs_list",
-        { device_id: deviceId, workspace_id: null, path: "/workspace", async: true },
+        "ownmesh_fs_read",
+        { mode: "list", device_id: deviceId, workspace_id: null, path: "/workspace" },
         accessToken,
       ),
       wenv,
       ctx,
     );
     assert.equal(createRes.status, 200, await createRes.clone().text());
-    const created = (await createRes.json()) as {
-      result?: {
-        structuredContent?: {
-          operation_id?: string;
-          status?: string;
-          correlation_id?: string;
-        };
-      };
-      error?: unknown;
-    };
-    assert.equal(created.error, undefined);
-    const opId = created.result?.structuredContent?.operation_id;
-    assert.ok(opId, "operation_id required");
-    assert.ok(
-      created.result?.structuredContent?.status === "pending" ||
-        created.result?.structuredContent?.status === "running",
-    );
+    const created = await spotlightedMcpContent(createRes);
+    const opId = created.operation_id;
+    assert.equal(typeof opId, "string");
+    assert.ok(created.status === "pending" || created.status === "running");
 
     const storedPending = await store.getMcpOperation(opId!);
     assert.ok(storedPending);
     assert.equal(storedPending!.device_id, deviceId);
     const correlation =
       storedPending!.correlation_id ||
-      created.result?.structuredContent?.correlation_id;
+      created.correlation_id;
     assert.ok(correlation);
     assert.ok(room.router.pending.has(correlation!), "DO pending must hold correlation");
 
@@ -1437,23 +1438,15 @@ test("production-path: DeviceRoom handshake → MCP inject → operation.result 
 
     // Poll through worker /mcp — store is sole authority (fresh process has no tracker state).
     const pollRes = await worker.fetch(
-      mcpRpc("ownmesh_get_operation", { operation_id: opId }, accessToken),
+      mcpRpc("ownmesh_ops_read", { mode: "get", operation_id: opId }, accessToken),
       wenv,
       ctx,
     );
     assert.equal(pollRes.status, 200);
-    const polled = (await pollRes.json()) as {
-      result?: {
-        structuredContent?: {
-          status?: string;
-          operation_id?: string;
-          data?: { entries?: string[] };
-        };
-      };
-    };
-    assert.equal(polled.result?.structuredContent?.operation_id, opId);
-    assert.equal(polled.result?.structuredContent?.status, "completed");
-    assert.deepEqual(polled.result?.structuredContent?.data?.entries, ["README.md", "src/"]);
+    const polled = await spotlightedMcpContent(pollRes);
+    assert.equal(polled.operation_id, opId);
+    assert.equal(polled.status, "completed");
+    assert.deepEqual((polled.data as { entries?: string[] }).entries, ["README.md", "src/"]);
   });
 });
 
@@ -1505,16 +1498,6 @@ test("production-path: synchronous MCP uses a bounded authoritative fast path", 
         } satisfies DeviceEnvelope),
       );
     };
-    const content = async (response: Response) => {
-      assert.equal(response.status, 200, await response.clone().text());
-      const body = (await response.json()) as {
-        result?: { structuredContent?: Record<string, unknown> };
-        error?: unknown;
-      };
-      assert.equal(body.error, undefined);
-      return body.result?.structuredContent || {};
-    };
-
     // A result arriving shortly after durable dispatch completes in this call.
     const fastResponder = (async () => {
       const request = await takeRequest();
@@ -1524,15 +1507,15 @@ test("production-path: synchronous MCP uses a bounded authoritative fast path", 
     const fastStarted = Date.now();
     const fastResponse = await worker.fetch(
       mcpRpc(
-        "ownmesh_fs_list",
-        { device_id: deviceId, workspace_id: null, path: "/fast", idempotency_key: "sync-fast" },
+        "ownmesh_fs_read",
+        { mode: "list", device_id: deviceId, workspace_id: null, path: "/fast" },
         accessToken,
       ),
       wenv,
       ctx,
     );
     await fastResponder;
-    const fast = await content(fastResponse);
+    const fast = await spotlightedMcpContent(fastResponse);
     assert.equal(fast.status, "completed");
     assert.equal(fast.phase, "completed");
     assert.match(String(fast.phase_updated_at), /^\d{4}-\d{2}-\d{2}T/);
@@ -1540,10 +1523,10 @@ test("production-path: synchronous MCP uses a bounded authoritative fast path", 
 
     // No result within the fixed window remains durable, pollable pending.
     const timeoutStarted = Date.now();
-    const timeout = await content(await worker.fetch(
+    const timeout = await spotlightedMcpContent(await worker.fetch(
       mcpRpc(
-        "ownmesh_fs_list",
-        { device_id: deviceId, workspace_id: null, path: "/slow", idempotency_key: "sync-timeout" },
+        "ownmesh_fs_read",
+        { mode: "list", device_id: deviceId, workspace_id: null, path: "/slow" },
         accessToken,
       ),
       wenv,
@@ -1576,10 +1559,10 @@ test("production-path: synchronous MCP uses a bounded authoritative fast path", 
       idFromName: (name: string) => ({ toString: () => name, equals: () => false, name }),
       get: () => racingStub,
     } as unknown as DurableObjectNamespace;
-    const race = await content(await worker.fetch(
+    const race = await spotlightedMcpContent(await worker.fetch(
       mcpRpc(
-        "ownmesh_fs_list",
-        { device_id: deviceId, workspace_id: null, path: "/race", idempotency_key: "sync-race" },
+        "ownmesh_fs_read",
+        { mode: "list", device_id: deviceId, workspace_id: null, path: "/race" },
         accessToken,
       ),
       { ...wenv, DEVICE_ROOM: racingNamespace },

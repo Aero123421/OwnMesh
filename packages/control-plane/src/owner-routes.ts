@@ -6,8 +6,8 @@ import {
   handleOwnerPasskeyRegistrationVerify,
   handleOwnerPasskeyVerify,
 } from "./owner-auth.ts";
-import { handlePasskeySettings, routePasskeyManagement } from "./owner-passkey-manage.ts";
-import { recoverPage, routeRecovery } from "./owner-recovery.ts";
+import { handlePasskeySettings, isPasskeyManagementPath, routePasskeyManagement } from "./owner-passkey-manage.ts";
+import { recoverPage, isRecoveryPath, routeRecovery } from "./owner-recovery.ts";
 import type { OwnerAuthEnv } from "./owner-session.ts";
 import { handleNotificationTargets, isNotificationTargetPath } from "./notification-routes.ts";
 import { handlePushSubscription } from "./pwa.ts";
@@ -30,6 +30,12 @@ const GET_ROUTES: Record<string, Handler> = {
   "/recover": (request, _store, _env, issuer) => recoverPage(request, issuer),
   "/settings/passkeys": handlePasskeySettings,
 };
+
+export function isOwnerPath(path: string): boolean {
+  return path === "/login" || path === "/logout" || Object.hasOwn(POST_ROUTES, path) ||
+    Object.hasOwn(GET_ROUTES, path) || isNotificationTargetPath(path) ||
+    isPasskeyManagementPath(path) || isRecoveryPath(path);
+}
 
 /** Built-in owner sign-in, settings, recovery, push, and webhook routes; null for any other path. */
 export function routeOwner(

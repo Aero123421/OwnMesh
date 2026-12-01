@@ -1,19 +1,13 @@
-/**
- * Worker entry for `/mcp` (legacy catalog) and `/mcp/v2` (compact catalog).
- *
- * Both paths share one device router, one approval notifier, and the same
- * route-time bearer lookup, which `handleMcp` reuses instead of re-reading
- * D1 (#338). The router also carries the DeviceRoom completion waker (#359).
- */
+/** Shared Worker entry for the compact MCP catalog at /mcp and /mcp/v2. */
 import type { Env } from "./index.ts";
-import { handleMcp, MCP_SYNC_WAIT_MS, parseMcpMaxTimeoutMs, type OperationRouter } from "./mcp.ts";
+import { MCP_SYNC_WAIT_MS, parseMcpMaxTimeoutMs, type OperationRouter } from "./mcp.ts";
 import { handleMcpV2 } from "./mcp-v2-handler.ts";
 import { notifyApprovalRequired } from "./notification-dispatcher.ts";
 import { createOperationStoreResolver } from "./operation-store.ts";
 import { checkBudget } from "./quota-guard.ts";
 import type { ControlPlaneStore, DeviceRecord } from "./store.ts";
 import { issueTransferTerminalControl } from "./transfer-room.ts";
-import { internalDoHeaders, json, sha256Hex } from "./util.ts";
+import { bearer, internalDoHeaders, json, sha256Hex } from "./util.ts";
 
 type RouteResult = { status: string; detail?: unknown };
 type Bind = { principal_id: string; tenant_id: string };
@@ -31,6 +25,32 @@ export type McpRouteDeps = {
 };
 
 export const MCP_PATHS = new Set(["/mcp", "/mcp/v2"]);
+
+export function configuredCorsOrigin(request: Request, env: Env): string | null {
+  const origin = request.headers.get("origin");
+  return origin && env.OWNMESH_ALLOWED_ORIGINS?.split(",").some((value) => value.trim() === origin) ? origin : null;
+}
+
+export function withCors(response: Response, origin: string): Response {
+  const headers = new Headers(response.headers);
+  headers.set("access-control-allow-origin", origin);
+  headers.set("access-control-expose-headers", "Mcp-Session-Id, WWW-Authenticate");
+  headers.append("vary", "Origin");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+export function corsPreflight(request: Request): Response {
+  const requested = request.headers.get("access-control-request-headers")?.toLowerCase().split(/,\s*/) ?? [];
+  const headers = ["Authorization", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version"];
+  for (const modern of ["Mcp-Method", "Mcp-Name"]) {
+    if (requested.includes(modern.toLowerCase())) headers.push(modern);
+  }
+  return new Response(null, { status: 204, headers: {
+    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-allow-headers": headers.join(", "),
+    vary: "Access-Control-Request-Headers",
+  } });
+}
 
 /** Grace on top of the DO-side wait so the Worker sees the DO's own timeout. */
 const WAIT_FETCH_GRACE_MS = 1_000;
@@ -93,7 +113,7 @@ export async function serveMcp(
     return json({ error: "origin_not_allowed" }, { status: 403 });
   }
   // Bind principal/tenant from the bearer at route time (store re-checks device).
-  const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
+  const token = bearer(request) ?? "";
   const access = token ? await store.getAccess(token) : null;
   const bind = access ? { principal_id: access.principal, tenant_id: access.tenant_id } : undefined;
   const router: OperationRouter = {
@@ -130,7 +150,5 @@ export async function serveMcp(
       return response.ok;
     } : undefined,
   };
-  return url.pathname === "/mcp/v2"
-    ? handleMcpV2(request, store, url, router, opts)
-    : handleMcp(request, store, url, router, opts);
+  return handleMcpV2(request, store, url, router, opts);
 }

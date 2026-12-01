@@ -35,7 +35,7 @@ test("#339: endpoints answer non-object JSON with 400-class errors instead of 50
   try {
     const env = { SESSION_SECRET: "hardening-session-secret-0123456789", OWNMESH_DEV_AUTH_BYPASS: "false" };
     const mcp = await worker.fetch(jsonRequest("/mcp", "null"), env, ctx);
-    assert.equal(mcp.status, 200);
+    assert.equal(mcp.status, 400);
     assert.equal(((await mcp.json()) as { error: { code: number } }).error.code, -32600);
     for (const path of ["/oauth/token", "/oauth/register", "/oauth/revoke"]) {
       const response = await worker.fetch(jsonRequest(path, "null"), env, ctx);

@@ -16,7 +16,7 @@
  */
 import { adminMetrics } from "./admin-metrics.ts";
 import { routeContainment, type ContainmentEnv } from "./device-containment.ts";
-import { lockdownActive, verifyBreakGlassSignature, type LockdownRecord } from "./lockdown-coordinator.ts";
+import { LOCKDOWN_GATE_CACHE_MS, lockdownActive, lockdownCutoffMs, verifyBreakGlassSignature, type LockdownRecord } from "./lockdown-coordinator.ts";
 import { ownerSessionFromRequest } from "./owner-session.ts";
 import { authenticateAdmin, sessionPostdates, type AdminAuthOptions } from "./sre-auth.ts";
 import type { ControlPlaneStore } from "./store.ts";
@@ -34,8 +34,25 @@ export type SreEnv = ContainmentEnv & {
   AUDIT_ARCHIVE?: { put(key: string, value: string, options?: unknown): Promise<unknown> };
 };
 
-export const LOCKDOWN_GATE_CACHE_MS = 1_000;
+export { LOCKDOWN_GATE_CACHE_MS };
 const gateCache = new WeakMap<object, { at: number; record: LockdownRecord }>();
+const inFlightLockdownState = new WeakMap<object, Promise<LockdownRecord>>();
+const LOCKDOWN = "/v2/admin/lockdown";
+const LOCKDOWN_LIFT = "/v2/admin/lockdown/lift";
+const ADMIN_PATHS = new Set([LOCKDOWN, LOCKDOWN_LIFT, "/v2/admin/audit/export", "/v2/admin/metrics"]);
+const CONTAINMENT_PATH = /^\/v1\/devices\/[A-Za-z0-9_-]{1,128}\/(contain|wipe-ack)$/;
+
+export function isSrePath(path: string): boolean {
+  return ADMIN_PATHS.has(path) || CONTAINMENT_PATH.test(path);
+}
+
+export function isLockdownMutation(path: string, method: string): boolean {
+  return method === "POST" && (path === LOCKDOWN || path === LOCKDOWN_LIFT);
+}
+
+function recoveryCutoff(record: LockdownRecord): number {
+  return record.triggered_at_ms === null ? Number.MAX_SAFE_INTEGER : lockdownCutoffMs(record.triggered_at_ms);
+}
 
 function coordinator(env: SreEnv): DurableObjectStub | null {
   const ns = env.LOCKDOWN_COORDINATOR;
@@ -49,20 +66,35 @@ function coordinator(env: SreEnv): DurableObjectStub | null {
  */
 export async function lockdownState(env: SreEnv, opts: { fresh?: boolean } = {}): Promise<LockdownRecord | null> {
   const ns = env.LOCKDOWN_COORDINATOR;
-  const stub = coordinator(env);
-  if (!ns || !stub) return null;
+  if (!ns) return null;
   const cached = gateCache.get(ns);
   const now = Date.now();
   if (!opts.fresh && cached && now - cached.at < LOCKDOWN_GATE_CACHE_MS) return cached.record;
-  try {
-    const res = await stub.fetch(new Request("https://lockdown/state"));
+  const pending = inFlightLockdownState.get(ns);
+  if (pending) return pending;
+
+  const read = Promise.resolve().then(async () => {
+    const res = await ns.get(ns.idFromName("global")).fetch(new Request("https://lockdown/state"));
     if (!res.ok) throw new Error(`lockdown_state_${res.status}`);
-    const record = ((await res.json()) as { lockdown: LockdownRecord }).lockdown;
-    gateCache.set(ns, { at: now, record });
+    const { lockdown } = await res.json<{ lockdown: LockdownRecord }>();
+    if (!lockdown || typeof lockdown.active !== "boolean" || typeof lockdown.revocation_pending !== "boolean" ||
+        !Number.isSafeInteger(lockdown.epoch) ||
+        !(lockdown.expires_at_ms === null || Number.isSafeInteger(lockdown.expires_at_ms)) ||
+        !(lockdown.triggered_at_ms === null || Number.isSafeInteger(lockdown.triggered_at_ms))) {
+      throw new Error("invalid_lockdown_state");
+    }
+    return lockdown;
+  });
+  inFlightLockdownState.set(ns, read);
+  try {
+    const record = await read;
+    if (inFlightLockdownState.get(ns) === read) gateCache.set(ns, { at: now, record });
     return record;
   } catch (error) {
-    gateCache.delete(ns);
+    if (inFlightLockdownState.get(ns) === read) gateCache.delete(ns);
     throw error;
+  } finally {
+    if (inFlightLockdownState.get(ns) === read) inFlightLockdownState.delete(ns);
   }
 }
 
@@ -105,7 +137,7 @@ export async function lockdownGate(
     const store = lazyStore();
     const session = await ownerSessionFromRequest(request, store, env, issuer);
     if (!session) return json({ error: "unauthorized" }, { status: 401, noStore: true });
-    const postdates = await sessionPostdates(store, session.sessionId, record.triggered_at_ms ?? Number.MAX_SAFE_INTEGER);
+    const postdates = await sessionPostdates(store, session.sessionId, recoveryCutoff(record));
     return postdates ? null : sessionPredates();
   } catch {
     return json({ error: "storage_unavailable" }, { status: 503, noStore: true });
@@ -137,7 +169,10 @@ async function forward(env: SreEnv, path: "/trigger" | "/lift", body: Record<str
   } catch {
     return json({ error: "lockdown_coordinator_unavailable" }, { status: 503, noStore: true });
   } finally {
-    if (env.LOCKDOWN_COORDINATOR) gateCache.delete(env.LOCKDOWN_COORDINATOR);
+    if (env.LOCKDOWN_COORDINATOR) {
+      gateCache.delete(env.LOCKDOWN_COORDINATOR);
+      inFlightLockdownState.delete(env.LOCKDOWN_COORDINATOR);
+    }
   }
   return new Response(res.body, { status: res.status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
@@ -148,13 +183,13 @@ async function handleLockdownPost(
   issuer: string,
   lazyStore: () => ControlPlaneStore,
   lift: boolean,
-  auth: AdminAuthOptions,
+  limitEmergency: () => Promise<Response | null>,
 ): Promise<Response> {
   let body: Record<string, unknown>;
   try {
     body = await readRequestJsonLimited<Record<string, unknown>>(request, 4096);
   } catch {
-    return json({ error: "invalid_request" }, { status: 400, noStore: true });
+    return await limitEmergency() ?? json({ error: "invalid_request" }, { status: 400, noStore: true });
   }
   const passthrough = lift ? {} : { reason: body.reason, ttl_ms: body.ttl_ms };
   if (body.break_glass !== undefined) {
@@ -163,11 +198,14 @@ async function handleLockdownPost(
     const reason = !lift && typeof body.reason === "string" ? body.reason.slice(0, 256) : "";
     const ttl = lift ? undefined : body.ttl_ms;
     const verdict = await verifyBreakGlassSignature(env.OWNMESH_BREAK_GLASS_PUBKEY, lift ? "lift" : "lockdown", audience, body.break_glass, reason, ttl);
-    if (!verdict.ok) return json({ error: verdict.error }, { status: verdict.status, noStore: true });
+    if (!verdict.ok) return await limitEmergency() ?? json({ error: verdict.error }, { status: verdict.status, noStore: true });
     return forward(env, lift ? "/lift" : "/trigger", {
       ...passthrough, actor: "break_glass", audience: new URL(issuer).origin, break_glass: body.break_glass,
     });
   }
+  const limited = await limitEmergency();
+  if (limited) return limited;
+  const auth = await currentAdminAuth(env);
   const store = lazyStore();
   const actor = await authenticateAdmin(request, store, env, issuer, { ...auth, mutating: true, ownerOnly: true });
   if (actor instanceof Response) return actor;
@@ -179,7 +217,7 @@ async function handleLockdownPost(
     } catch {
       return stateUnavailable();
     }
-    if (record?.triggered_at_ms && !(await sessionPostdates(store, actor.session_id, record.triggered_at_ms))) return sessionPredates();
+    if (record?.triggered_at_ms && !(await sessionPostdates(store, actor.session_id, recoveryCutoff(record)))) return sessionPredates();
   }
   return forward(env, lift ? "/lift" : "/trigger", { ...passthrough, actor: "owner" });
 }
@@ -196,6 +234,15 @@ async function readAuthorized(
   return actor instanceof Response ? actor : { store };
 }
 
+async function currentAdminAuth(env: SreEnv): Promise<AdminAuthOptions> {
+  try {
+    const record = await lockdownState(env);
+    return record && lockdownActive(record) ? { notBeforeMs: recoveryCutoff(record) } : {};
+  } catch {
+    return { notBeforeMs: Number.MAX_SAFE_INTEGER };
+  }
+}
+
 /** SRE routes; null for every other path. `lazyStore` is only called on store-backed paths. */
 export async function routeSre(
   request: Request,
@@ -203,22 +250,15 @@ export async function routeSre(
   url: URL,
   issuer: string,
   lazyStore: () => ControlPlaneStore,
+  limitEmergency: () => Promise<Response | null>,
 ): Promise<Response | null> {
   const path = url.pathname;
-  const containment = /^\/v1\/devices\/[^/]+\/(contain|wipe-ack)$/.test(path);
-  if (!containment && !path.startsWith("/v2/admin/")) return null;
-  // These routes run ahead of the kill-switch gate, so they apply it themselves:
-  // during a lockdown only owner sessions opened after the trigger (or break-glass) act.
-  let auth: AdminAuthOptions;
-  try {
-    const record = await lockdownState(env);
-    auth = record && lockdownActive(record) && record.triggered_at_ms !== null ? { notBeforeMs: record.triggered_at_ms } : {};
-  } catch {
-    auth = { notBeforeMs: Number.MAX_SAFE_INTEGER }; // state unknown: fail closed for every credential
+  if (!isSrePath(path)) return null;
+  if (isLockdownMutation(path, request.method)) {
+    return handleLockdownPost(request, env, issuer, lazyStore, path === LOCKDOWN_LIFT, limitEmergency);
   }
-  if (containment) return routeContainment(request, env, lazyStore(), issuer, url, auth);
-  if (path === "/v2/admin/lockdown" && request.method === "POST") return handleLockdownPost(request, env, issuer, lazyStore, false, auth);
-  if (path === "/v2/admin/lockdown/lift" && request.method === "POST") return handleLockdownPost(request, env, issuer, lazyStore, true, auth);
+  const auth = await currentAdminAuth(env);
+  if (CONTAINMENT_PATH.test(path)) return routeContainment(request, env, lazyStore(), issuer, url, auth);
   if (request.method !== "GET") return json({ error: "method_not_allowed" }, { status: 405, noStore: true });
   if (path === "/v2/admin/lockdown") {
     const authorized = await readAuthorized(request, env, issuer, lazyStore, auth);
