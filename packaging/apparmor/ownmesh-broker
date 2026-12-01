@@ -48,17 +48,44 @@ profile ownmesh-broker /usr/lib/ownmesh/ownmesh-broker flags=(attach_disconnecte
   # Pre-approved exact commands inherit the network denial.
   /** Cx -> approved,
 
+  # Approved commands get no blanket capability grant: they cannot exceed the
+  # broker's own capability set, and they cannot rewrite OwnMesh config,
+  # state, installed binaries, or the broker socket directory.
   profile approved flags=(attach_disconnected) {
     include <abstractions/base>
     deny network inet,
     deny network inet6,
     deny network packet,
     network unix,
-    capability,
+    capability chown,
+    capability dac_override,
+    capability fowner,
+    capability fsetid,
+    capability kill,
+    capability setgid,
+    capability setuid,
     deny capability sys_module,
+    deny capability sys_rawio,
     deny capability net_admin,
     deny capability net_raw,
     / r,
     /** rwlkmix,
+    # w on the parents blocks renaming these trees out from under the denies.
+    deny /etc/ w,
+    deny /var/lib/ w,
+    deny /usr/lib/ w,
+    deny /run/ w,
+    deny /etc/ownmesh{,/,/**} wlk,
+    deny /var/lib/ownmesh{,/,/**} wlk,
+    # Approved commands cannot read the broker secret, the capability signing
+    # key, the replay ledger, or their transient copies. The read-deny stops at
+    # the files directly in these directories (`*` does not cross `/`) because
+    # every approved command executes from the broker's staged copy in
+    # private/staged/, which must stay readable to this profile.
+    deny /var/lib/ownmesh/{,*} r,
+    deny /var/lib/ownmesh/broker/{,*} r,
+    deny /var/lib/ownmesh/broker/private/{,*} r,
+    deny /usr/lib/ownmesh{,/,/**} wlk,
+    deny /run/ownmesh{,/,/**} wlk,
   }
 }

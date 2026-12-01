@@ -5,9 +5,7 @@
 //! (immutable plans, hash-bound overwrite only, exact-once finalize) are easier to
 //! audit as a unit.
 //!
-//! Behavior is unchanged; only the file boundary moved. This is a child module
-//! of `runtime`, so it reaches `DaemonRuntime`'s private state directly, and
-//! handlers are `pub(super)` because the dispatch table lives in the parent.
+//! Byte-touching handlers first pass `gate_transfer_end`; dispatch is in `runtime`.
 
 use super::{
     app_error, base64_decode_strict, base64_standard, fs_err, json, parse_params, sha256_hex,
@@ -92,7 +90,7 @@ impl DaemonRuntime {
             source_relative_path: p.source_path,
             destination_relative_path: p.destination_path,
         };
-        binding.validate().map_err(Self::transfer_error)?;
+        self.gate_transfer_end(&binding, Some("source"), &authority)?;
         // Source planning owns only source custody.  The destination Agent
         // performs its own workspace/no-replace preflight and later obtains the
         // destination lease.  Resolving a remote destination root here would
@@ -213,7 +211,7 @@ impl DaemonRuntime {
                 message: "source preflight is not bound to the authenticated Agent identity".into(),
             });
         }
-        binding.validate().map_err(Self::transfer_error)?;
+        self.gate_transfer_end(&binding, Some("source"), &authority)?;
         let source = self.workspace_for(Some(&source_workspace_id))?;
         let source_handle = source
             .open_verified_read(Path::new(&binding.source_relative_path))
@@ -396,7 +394,7 @@ impl DaemonRuntime {
                     .into(),
             });
         }
-        binding.validate().map_err(Self::transfer_error)?;
+        self.gate_transfer_end(&binding, Some("destination"), &authority)?;
         let workspace = self.workspace_for(Some(&binding.destination_workspace_id))?;
         let destination = workspace
             .resolve(Path::new(&binding.destination_relative_path))
@@ -561,6 +559,7 @@ impl DaemonRuntime {
                 message: "transfer start plan hash mismatch".into(),
             });
         }
+        self.gate_transfer_end(plan.binding(), Some(&p.role), &authority)?;
         if p.role == "source" {
             let source = self.workspace_for(Some(&workspace_id))?;
             let source_handle = source
@@ -599,7 +598,7 @@ impl DaemonRuntime {
     }
 
     fn transfer_plan_for(
-        &self,
+        &mut self,
         plan_id: &str,
         authority: &TransferAuthority,
         role: Option<&str>,
@@ -613,7 +612,8 @@ impl DaemonRuntime {
                 message: "transfer plan was not found".into(),
             })?;
         Self::verify_local_transfer_identity(&plan, authority, role)?;
-        Ok(plan)
+        self.gate_transfer_end(plan.binding(), role, authority)
+            .map(|()| plan)
     }
 
     pub(super) async fn handle_transfer_source_open(

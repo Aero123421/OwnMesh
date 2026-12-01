@@ -59,8 +59,14 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "LESSOPEN",
     "LESSCLOSE",
     "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
     "RUBYOPT",
+    "RUBYLIB",
     "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
     "RUSTC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
@@ -72,6 +78,17 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
     "XDG_RUNTIME_DIR",
+    // Relocating the home, config, data, or cache root makes tools load
+    // attacker-chosen dotfiles, plugins, or cached code (`.gitconfig`,
+    // `.npmrc`, `.cargo/config.toml`, `%APPDATA%\npm`, ...). Children inherit
+    // the daemon's own values through the base allowlist instead.
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
     "SSH_AUTH_SOCK",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -146,11 +163,6 @@ pub fn sanitize_caller_env<S: BuildHasher>(
         if is_denied_env_key(key) {
             return Err(ExecError::Spawn(format!(
                 "environment variable '{key}' is denied by execution policy"
-            )));
-        }
-        if value.contains('\0') {
-            return Err(ExecError::Spawn(format!(
-                "environment variable '{key}' has an invalid value"
             )));
         }
         sanitized.insert(key.to_owned(), value.to_owned());
@@ -292,6 +304,51 @@ mod tests {
         }
         for key in ["RUST_LOG", "CARGO_TERM_COLOR", "GIT_AUTHOR_NAME", "LESS"] {
             assert!(!is_denied_env_key(key), "{key} must stay allowed");
+        }
+    }
+
+    #[test]
+    fn denylist_blocks_interpreter_loader_and_home_relocation() {
+        for key in [
+            "PERL5LIB",
+            "PERL5OPT",
+            "RUBYLIB",
+            "RUBYOPT",
+            "NODE_PATH",
+            "NODE_EXTRA_CA_CERTS",
+            "JAVA_TOOL_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "HOME",
+            "home",
+            "USERPROFILE",
+            "APPDATA",
+            "LocalAppData",
+        ] {
+            assert!(is_denied_env_key(key), "expected {key} to be denied");
+            let env = HashMap::from([(key.to_owned(), "evil".to_owned())]);
+            assert!(
+                sanitize_caller_env(&env).is_err(),
+                "sanitize_caller_env must reject {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_home_survives_while_caller_home_is_refused() {
+        let env = build_sanitized_env(&HashMap::<String, String>::new()).unwrap();
+        for key in ["HOME", "APPDATA", "LOCALAPPDATA"] {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(key)),
+                std::env::var_os(key).as_ref(),
+                "the daemon's own {key} stays in the child base environment"
+            );
+            let overlay = HashMap::from([(key.to_owned(), "/tmp/attacker".to_owned())]);
+            assert!(build_sanitized_env(&overlay).is_err(), "{key}");
         }
     }
 

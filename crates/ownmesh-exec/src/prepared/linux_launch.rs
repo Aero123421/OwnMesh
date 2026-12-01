@@ -103,6 +103,11 @@ pub(super) fn linux_descriptor_command(
     let mut environment = crate::env_sanitize::build_sanitized_env(overlay)?;
     if let Some((_, tmp)) = &sandbox {
         environment.insert("TMPDIR".into(), tmp.as_os_str().to_owned());
+        environment.extend(
+            crate::sandbox::SANDBOX_GIT_ENV
+                .iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
     }
     let mut env = Vec::with_capacity(environment.len());
     for (key, value) in environment {

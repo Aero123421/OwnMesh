@@ -2,16 +2,18 @@
 //!
 //! [`is_safe_dev_command`] recognizes structured argv that only inspects
 //! workspace metadata (`git status`, metadata-only `git log`, `ls`, `stat`,
-//! ...) or reads explicitly named files (`cat`). The resulting
+//! ...). The resulting
 //! [`TAG_SAFE_DEV_COMMAND`] is a server-computed machine fact; it never
 //! authorizes anything alone. The Developer preset auto-allows a tagged
 //! command only when the daemon also attaches an enforceable read-only OS
 //! sandbox and tags [`TAG_SANDBOX_ENFORCED`].
 //!
 //! Auto-run must not bypass the Developer preset's sensitive-read and
-//! execution-trap guards, so the set deliberately excludes recursive or
-//! bulk content dumpers (`rg`, `grep`, `diff`, `git diff`/`show`/`blame`,
-//! `git log -p`), whose output cannot be screened per file, and every tool
+//! execution-trap guards, so the set deliberately excludes content readers
+//! (`cat`, `head`, `rg`, `grep`, `diff`, `git diff`/`show`/`blame`,
+//! `git log -p`): an operand can be a symlink to a credential or name a path
+//! outside the screened set, so their output cannot be screened per file. It
+//! also excludes every tool
 //! that executes workspace-controlled code or config (`cargo check`/`test`/
 //! `clippy` run build scripts and proc-macros; any `cargo` honors a workspace
 //! `.cargo/config.toml`).
@@ -31,9 +33,8 @@ pub const TAG_SAFE_DEV_COMMAND: &str = "safe_dev_command";
 /// can enforce (launch fails closed otherwise).
 pub const TAG_SANDBOX_ENFORCED: &str = "sandbox_enforced";
 
-/// Metadata tools plus `cat`, whose explicit operands the daemon screens for
-/// credential-like names before it lifts the command.
-const PLAIN_TOOLS: &[&str] = &["ls", "cat", "wc", "pwd", "stat", "du"];
+/// Metadata-only tools: none of them prints file contents.
+const PLAIN_TOOLS: &[&str] = &["ls", "wc", "pwd", "stat", "du"];
 /// Git subcommands that print no file contents for any argument (paired with
 /// [`GIT_REJECTED_FLAGS`]).
 const GIT_METADATA_SUBCOMMANDS: &[&str] = &["rev-parse", "ls-files", "shortlog", "describe"];
@@ -48,6 +49,7 @@ const GIT_REJECTED_FLAGS: &[&str] = &[
     "--receive-pack",
     "--open-files-in-pager",
     "--config-env",
+    "--help",
 ];
 /// `git status` options; `-v`/`--verbose` (and abbreviations) print diffs.
 const GIT_STATUS_FLAGS: &[&str] = &[
@@ -173,7 +175,15 @@ fn git_is_safe(args: &[String]) -> bool {
         return false;
     }
     match subcommand.as_str() {
-        "status" => options_allowed(rest, GIT_STATUS_FLAGS, true),
+        // Any `--ignore-submodules` mode but `all` lets Git enter submodules,
+        // whose own config is never inspected.
+        "status" => {
+            options_allowed(rest, GIT_STATUS_FLAGS, true)
+                && !rest.iter().any(|arg| {
+                    arg.strip_prefix("--ignore-submodules=")
+                        .is_some_and(|mode| mode != "all")
+                })
+        }
         "log" => options_allowed(rest, GIT_LOG_FLAGS, true),
         "branch" => options_allowed(rest, GIT_BRANCH_FLAGS, false),
         other => GIT_METADATA_SUBCOMMANDS.contains(&other),
@@ -239,6 +249,8 @@ mod tests {
     fn metadata_inspection_commands_are_tagged() {
         assert!(safe("git", &["status"]));
         assert!(safe("git", &["status", "--porcelain=v2", "-b"]));
+        assert!(safe("git", &["status", "--ignore-submodules"]));
+        assert!(safe("git", &["status", "--ignore-submodules=all"]));
         assert!(safe("git", &["log", "--oneline", "-n", "5"]));
         assert!(safe("git", &["log", "-n5", "--format=%H %s", "main"]));
         assert!(safe("git", &["log", "-20", "--name-status", "--", "src"]));
@@ -252,7 +264,6 @@ mod tests {
         assert!(safe("stat", &["Cargo.toml"]));
         assert!(safe("wc", &["-l", "README.md"]));
         assert!(safe("du", &["-sh", "."]));
-        assert!(safe("cat", &["README.md"]));
         assert!(safe("GIT.EXE", &["status"]));
     }
 
@@ -262,6 +273,8 @@ mod tests {
             ("rg", &["-n", "TODO", "src"][..]),
             ("grep", &["-r", "TODO", "."]),
             ("diff", &["a", "b"]),
+            ("cat", &["README.md"]),
+            ("cat", &["link-to-ssh-key"]),
             ("head", &["README.md"]),
             ("tail", &["README.md"]),
             ("git", &["diff"]),
@@ -284,6 +297,9 @@ mod tests {
             ("git", &["status", "--verbose"]),
             ("git", &["status", "--verb"]),
             ("git", &["status", "-sv"]),
+            ("git", &["status", "--ignore-submodules=none"]),
+            ("git", &["status", "--ignore-submodules=dirty"]),
+            ("git", &["status", "--ignore-submodules=untracked"]),
             ("git", &["branch", "new-branch"]),
             ("git", &["branch", "-D", "main"]),
             ("git", &["branch", "--edit-description"]),

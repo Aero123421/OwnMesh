@@ -3658,10 +3658,7 @@ path or install the tool so detection and execution agree",
             .iter()
             .flat_map(|(invocation, backing)| [invocation.as_path(), backing.as_path()])
             .collect();
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from);
-        let protected = runtime_sandbox::ProtectedTrees::new(&self.paths, home.as_deref());
+        let protected = self.protected_trees();
         let candidate = runtime_sandbox::ExecCandidate {
             kind,
             requested_program: &requested_program,
@@ -3669,6 +3666,7 @@ path or install the tool so detection and execution agree",
             elevated: p.elevated,
             executables: &executables,
             workspace_root: workspace_root.as_deref(),
+            cwd,
             has_caller_env: !p.env.is_empty(),
             protected: &protected,
         };
@@ -7962,9 +7960,9 @@ fn fs_err(err: ownmesh_fs::FsError) -> IpcError {
             // that their optimistic precondition became stale.
             message: "file changed since it was read".into(),
         },
-        ownmesh_fs::FsError::GitWorktreeOutsideWorkspace => IpcError::Remote {
+        error if error.is_policy_refusal() => IpcError::Remote {
             code: app_error::POLICY_DENIED,
-            message: "git worktree is outside the selected workspace".into(),
+            message: error.to_string(),
         },
         other => IpcError::Remote {
             code: app_error::INTERNAL,

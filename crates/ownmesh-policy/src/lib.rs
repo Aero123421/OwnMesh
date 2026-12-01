@@ -254,17 +254,21 @@ pub fn is_execution_trap_path(path: &str) -> bool {
         return true;
     }
 
-    if segments
-        .windows(2)
-        .any(|pair| pair[0] == ".git" && pair[1] == "hooks")
-    {
+    // Any `.git` component (the git directory, or a `sub/.git` gitdir pointer
+    // file that redirects Git to attacker-chosen config and hooks) and any
+    // bare-repository `<name>.git` component: everything below them is Git
+    // metadata whose contents can trigger code execution on the next `git` run.
+    if segments.iter().any(|segment| {
+        segment
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext == "git")
+    }) {
         return true;
     }
 
     matches!(
         segments.as_slice(),
-        [.., ".git", "config"]
-            | [.., ".cargo", "config.toml" | "config"]
+        [.., ".cargo", "config.toml" | "config"]
             | [.., ".gitmodules" | ".envrc" | "makefile" | "gnumakefile"]
     )
 }
@@ -868,11 +872,11 @@ pub fn operation_forbids_grant_lift(facts: &OperationFacts) -> bool {
     if facts.capability.trim() == CAPABILITY_COMMAND_RUN_UNSANDBOXED {
         return true;
     }
-    if facts
-        .tags
-        .iter()
-        .any(|tag| tag == TAG_WRITES_EXECUTION_TRAP || tag == TAG_WRITES_SENSITIVE_LOCATION)
-    {
+    if facts.tags.iter().any(|tag| {
+        tag == TAG_WRITES_EXECUTION_TRAP
+            || tag == TAG_WRITES_SENSITIVE_LOCATION
+            || tag == TAG_READS_SENSITIVE_LOCATION
+    }) {
         return true;
     }
     facts.capability.trim() == "filesystem.write"
@@ -1805,6 +1809,76 @@ mod tests {
         );
     }
 
+    /// A broad prefix read grant must never silently lift the credential-read
+    /// `Ask` for `<prefix>/.env` or an SSH key inside the granted tree.
+    #[test]
+    fn read_grants_never_lift_sensitive_location_reads() {
+        let approved = OperationFacts {
+            capability: "filesystem.read".into(),
+            kind: "file".into(),
+            path: Some("proj".into()),
+            workspace_relative: true,
+            workspace_id: Some("ws_default".into()),
+            tool: Some("fs_read".into()),
+            ..Default::default()
+        };
+        let grants = vec![
+            StoredGrant::from(
+                temporary_grant_from_facts(
+                    "g-read".into(),
+                    "user-1".into(),
+                    9_999_999_999,
+                    &approved,
+                )
+                .expect("scoped grant"),
+            ),
+            StoredGrant::from(sample_bounded_grant(&["fs_read"], None)),
+        ];
+        for path in ["proj/.env", "proj/keys/id_ed25519"] {
+            let sensitive = OperationFacts {
+                path: Some(path.into()),
+                tags: vec![TAG_READS_SENSITIVE_LOCATION.into()],
+                ..approved.clone()
+            };
+            assert!(operation_forbids_grant_lift(&sensitive));
+            assert!(
+                temporary_grant_from_facts(
+                    "g-mint".into(),
+                    "user-1".into(),
+                    9_999_999_999,
+                    &sensitive
+                )
+                .is_err(),
+                "{path}: a sensitive read must not mint a reusable grant"
+            );
+            for preset in [AccessPreset::WorkspaceOnly, AccessPreset::Recommended] {
+                let v = evaluate_with_grants(
+                    &preset_document(preset),
+                    &sensitive,
+                    &grants,
+                    1_700_000_000,
+                    "user-1",
+                    Some("dev_1"),
+                );
+                assert_eq!(v.decision, Decision::Ask, "{path} {preset:?}: {v:?}");
+            }
+        }
+        // An ordinary read in the granted tree is unaffected.
+        let ordinary = OperationFacts {
+            path: Some("proj/src/main.rs".into()),
+            ..approved.clone()
+        };
+        let v = evaluate_with_grants(
+            &preset_document(AccessPreset::WorkspaceOnly),
+            &ordinary,
+            &grants,
+            1_700_000_000,
+            "user-1",
+            Some("dev_1"),
+        );
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    }
+
     /// Restricted presets confirm credential-like reads (§7.1); full access does not.
     #[test]
     fn restricted_presets_ask_before_reading_sensitive_paths() {
@@ -2181,6 +2255,15 @@ mod tests {
             "./.cargo/config.toml",
             r".cargo\config.toml",
             "sub/.cargo/config",
+            // Every `.git` component, including a gitdir pointer file.
+            ".git",
+            "sub/.git",
+            r"vendor\lib\.git",
+            ".git/HEAD",
+            ".git/info/attributes",
+            ".git/hooks_backup/pre-commit",
+            "mirror.git/config",
+            "mirror.git/hooks/post-update",
         ] {
             assert!(
                 is_execution_trap_path(trap),
@@ -2197,8 +2280,10 @@ mod tests {
             "README.md",
             "Makefile.bak",
             "my_Makefile",
-            ".git/HEAD",
-            ".git/hooks_backup/pre-commit",
+            ".gitignore",
+            ".gitattributes",
+            "src/git/mod.rs",
+            ".github/workflows/ci.yml",
             ".vscode_backup/tasks.json",
             ".claude_notes/plan.md",
             ".cursor_old/mcp.json",
