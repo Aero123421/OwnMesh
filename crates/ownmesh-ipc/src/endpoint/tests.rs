@@ -203,6 +203,11 @@ mod windows {
                 "spelling {spelling} did not normalize"
             );
         }
+        assert_eq!(
+            Endpoint::default_for(Path::new(r"C:\Équipe\run"), IpcBus::Daemon),
+            Endpoint::default_for(Path::new(r"C:\équipe\run"), IpcBus::Daemon),
+            "Unicode case pairs must resolve to the same Windows pipe"
+        );
     }
 
     #[test]

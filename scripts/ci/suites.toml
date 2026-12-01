@@ -48,21 +48,28 @@ commands = [
 timeout_minutes = 10
 
 [platform-windows]
-description = "Windows compile compatibility + affected native link/run evidence (CI invokes via run.py platform-windows)"
+description = "Windows compile compatibility + affected native link/run + Scheduled Task/IPC lifecycle evidence (CI invokes via run.py platform-windows)"
 commands = [
   "cargo check --workspace --all-targets --locked",
   "cargo test --locked -p ownmesh-fs --lib",
   "cargo test --locked -p ownmesh-ipc --lib",
   "cargo test --locked -p ownmesh-ipc windows_rejects_foreign_owned_state_directory_before_hardening -- --ignored",
+  "cargo test --locked -p ownmesh -- commands::service",
+  "cargo test --locked -p ownmesh-update --lib",
+  "cargo test --locked -p ownmesh-identity --lib",
+  "cargo build --locked -p ownmesh -p ownmeshd",
+  "python3 scripts/tests/test_windows_service_lifecycle.py",
 ]
-timeout_minutes = 15
+timeout_minutes = 20
 
 [platform-macos]
 description = "macOS compile compatibility + affected native link/run + LaunchAgent lifecycle evidence (CI invokes via run.py platform-macos)"
 commands = [
   "cargo check --workspace --all-targets --locked",
   "cargo test --locked -p ownmesh-fs --lib",
+  "cargo test --locked -p ownmesh-fs --test security_path",
   "cargo test --locked -p ownmesh-ipc --lib",
+  "cargo test --locked -p ownmesh-ipc --test long_runtime_paths",
   "cargo test --locked -p ownmesh -- commands::service",
   "cargo build --locked -p ownmesh -p ownmeshd",
   "python3 scripts/tests/test_macos_service_lifecycle.py",

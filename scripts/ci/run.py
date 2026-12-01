@@ -46,7 +46,10 @@ def load_suites() -> dict:
 
 def run_command(cmd: str) -> int:
     print(f"+ {cmd}", flush=True)
-    proc = subprocess.run(shlex.split(cmd), cwd=str(ROOT), check=False)
+    argv = shlex.split(cmd)
+    if argv and argv[0] == "python3":
+        argv[0] = sys.executable
+    proc = subprocess.run(argv, cwd=str(ROOT), check=False)
     return proc.returncode
 
 

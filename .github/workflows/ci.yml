@@ -180,7 +180,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.rust_platform_windows == 'true' || needs.plan.outputs.full == 'true'
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -196,6 +196,8 @@ jobs:
       # Compile compat + affected native link/run evidence are single-sourced
       # from scripts/ci/suites.toml [platform-windows] via the canonical runner.
       - name: Windows compat + affected native via canonical runner
+        env:
+          OWNMESH_REQUIRE_WINDOWS_SERVICE_TEST: "1"
         run: python3 scripts/ci/run.py platform-windows
         shell: bash
 

@@ -376,7 +376,7 @@ fn normalize_windows_path(raw: &str) -> String {
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>()
         .join("\\");
-    format!("{root}{collapsed}").to_ascii_lowercase()
+    format!("{root}{collapsed}").to_lowercase()
 }
 
 #[cfg(test)]
