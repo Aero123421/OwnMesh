@@ -134,7 +134,7 @@ async fn interactive(cli: &Cli) -> ExitCode {
     if !std::io::stdin().is_tty() || !std::io::stdout().is_tty() {
         eprintln!(
             "ownmesh-tui requires an interactive terminal; stdin/stdout are not TTYs. \
-             Use `ownmesh --status` for non-interactive output."
+             Use `ownmesh-tui --status` (or `ownmesh status`) for non-interactive output."
         );
         return ExitCode::UsageConfig;
     }

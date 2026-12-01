@@ -16,11 +16,14 @@ bootstrap:
 check: lint test-fast anti-slop
 
 # Fast parallel test suite using cargo-nextest (with cargo test fallback) + TS + CI unit tests.
+# The fallback runs the stateful ownmeshd / ownmesh-session-host suites serially.
 test-fast:
     if command -v cargo-nextest >/dev/null 2>&1; then \
         cargo nextest run --workspace --locked; \
     else \
         cargo test --workspace --locked --exclude ownmesh-session-host --exclude ownmeshd; \
+        cargo test -p ownmeshd --locked -- --test-threads=1; \
+        cargo test -p ownmesh-session-host --locked -- --test-threads=1; \
     fi
     pnpm -r test
     python3 -m unittest discover -s scripts/ci/tests -p '*test*.py'
@@ -29,13 +32,12 @@ test-fast:
 fmt:
     cargo fmt --all
 
-# Run Rust formatting check, Clippy, TypeScript typecheck/lint, and anti-slop gate.
+# Run Rust formatting check, Clippy, and TypeScript typecheck/lint.
 lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     pnpm -r typecheck
     pnpm -r lint
-    python3 scripts/ci/anti_slop.py
 
 # Run the monotonic LOC and #[allow(...)] anti-slop ratchet check.
 anti-slop:

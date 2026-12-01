@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/domain-ids.schema.json",
+  "$id": "urn:ownmesh:schema:domain-ids.schema.json",
   "title": "OwnMesh stable identifiers",
   "description": "Stable ID patterns: {prefix}_{body} with body [A-Za-z0-9][A-Za-z0-9._-]*. From OWNMESH_SPECIFICATION.ja.md and protocol-envelope patterns.",
   "$defs": {

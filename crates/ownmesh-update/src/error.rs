@@ -43,8 +43,11 @@ pub enum UpdateError {
     /// Install / apply failure.
     #[error("install failed: {0}")]
     Install(String),
-    /// Package-manager-owned install (Homebrew, WinGet, Scoop, Nix) must use that manager.
-    #[error("{0}-managed install; run `{cmd}` instead of self-update", cmd = .0.upgrade_command())]
+    /// Package-manager-owned install (Homebrew, WinGet, Scoop, Nix): self-update defers.
+    #[error(
+        "{0}-managed install; self-update is disabled: {guidance}",
+        guidance = crate::package_manager::MANAGED_INSTALL_GUIDANCE
+    )]
     PackageManaged(crate::package_manager::PackageManager),
     /// HTTP / IO transport failure (message is redacted by callers when needed).
     #[error("transport error: {0}")]

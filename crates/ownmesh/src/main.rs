@@ -298,10 +298,8 @@ mod tests {
             vec!["ownmesh", "notify", "pause"],
             vec!["ownmesh", "notify", "resume"],
             vec!["ownmesh", "notify", "remove", "ops"],
-            vec!["ownmesh", "passkey", "list"],
             vec!["ownmesh", "passkey", "add"],
-            vec!["ownmesh", "passkey", "rename", "cred_1", "Laptop"],
-            vec!["ownmesh", "passkey", "revoke", "cred_1"],
+            vec!["ownmesh", "passkey", "manage"],
             vec!["ownmesh", "cp", "dev_a:a.txt", "dev_b:ws_x/b.txt"],
             vec![
                 "ownmesh",
@@ -389,6 +387,9 @@ mod tests {
                 "ls",
             ],
             vec!["ownmesh", "cp", "a:x", "b:y", "--on-conflict", "clobber"],
+            // No bearer passkey API exists; management is browser-only.
+            vec!["ownmesh", "passkey", "list"],
+            vec!["ownmesh", "passkey", "revoke", "cred_1"],
         ] {
             let err = Cli::try_parse_from(&args).expect_err(&format!("{args:?} must fail"));
             assert_eq!(err.exit_code(), 2, "{args:?}");

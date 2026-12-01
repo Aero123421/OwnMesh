@@ -1,6 +1,19 @@
 # File contexts for the OwnMesh SELinux module (see ownmesh.te).
-/usr/lib/ownmesh/ownmesh-broker   --  gen_context(system_u:object_r:ownmesh_broker_exec_t,s0)
-/usr/(local/)?bin/ownmeshd        --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
-/etc/ownmesh(/.*)?                    gen_context(system_u:object_r:ownmesh_conf_t,s0)
-/var/lib/ownmesh/broker(/.*)?         gen_context(system_u:object_r:ownmesh_broker_var_lib_t,s0)
-/run/ownmesh(/.*)?                    gen_context(system_u:object_r:ownmesh_var_run_t,s0)
+#
+# EXPERIMENTAL starter template: never compiled or tested by OwnMesh CI. Build
+# it locally (checkmodule / the selinux-policy-devel Makefile), run the
+# domains permissive, review AVCs with audit2allow, and audit the result
+# before enforcing. See the header of ownmesh.te.
+#
+# ownmesh-session-host is started by ownmeshd from its own directory and runs
+# in the ownmeshd_t domain, so it shares ownmeshd_exec_t.
+/usr/lib/ownmesh/ownmesh-broker            --  gen_context(system_u:object_r:ownmesh_broker_exec_t,s0)
+/usr/lib/ownmesh/ownmeshd                  --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
+/usr/lib/ownmesh/ownmesh-session-host      --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
+/usr/(local/)?bin/ownmeshd                 --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
+/usr/(local/)?bin/ownmesh-session-host     --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
+HOME_DIR/\.local/bin/ownmeshd              --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
+HOME_DIR/\.local/bin/ownmesh-session-host  --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
+/etc/ownmesh(/.*)?                              gen_context(system_u:object_r:ownmesh_conf_t,s0)
+/var/lib/ownmesh/broker(/.*)?                   gen_context(system_u:object_r:ownmesh_broker_var_lib_t,s0)
+/run/ownmesh(/.*)?                              gen_context(system_u:object_r:ownmesh_var_run_t,s0)

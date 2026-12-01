@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Do not report security issues here.** Follow [SECURITY.md](../../blob/main/SECURITY.md)
+        **Do not report security issues here.** Follow [SECURITY.md](https://github.com/Aero123421/OwnMesh/blob/main/SECURITY.md)
         so the details stay private until a fix ships.
   - type: input
     id: version

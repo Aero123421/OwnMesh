@@ -86,8 +86,19 @@ ownmesh update
 
 署名チェーンの再検証、session の終了、5 バイナリの原子置換、サービスの再
 起動、version 確認までを行い、失敗時は旧バイナリへ戻します。進行状況は
-`ownmesh update status` で見られます。Homebrew 管理下では引き続き
-`brew upgrade ownmesh` を使います。
+`ownmesh update status` で見られます。
+
+OwnMesh が配布しているのは署名付きリリースアーカイブとこれらの installer
+で、Homebrew・WinGet・Scoop のパッケージはまだありません（リリースには生成
+済みの `ownmesh.rb` formula ファイルが添付されますが、Homebrew tap はありま
+せん）。パッケージマネージャー（Nix や自前のパッケージなど）が管理するイン
+ストールは `ownmesh update` が書き換えを拒否するので、そのパッケージマネー
+ジャーで更新するか、GitHub Releases から署名付きリリースアーカイブを取得し
+てください。
+
+installer は自身に埋め込まれた公開鍵だけを信頼し、リダイレクトでの HTTPS
+ダウングレードを拒否します。また `OWNMESH_ALLOW_DOWNGRADE=1` を設定しない限
+り、新しいバージョンの上に古いバージョンをインストールしません。
 
 ### 2. コントロールプレーンを導入する
 
@@ -102,14 +113,23 @@ pnpm run deploy:guided
 ```
 
 guided deploy は D1 の作成/再利用、migration、Worker deploy、secret 設定を
-行い、オーナーログイン URL と ChatGPT MCP URL、そして次のコマンドを表示し
-ます。詳細は
+行い、オーナーログイン URL と ChatGPT MCP URL、そして次に実行する
+`ownmesh setup` コマンドを表示します。詳細は
 [`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md) と
 [`docs/chatgpt-connection.md`](./docs/chatgpt-connection.md) を参照してください。
 
 ### 3. マシンを接続する
 
-デスクトップなら TUI を起動して **Finish setup** を選びます。
+1 コマンドで preflight と sandbox probe を実行し、設定を書き込み、このデバイ
+スをコントロールプレーンに登録します:
+
+```bash
+ownmesh up --domain your-worker.example
+```
+
+スクリプトからのインストールでは `--non-interactive` を付けます（プロンプト
+を出さずに fail closed します）。デスクトップなら代わりに TUI を起動して
+**Finish setup** を選べます。
 
 ```bash
 ownmesh
@@ -130,6 +150,25 @@ ownmesh setup --control-plane-url https://your-worker.example --quickstart --dev
 ```bash
 ownmesh doctor --json
 ```
+
+### 社内ネットワーク（プロキシとプライベート CA）
+
+デバイスエージェントのコントロールプレーン接続は、外向き HTTP プロキシと追
+加の社内ルート CA に対応します。`config.toml` で設定するか、未設定のまま環境
+変数（`HTTPS_PROXY` / `ALL_PROXY` と `NO_PROXY`、`OWNMESH_CA_BUNDLE` /
+`SSL_CERT_FILE`）を使います:
+
+```toml
+[network]
+proxy_url = "http://proxy.corp.example:3128"
+ca_bundle_path = "/etc/ssl/certs/corp-root.pem"
+```
+
+追加 CA はプラットフォームのルート証明書に追加されるだけで、置き換えはしませ
+ん。プロキシの認証情報は `config.toml` ではなくサービスの `HTTPS_PROXY` に入
+れてください。`407` を返すプロキシは `OWNMESH_E_PROXY_AUTH` として報告されま
+す。エージェントはコントロールプレーンの時刻も測定するため、ホストの時計が数
+分ずれていてもリクエストの有効期限チェックは壊れません。
 
 ## 外部 CLI の汎用セッション
 
@@ -183,8 +222,11 @@ SBOM、GitHub build provenance が付きます。
   は root 実機 receipt を取得済み。macOS/Windows の native receipt と
   MCP → Agent → broker の一連の receipt は未取得で、実機証明済みとは表現し
   ません。
-- ChatGPT の動的登録・OAuth・passkey return・refresh・MCP link には手動の
-  live 互換性 receipt があります。完全自動の外部検証は今後の項目です。
+- ChatGPT の動的登録・OAuth・passkey return・refresh・MCP link は実装済み
+  で、ローカルの再現可能なテストで検証しています。live の ChatGPT receipt は
+  まだリポジトリに記録されていないため、
+  [`docs/client-compatibility.md`](./docs/client-compatibility.md) では
+  `unverified` のままです。自動化された外部検証も今後の項目です。
 - Authenticode、Apple notarization、MSI/NSIS、macOS native package はこの
   リリース列の対象外です。
 
@@ -197,14 +239,20 @@ Rust `1.92` / Node `>= 22.6` / `pnpm 9.15.0` をリポジトリ側で固定し�
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
-cargo test --workspace --all-targets --locked
+cargo test --workspace --all-targets --locked --exclude ownmesh-session-host --exclude ownmeshd
+# ownmeshd と ownmesh-session-host はプロセス/OS の状態を共有するため直列で実行します。
+cargo test -p ownmeshd --locked -- --test-threads=1
+cargo test -p ownmesh-session-host --all-targets --locked -- --test-threads=1
 pnpm install --frozen-lockfile
 pnpm -r test
 pnpm -r typecheck
 pnpm -r lint
 ```
 
-セットアップと PR の方針は [`CONTRIBUTING.md`](./CONTRIBUTING.md) を参照してください。
+CI は同じゲートを `python3 scripts/ci/run.py <suite>`（例: `rust-linux`、
+`rust-linux-stateful`）で実行します。各 suite のコマンドは
+[`scripts/ci/suites.toml`](./scripts/ci/suites.toml) にあります。セットアップと
+PR の方針は [`CONTRIBUTING.md`](./CONTRIBUTING.md) を参照してください。
 
 ## ドキュメント
 

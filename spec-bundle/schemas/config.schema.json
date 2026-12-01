@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/config.schema.json",
+  "$id": "urn:ownmesh:schema:config.schema.json",
   "title": "OwnMesh local config",
   "description": "Schema for OwnMesh config.toml (mapped to JSON for validation). Extracted from OWNMESH_SPECIFICATION.ja.md §23.",
   "type": "object",

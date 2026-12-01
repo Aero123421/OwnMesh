@@ -1,5 +1,8 @@
 {
-  # Reproducible Nix packaging skeleton for OwnMesh v2.
+  # Nix packaging skeleton for OwnMesh v2. Not reproducible as committed:
+  # flake.lock is not checked in, so inputs follow the current nixos-unstable
+  # and flake-utils heads at evaluation time. Run `nix flake lock` locally to
+  # pin them.
   #
   #   nix build            # the five OwnMesh binaries
   #   nix develop          # toolchain for Rust, the control plane, and CI scripts
@@ -36,8 +39,9 @@
           # Stateful daemon/PTY suites need `--test-threads=1` and OS services;
           # CI runs them (scripts/ci/run.py), so the Nix build stays hermetic.
           doCheck = false;
+          # libdbus is built from the vendored `dbus` crate source, so no
+          # system dbus package is needed.
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = lib.optionals pkgs.stdenv.isLinux [ pkgs.dbus ];
           meta = {
             description = "OwnMesh device agent, CLI, TUI, session host, and networkless broker";
             homepage = "https://github.com/Aero123421/OwnMesh";
@@ -62,7 +66,7 @@
             cargo-deny
             cargo-nextest
             pkg-config
-          ] ++ lib.optionals stdenv.isLinux [ dbus ];
+          ];
         };
 
         formatter = pkgs.nixpkgs-fmt;

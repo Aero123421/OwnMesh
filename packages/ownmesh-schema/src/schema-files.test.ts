@@ -20,7 +20,7 @@ describe("JSON Schema corpus", () => {
       const raw = fs.readFileSync(path.join(SCHEMAS_DIR, name), "utf8");
       const json = JSON.parse(raw) as { $id?: string; $schema?: string };
       assert.ok(json.$schema?.includes("json-schema.org"));
-      assert.ok(json.$id?.includes("ownmesh.dev/schemas/"));
+      assert.equal(json.$id, `urn:ownmesh:schema:${name}`);
     });
   }
 });

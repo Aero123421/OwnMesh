@@ -68,7 +68,7 @@ const FAILING_COMMANDS: &[&[&str]] = &[
     &["policy", "preset", "not-a-preset"],
     &["audit", "verify", "--path", "definitely-missing-audit-dir"],
     &["cp", "dev_a:.env", "dev_b:copy.env"],
-    &["passkey", "list"],
+    &["passkey", "manage"],
     &["transfers"],
 ];
 

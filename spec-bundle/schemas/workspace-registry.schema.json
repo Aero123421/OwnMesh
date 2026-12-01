@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/workspace-registry.schema.json",
+  "$id": "urn:ownmesh:schema:workspace-registry.schema.json",
   "title": "OwnMesh device workspace registry snapshot",
   "description": "Full device-local workspace registry snapshot as advertised in ready.workspace_registry and in incremental workspace.registry refreshes (ADR 0014). Identifiers and generations follow the domain shapes; the Control Plane additionally requires ws_default, sorted unique ids, and at most 64 entries.",
   "type": "object",

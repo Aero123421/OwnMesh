@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/errors.schema.json",
+  "$id": "urn:ownmesh:schema:errors.schema.json",
   "title": "OwnMesh error taxonomy",
   "description": "Error envelope and exit codes (specification §14.7 / §16.3).",
   "type": "object",

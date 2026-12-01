@@ -88,8 +88,12 @@ ownmesh update
 It re-verifies the signed release chain, drains sessions, replaces all five
 binaries atomically, restarts your service, verifies the new versions, and
 rolls back if anything fails. `ownmesh update status` shows progress.
-Package-manager installs (Homebrew, WinGet, Scoop, Nix) keep using their
-package manager; `ownmesh update` refuses to rewrite them.
+OwnMesh ships signed release archives and these install scripts; there are no
+Homebrew, WinGet, or Scoop packages yet (releases attach a rendered `ownmesh.rb`
+formula file, but there is no Homebrew tap). If a package manager (for
+example Nix, or one you packaged yourself) owns the install, `ownmesh update`
+refuses to rewrite it: update through that package manager, or download a
+signed release archive from GitHub Releases.
 
 The installers trust only the public key embedded in them, refuse HTTPS
 downgrades on redirects, and refuse to install an older version over a newer
@@ -217,8 +221,10 @@ Things we have verified vs. things still pending:
   receipts and the full MCP → agent → broker receipt are still open evidence,
   and we do not claim them as proven.
 - ChatGPT dynamic registration, OAuth, passkey return, refresh, and MCP
-  linking have a manual live compatibility receipt; fully automated external
-  verification is still pending.
+  linking are implemented and covered by local reproducible suites. No live
+  ChatGPT receipt is recorded in the repository yet, so ChatGPT stays
+  `unverified` in [`docs/client-compatibility.md`](./docs/client-compatibility.md)
+  until one is; automated external verification is also pending.
 - Authenticode, Apple notarization, MSI/NSIS, and native macOS packages are
   not part of this release train.
 
@@ -231,14 +237,20 @@ The quality gates:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
-cargo test --workspace --all-targets --locked
+cargo test --workspace --all-targets --locked --exclude ownmesh-session-host --exclude ownmeshd
+# ownmeshd and ownmesh-session-host share process/OS state: run them serially.
+cargo test -p ownmeshd --locked -- --test-threads=1
+cargo test -p ownmesh-session-host --all-targets --locked -- --test-threads=1
 pnpm install --frozen-lockfile
 pnpm -r test
 pnpm -r typecheck
 pnpm -r lint
 ```
 
-See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for setup and PR expectations.
+CI runs the same gates through `python3 scripts/ci/run.py <suite>` (for example
+`rust-linux` and `rust-linux-stateful`); the suite commands live in
+[`scripts/ci/suites.toml`](./scripts/ci/suites.toml). See
+[`CONTRIBUTING.md`](./CONTRIBUTING.md) for setup and PR expectations.
 
 ## Documentation
 

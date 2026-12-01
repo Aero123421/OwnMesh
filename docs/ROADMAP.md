@@ -1,6 +1,6 @@
 # OwnMesh roadmap
 
-**Baseline:** v1.2.33 · **Last updated:** 2026-09-05
+**Baseline:** v2.0.0 · **Last updated:** 2026-12-01
 
 Specification §31.3 asks for a public roadmap. This is it. It records what the
 project intends to do next and, just as importantly, what it has decided not to
@@ -51,19 +51,31 @@ ChatGPT CIMD interoperability was refreshed in v1.2.29: OwnMesh negotiates the
 current plural token-auth capability list and continues to select only the
 public-client `none` method supported by its PKCE token endpoint.
 
+v2.0.0 is a clean break from v1 (see
+[`RELEASE_NOTES_v2.0.0.md`](./RELEASE_NOTES_v2.0.0.md)). It adds host OS
+sandboxing and the `developer` preset, multi-passkey owner accounts, device
+containment, a Durable Object lockdown kill-switch, a hash-chained audit
+ledger, the compact `/mcp/v2` catalog, and Transfer v2 primitives. The
+`tuf_chain` and `slot_manager` update primitives ship as library modules but
+are not yet wired into `ownmesh update`.
+
 ## Now — the gap between what the presets promise and what they do
 
-**A usable middle access preset.** Today `workspace_only` and `recommended` deny
-command execution and interactive sessions outright, so anyone who wants ChatGPT
-to run a test suite must choose `full_user_access`, which allows every user-level
-action. There is no rung between "read and confirm writes" and "everything".
+**Widen the middle access preset.** `workspace_only` and `recommended` still
+deny command execution and interactive sessions outright. v2.0.0 adds the
+`developer` preset as a first middle rung: it auto-runs only vetted developer
+commands inside a host OS sandbox when the host can enforce it, and asks for
+every other command. Approved commands outside that list, and every
+interactive session or PTY, still run unconfined or require
+`full_user_access`.
 [ADR 0007](./adr/0007-restricted-presets-deny-command-execution.md) records why
-the deny exists and lists the candidate designs; picking one is the open work.
+the deny exists; extending confinement beyond the vetted list is the open work.
 
-**OS process confinement.** The reason the middle rung is hard: binding `cwd`
-does not confine a spawned process, and a PTY's stdin is arbitrary execution.
-Real confinement (namespaces/seccomp, Job Objects with restricted tokens, sandbox
-sandbox policies) is what would let a restricted preset honestly allow execution. It is
+**OS process confinement.** Binding `cwd` does not confine a spawned process,
+and a PTY's stdin is arbitrary execution. v2.0.0 ships Linux Landlock +
+seccomp, macOS Seatbelt, and tiered Windows restrictions for the vetted
+`developer` path; `ownmesh sandbox doctor` reports the tier and gaps per host.
+Applying that confinement to sessions and arbitrary approved commands is
 per-platform work, and the weakest platform sets the guarantee.
 
 ## Next — evidence, not implementation
@@ -73,7 +85,7 @@ These are the `W-*` waivers. The code exists; the receipt does not.
 | Item | Waiver | What closing it means |
 | --- | --- | --- |
 | macOS/Windows native broker receipts | `W-E8-RECEIPTS` | Run the privileged lifecycle on real macOS/Windows hosts and publish the transcript, plus the full public MCP → agent → broker route |
-| Automated external ChatGPT exercise | `W-E10-AUTO` | A reproducible harness against a live ChatGPT connector, replacing today's manual compatibility receipt |
+| Live and automated external ChatGPT exercise | `W-E10-AUTO` | Record a live ChatGPT receipt (none is in the repository yet, so ChatGPT is `unverified` in [`client-compatibility.md`](./client-compatibility.md)), then a reproducible harness against a live ChatGPT connector |
 | Independent security review | `W-EXT-SEC` | An external firm, not the internal checklist |
 | Native signing and packaging | `W-SIGN`, `W-PACKAGING` | Authenticode, Apple notarization, MSI/NSIS, native macOS packages. Portable minisign archives stay the contract until then |
 | Release tag signing | ADR 0001 follow-up | Annotated tags are already required; GPG/SSH tag signing is configured but not yet claimed as enforced |

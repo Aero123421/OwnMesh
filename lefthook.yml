@@ -8,7 +8,7 @@ pre-commit:
       glob: "*.rs"
       run: cargo fmt --all --check
     gitleaks:
-      run: gitleaks protect --staged --no-banner --redact
+      run: gitleaks git --staged --redact --no-banner
     anti-slop:
       glob: "*.{rs,ts}"
       run: python3 scripts/ci/anti_slop.py

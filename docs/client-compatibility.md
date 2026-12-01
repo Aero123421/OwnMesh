@@ -1,6 +1,8 @@
 # Client compatibility matrix
 
-Dated: 2026-09-06. OwnMesh SHA: unreleased working tree (no live receipt yet).
+Dated: 2026-09-06; status re-checked for OwnMesh v2.0.0. No client, ChatGPT
+included, has a live receipt recorded in this repository yet, so every row
+stays `unverified`.
 
 This is #199 deliverable 1, minimal slice: one dated table that records what is
 actually known per client. **Every row below is `unverified` unless a live

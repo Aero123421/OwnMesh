@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/common-types.schema.json",
+  "$id": "urn:ownmesh:schema:common-types.schema.json",
   "title": "OwnMesh common time and pagination types",
   "description": "Shared timestamp, expiry, cursor, and pagination shapes.",
   "$defs": {

@@ -32,6 +32,9 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace crates depend on each other through `path =` without a version;
+# allow those while still denying wildcard registry versions.
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"

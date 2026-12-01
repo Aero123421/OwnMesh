@@ -1,6 +1,6 @@
 # Governance
 
-This document describes how OwnMesh is governed, how decisions are made, and how contributors can take on greater responsibility in the project.
+This document describes how OwnMesh is governed today. OwnMesh is a solo-maintainer project: [@Aero123421](https://github.com/Aero123421) is the only maintainer and makes the final decision on every change.
 
 ## Principles
 
@@ -12,15 +12,11 @@ This document describes how OwnMesh is governed, how decisions are made, and how
 
 ### Contributors
 
-Anyone who participates in the community by opening issues, joining discussions, improving documentation, reporting bugs, reviewing PRs, or submitting code.
+Anyone who participates by opening issues, improving documentation, reporting bugs, reviewing PRs, or submitting code.
 
-### Reviewers
+### Maintainer
 
-Trusted contributors who regularly review pull requests, triage issues, and help enforce code quality and test standards in one or more areas of the repository.
-
-### Maintainers
-
-Maintainers hold commit and release responsibilities for OwnMesh. They are listed in [`MAINTAINERS.md`](./MAINTAINERS.md) and are responsible for:
+The maintainer listed in [`MAINTAINERS.md`](./MAINTAINERS.md) holds commit and release responsibilities and is responsible for:
 
 - Reviewing and merging pull requests once quality gates pass
 - Approving Architecture Decision Records (ADRs)
@@ -31,27 +27,19 @@ Maintainers hold commit and release responsibilities for OwnMesh. They are liste
 
 ### Routine changes
 
-Bug fixes, documentation updates, tests, and non-breaking enhancements follow **lazy consensus**: a pull request may be merged once CI passes and at least one maintainer approves, with no unresolved objections.
+Bug fixes, documentation updates, tests, and non-breaking enhancements are merged by the maintainer once CI passes and review feedback is addressed.
 
 ### Architectural and breaking changes
 
 Changes that alter protocol envelopes, authentication, policy boundaries, privilege separation, `unsafe` code exceptions, or public CLI/MCP surfaces require an **Architecture Decision Record (ADR)** under `docs/adr/` (using `docs/adr/ADR_TEMPLATE.md`).
 
 - ADRs are proposed via pull request and discussed publicly before implementation lands.
-- Significant ADRs require explicit approval from active maintainers (consensus preferred; majority vote if consensus cannot be reached).
+- The maintainer approves or rejects ADRs after considering public feedback.
 
-## Becoming a maintainer
+## Future maintainers
 
-Consistent, high-quality contributions over time — including code, reviews, security diligence, and constructive community participation — are the path to maintainership:
-
-1. An existing maintainer nominates a candidate (or a contributor expresses interest to the maintainers).
-2. Existing maintainers review the nomination privately and reach consensus.
-3. Upon acceptance, the new maintainer is added to [`MAINTAINERS.md`](./MAINTAINERS.md) and granted repository permissions.
-
-## Stepping down & emeritus status
-
-Maintainers may step down at any time by opening a PR to move themselves to the Emeritus section of [`MAINTAINERS.md`](./MAINTAINERS.md). Maintainers who have been inactive for 12 months may also be moved to Emeritus status after a polite check-in, with an open invitation to return.
+If additional maintainers join, they will be added to [`MAINTAINERS.md`](./MAINTAINERS.md), and this document will be updated with an explicit multi-maintainer decision process (for example, consensus with a majority-vote fallback and recusal for conflicts of interest). Until then, no such process exists. Contributors interested in maintainership can say so in a [GitHub issue](https://github.com/Aero123421/OwnMesh/issues).
 
 ## Code of Conduct
 
-All participants, including maintainers, are bound by [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md). Reports involving a maintainer are handled with recusal of the involved party.
+All participants, including the maintainer, are bound by [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md). Reports that concern the maintainer can go to GitHub's abuse reporting, as described in that document.

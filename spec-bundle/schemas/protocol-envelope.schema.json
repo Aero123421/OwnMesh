@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ownmesh.dev/schemas/protocol-envelope.schema.json",
+  "$id": "urn:ownmesh:schema:protocol-envelope.schema.json",
   "title": "OwnMesh device protocol envelope",
   "description": "WebSocket JSON envelope between Agent and Control Plane. Extracted from OWNMESH_SPECIFICATION.ja.md §21.3.",
   "type": "object",

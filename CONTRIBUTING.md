@@ -17,7 +17,7 @@ Participation is governed by [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
 ### Toolchain
 
 - Rust **1.92.0** via `rust-toolchain.toml` (`rustfmt`, `clippy`)
-- Node.js **≥ 22**, pnpm **9.15.0** (`packageManager` field / Corepack)
+- Node.js **>= 22.6**, pnpm **9.15.0** (`packageManager` field / Corepack)
 
 On Windows without Administrator rights, `corepack enable` may fail with
 `EPERM` while trying to write shims under `C:\Program Files\nodejs`. That is a

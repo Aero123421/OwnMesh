@@ -25,8 +25,12 @@ the open external blockers below.
   Bounded tool grants lift Ask decisions only.
 - Hardened execution, filesystem custody, IPC, and the networkless
   privileged broker (Linux systemd, macOS launchd, Windows SCM lifecycle).
-- Signed, crash-safe self-update with TUF metadata checks and A/B slots.
-  Network access for updates is off by default.
+- Signed, crash-safe self-update: `ownmesh update` verifies
+  `SHA256SUMS.minisig` → `SHA256SUMS` → archive and replaces all five
+  binaries atomically with rollback. Network access for updates is off by
+  default. `ownmesh-update` also ships `tuf_chain` (TUF root rotation checks)
+  and `slot_manager` (A/B release slots) as standalone library primitives;
+  they are not yet wired into `ownmesh update`.
 
 ## Control plane
 
@@ -74,8 +78,10 @@ the open external blockers below.
   token-binding tables.
 - The Worker adds the lockdown coordinator and audit ledger Durable Objects.
   The `AUDIT_ARCHIVE` R2 bucket is optional.
-- See [deploy-cloudflare.md](./deploy-cloudflare.md) for the guided deploy
-  and the custom-domain setup.
+- See [deploy-cloudflare.md](./deploy-cloudflare.md#guided-deploy-recommended)
+  for the guided deploy and
+  [Custom domain](./deploy-cloudflare.md#custom-domain) for serving the
+  control plane on your own hostname.
 
 ## Platform notes and open blockers
 

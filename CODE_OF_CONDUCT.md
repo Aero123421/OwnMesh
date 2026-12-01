@@ -71,28 +71,29 @@ best to collaborate. Not every conflict represents a code of conduct violation,
 and this Code of Conduct reinforces encouraged behaviors and norms that can help
 avoid conflicts and minimize harm.
 
-When an incident does occur, it is important to report it promptly. To report a
-possible violation privately, contact the OwnMesh conduct team at
-[conduct@ownmesh.dev](mailto:conduct@ownmesh.dev) or use GitHub's private
-reporting flow on the repository. Do not post conduct reports in public issues
-or discussions.
+When an incident does occur, it is important to report it promptly. OwnMesh
+is maintained by a single maintainer, [@Aero123421](https://github.com/Aero123421),
+who receives and handles conduct reports. There is no dedicated conduct email
+address or moderation team.
 
-Community Moderators take reports of violations seriously and will make every
-effort to respond in a timely manner (target: within 72 hours). They will
-investigate all reports of code of conduct violations, reviewing messages, logs,
-and recordings, or interviewing witnesses and other participants. Community
-Moderators will keep investigation and enforcement actions as transparent as
-possible while prioritizing safety and confidentiality. In order to honor these
-values, enforcement actions are carried out in private with the involved
-parties, but communicating to the whole community may be part of a mutually
-agreed upon resolution.
+To report a possible violation, open a
+[GitHub issue](https://github.com/Aero123421/OwnMesh/issues) that asks the
+maintainer for a private contact channel. Do not put the details of the
+incident, names, or evidence in the public issue. If the report concerns the
+maintainer, or you cannot report it safely through the repository, use
+[GitHub's abuse reporting](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam)
+instead.
 
-If a report involves a Community Moderator, that individual will be recused from
-handling or reviewing the report.
+The maintainer takes reports seriously and responds on a best-effort basis; no
+response time is guaranteed. The maintainer reviews the relevant messages,
+logs, and context, and keeps enforcement actions as transparent as possible
+while prioritizing safety and confidentiality. Enforcement actions are carried
+out in private with the involved parties, but communicating to the whole
+community may be part of a mutually agreed upon resolution.
 
 ## Addressing and Repairing Harm
 
-If an investigation by the Community Moderators finds that this Code of Conduct
+If the maintainer finds that this Code of Conduct
 has been violated, the following enforcement ladder may be used to determine how
 best to repair harm, based on the incident's impact on the individuals involved
 and the community as a whole. Depending on the severity of a violation, lower
@@ -101,7 +102,7 @@ rungs on the ladder may be skipped.
 ### 1. Warning
 
 * **Event:** A violation involving a single incident or series of incidents.
-* **Consequence:** A private, written warning from the Community Moderators.
+* **Consequence:** A private, written warning from the maintainer.
 * **Repair:** Examples of repair include a private written apology,
   acknowledgement of responsibility, and seeking clarification on expectations.
 
@@ -120,8 +121,8 @@ rungs on the ladder may be skipped.
 
 ### 3. Temporary Suspension
 
-* **Event:** A pattern of repeated violation which the Community Moderators have
-  tried to address with warnings, or a single serious violation.
+* **Event:** A pattern of repeated violation which the maintainer has tried to
+  address with warnings, or a single serious violation.
 * **Consequence:** A private written warning with conditions for return from
   suspension. In general, temporary suspensions give the person being suspended
   time to reflect upon their behavior and possible corrective actions.
@@ -133,7 +134,7 @@ rungs on the ladder may be skipped.
 
 * **Event:** A pattern of repeated code of conduct violations that other steps
   on the ladder have failed to resolve, or a violation so serious that the
-  Community Moderators determine there is no way to keep the community safe
+  maintainer determines there is no way to keep the community safe
   with this person as a member.
 * **Consequence:** Access to all community spaces, tools, and communication
   channels is removed. In general, permanent bans should be rarely used, should
@@ -142,7 +143,7 @@ rungs on the ladder may be skipped.
 * **Repair:** There is no possible repair in cases of this severity.
 
 This enforcement ladder is intended as a guideline. It does not limit the
-ability of Community Moderators to use their discretion and judgment, in keeping
+ability of the maintainer to use their discretion and judgment, in keeping
 with the best interests of our community.
 
 ## Scope

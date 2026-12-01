@@ -1,10 +1,10 @@
 # Support
 
-Thank you for using OwnMesh. Use the right channel below so your question or report reaches the right place quickly.
+Thank you for using OwnMesh. Use the channel below that matches your question or report.
 
 ## Documentation
 
-Before opening a thread or issue, check the guides in this repository:
+Before opening an issue, check the guides in this repository:
 
 - [README](./README.md) ([日本語](./README.ja.md)) — installation, quickstart, and core concepts
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — component map and security boundaries
@@ -16,9 +16,9 @@ Before opening a thread or issue, check the guides in this repository:
 
 ## Questions & community help
 
-For usage questions, deployment troubleshooting, configuration help, and general discussion, use **GitHub Discussions**:
+For usage questions, deployment troubleshooting, and configuration help, open a **GitHub issue** (GitHub Discussions is not enabled for this repository):
 
-- [OwnMesh Discussions](https://github.com/Aero123421/OwnMesh/discussions)
+- [OwnMesh Issues](https://github.com/Aero123421/OwnMesh/issues)
 
 ## Bug reports & feature requests
 
@@ -31,8 +31,8 @@ When reporting a bug, include the output of `ownmesh --version` and (if helpful)
 
 ## Security vulnerabilities
 
-**Do not** report security vulnerabilities in public issues or discussions. Follow [`SECURITY.md`](./SECURITY.md) to report privately via [GitHub Security Advisories](https://github.com/Aero123421/OwnMesh/security/advisories/new) or [security@ownmesh.dev](mailto:security@ownmesh.dev).
+**Do not** report security vulnerabilities in public issues. Follow [`SECURITY.md`](./SECURITY.md) to report privately via [GitHub Security Advisories](https://github.com/Aero123421/OwnMesh/security/advisories/new).
 
 ## Code of Conduct reports
 
-To report unacceptable behavior privately, follow [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) and contact [conduct@ownmesh.dev](mailto:conduct@ownmesh.dev).
+To report unacceptable behavior, follow the reporting steps in [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md#reporting-an-issue). Do not put incident details in a public issue.
