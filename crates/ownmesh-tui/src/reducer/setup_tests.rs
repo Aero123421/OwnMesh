@@ -1,11 +1,11 @@
 //! Reducer tests for setup, custody, re-authentication, and settings flows.
 
-use super::tests::{ch, connected, daemon, find, fresh, key, snapshot};
+use super::tests::{approval, ch, connected, daemon, find, fresh, key, snapshot};
 use super::{init, reduce};
 use crate::action::{Action, Loaded, SuspendOutcome};
 use crate::effect::{Effect, SuspendJob};
 use crate::i18n::{Lang, Msg};
-use crate::model::CustodyFinding;
+use crate::model::{ApprovalStatus, CustodyFinding};
 use crate::sanitize::SafeText;
 use crate::state::wizard::Identity;
 use crate::state::{
@@ -146,6 +146,27 @@ fn clean_custody_hands_the_install_request_to_the_cli() {
     };
     assert!(request.install_agent);
     assert_eq!(request.identity, Identity::Keep);
+}
+
+#[test]
+fn waiting_approvals_lead_the_overview_unless_a_fix_comes_first() {
+    for service_installed in [true, false] {
+        let mut local = snapshot(true, true, true);
+        local.service_installed = service_installed;
+        let (mut state, fx) = connected(local);
+        let req = find(&fx, |e| match e {
+            Effect::FetchApprovals(r) => Some(*r),
+            _ => None,
+        });
+        let rows = vec![approval("apr_1", ApprovalStatus::Pending)];
+        reduce(&mut state, Action::Loaded(Loaded::Approvals(req, Ok(rows))));
+        let expected = if service_installed {
+            [OverviewAction::Approvals, OverviewAction::Connector]
+        } else {
+            [OverviewAction::RepairAgent, OverviewAction::Approvals]
+        };
+        assert_eq!(state.overview_actions()[..2], expected);
+    }
 }
 
 #[test]

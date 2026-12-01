@@ -5,38 +5,34 @@ use crate::model::CustodyPrompt;
 use crate::palette;
 use crate::sanitize::SafeText;
 use crate::state::{AppState, ConfirmDecision, CustodyState, Decision, Overlay, PaletteState};
-use crate::widgets::{ConfirmModal, Modal};
+use crate::widgets::{window, Block, Modal, Tone};
 use crate::width::truncate;
-use ratatui::layout::{Constraint, Layout};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
+/// Commands visible at once; the list scrolls to keep the cursor in view.
+const PALETTE_ROWS: usize = 10;
+
 pub(super) fn draw(frame: &mut Frame<'_>, state: &AppState) {
-    match &state.overlay {
-        None => {}
-        Some(Overlay::Help) => help(frame, state),
-        Some(Overlay::Palette(palette)) => draw_palette(frame, state, palette),
-        Some(Overlay::Wizard(wizard)) => super::wizard::draw(frame, state, wizard),
-        Some(Overlay::Connector) => connector(frame, state),
-        Some(Overlay::Custody(custody)) => draw_custody(frame, state, custody),
-        Some(Overlay::Confirm(confirm)) => draw_confirm(frame, state, confirm),
-    }
+    let modal = match &state.overlay {
+        None => return,
+        Some(Overlay::Help) => help(state),
+        Some(Overlay::Palette(palette)) => palette_modal(state, palette),
+        Some(Overlay::Wizard(wizard)) => super::wizard::modal(state, wizard),
+        Some(Overlay::Connector) => connector(state),
+        Some(Overlay::Custody(custody)) => custody_modal(state, custody),
+        Some(Overlay::Confirm(confirm)) => confirm_modal(state, confirm),
+    };
+    let area = frame.area();
+    modal.render(area, frame.buffer_mut());
 }
 
-fn modal(state: &AppState, title: Msg, width: u16, height: u16) -> Modal<'_> {
-    Modal {
-        theme: &state.theme,
-        title: t(state.lang, title),
-        width,
-        height,
-        border: state.theme.border_focus,
-    }
+fn text(state: &AppState, msg: Msg) -> Block {
+    Block::Text(Line::styled(t(state.lang, msg), state.theme.text))
 }
 
-fn help(frame: &mut Frame<'_>, state: &AppState) {
-    let inner = modal(state, Msg::HelpTitle, 70, 11).frame(frame.area(), frame.buffer_mut());
-    let lines: Vec<Line<'static>> = [
+fn help(state: &AppState) -> Modal<'_> {
+    let body = [
         Msg::HelpTabs,
         Msg::HelpMove,
         Msg::HelpRefresh,
@@ -46,83 +42,94 @@ fn help(frame: &mut Frame<'_>, state: &AppState) {
         Msg::HelpQuit,
     ]
     .iter()
-    .map(|msg| Line::styled(t(state.lang, *msg), state.theme.text))
+    .map(|msg| text(state, *msg))
     .collect();
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-}
-
-fn draw_palette(frame: &mut Frame<'_>, state: &AppState, input: &PaletteState) {
-    let matches = palette::filter(state.lang, &input.query);
-    let rows = u16::try_from(matches.len().clamp(1, 12)).unwrap_or(12);
-    let inner =
-        modal(state, Msg::PaletteTitle, 64, rows + 4).frame(frame.area(), frame.buffer_mut());
-    let [query, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
-    let width = usize::from(inner.width).saturating_sub(2);
-    let shown = SafeText::new(&input.query);
-    frame.render_widget(
-        Line::from(vec![
-            Span::styled(
-                format!("{} ", state.theme.glyphs.pointer),
-                state.theme.accent,
-            ),
-            Span::styled(
-                truncate(shown.as_str(), width, state.theme.glyphs.ellipsis),
-                state.theme.text,
-            ),
-        ]),
-        query,
-    );
-    if matches.is_empty() {
-        frame.render_widget(
-            Line::styled(t(state.lang, Msg::PaletteEmpty), state.theme.muted),
-            list,
-        );
-        return;
+    Modal {
+        theme: &state.theme,
+        title: t(state.lang, Msg::HelpTitle),
+        meta: None,
+        width: 68,
+        body,
+        keys: vec![("Esc", t(state.lang, Msg::HintClose))],
     }
-    let items: Vec<ListItem<'_>> = matches
-        .iter()
-        .map(|command| {
-            let label = palette::label(state.lang, *command);
-            ListItem::new(truncate(&label, width, state.theme.glyphs.ellipsis))
-        })
-        .collect();
-    let mut list_state = ListState::default();
-    list_state.select(Some(input.cursor.min(matches.len() - 1)));
-    frame.render_stateful_widget(
-        List::new(items)
-            .style(state.theme.text)
-            .highlight_style(state.theme.selection),
-        list,
-        &mut list_state,
-    );
 }
 
-fn connector(frame: &mut Frame<'_>, state: &AppState) {
+fn palette_modal<'a>(state: &'a AppState, input: &PaletteState) -> Modal<'a> {
+    let theme = &state.theme;
+    let lang = state.lang;
+    let matches = palette::filter(lang, &input.query);
+    let shown = SafeText::new(&input.query);
+    let query = truncate(shown.as_str(), 56, theme.glyphs.ellipsis);
+    let mut body = vec![
+        Block::Input(Line::from(vec![
+            Span::styled(format!("{} ", theme.glyphs.pointer), theme.accent),
+            Span::styled(query, theme.text),
+            Span::styled(" ", theme.cursor),
+        ])),
+        Block::Gap,
+    ];
+    if matches.is_empty() {
+        body.push(Block::Text(Line::styled(
+            t(lang, Msg::PaletteEmpty),
+            theme.muted,
+        )));
+    }
+    let cursor = input.cursor.min(matches.len().saturating_sub(1));
+    for index in window(matches.len(), cursor, PALETTE_ROWS) {
+        let command = matches[index];
+        body.push(Block::Choice {
+            line: Line::styled(palette::label(lang, command), theme.text),
+            selected: index == cursor,
+            hint: palette::shortcut(command).map(|key| Span::styled(key, theme.muted)),
+        });
+    }
+    Modal {
+        theme,
+        title: t(lang, Msg::PaletteTitle),
+        meta: None,
+        width: 64,
+        body,
+        keys: vec![
+            (theme.glyphs.up_down, t(lang, Msg::HintMove)),
+            ("Enter", t(lang, Msg::HintRun)),
+            ("Esc", t(lang, Msg::HintClose)),
+        ],
+    }
+}
+
+fn connector(state: &AppState) -> Modal<'_> {
     let theme = &state.theme;
     let lang = state.lang;
     let url = state
         .snapshot()
         .and_then(|s| s.server_url.as_deref())
         .map(|url| SafeText::new(&format!("{}/mcp", url.trim_end_matches('/'))));
-    let height = if cfg!(target_os = "linux") { 16 } else { 14 };
-    let inner = modal(state, Msg::ConnTitle, 76, height).frame(frame.area(), frame.buffer_mut());
-    let mut lines = vec![
-        Line::styled(t(lang, Msg::ConnIntro), theme.text),
-        Line::default(),
-        Line::styled(t(lang, Msg::ConnUrl), theme.muted),
-        match &url {
-            Some(url) => Line::styled(url.as_str().to_owned(), theme.accent),
-            None => Line::styled(t(lang, Msg::ConnSetupFirst), theme.warn),
-        },
-        Line::default(),
-        Line::styled(t(lang, Msg::ConnStep1), theme.text),
-        Line::styled(t(lang, Msg::ConnStep2), theme.text),
+    let url = match &url {
+        Some(url) => Line::styled(url.as_str().to_owned(), theme.accent),
+        None => Line::styled(t(lang, Msg::ConnSetupFirst), theme.warn),
+    };
+    let mut body = vec![
+        text(state, Msg::ConnIntro),
+        Block::Gap,
+        Block::Field(t(lang, Msg::ConnUrl).to_owned(), url),
+        Block::Gap,
+        text(state, Msg::ConnStep1),
+        text(state, Msg::ConnStep2),
     ];
     if cfg!(target_os = "linux") {
-        lines.push(Line::default());
-        lines.push(Line::styled(t(lang, Msg::ConnLinger), theme.muted));
+        body.extend([
+            Block::Gap,
+            Block::Note(Tone::Muted, t(lang, Msg::ConnLinger).to_owned()),
+        ]);
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    Modal {
+        theme,
+        title: t(lang, Msg::ConnTitle),
+        meta: None,
+        width: 76,
+        body,
+        keys: vec![("Esc", t(lang, Msg::HintClose))],
+    }
 }
 
 fn custody_copy(prompt: CustodyPrompt) -> (Msg, Msg) {
@@ -134,47 +141,54 @@ fn custody_copy(prompt: CustodyPrompt) -> (Msg, Msg) {
     }
 }
 
-fn draw_custody(frame: &mut Frame<'_>, state: &AppState, custody: &CustodyState) {
+fn custody_modal<'a>(state: &'a AppState, custody: &CustodyState) -> Modal<'a> {
     let theme = &state.theme;
     let lang = state.lang;
-    let (body, keys) = custody_copy(custody.prompt);
-    let inner = modal(state, Msg::CustodyTitle, 78, 18).frame(frame.area(), frame.buffer_mut());
-    let mut lines = vec![Line::styled(t(lang, body), theme.text), Line::default()];
+    let (intro, keys) = custody_copy(custody.prompt);
+    let mut body = vec![text(state, intro), Block::Gap];
     if let Some(error) = &custody.error {
-        lines.push(Line::styled(error.as_str().to_owned(), theme.err));
-        lines.push(Line::default());
+        body.extend([Block::Note(Tone::Err, error.to_string()), Block::Gap]);
     }
     for finding in &custody.findings {
-        lines.push(Line::styled(
-            format!(
-                "[{}] {} mode={:04o} uid={}",
-                finding.layout, finding.path, finding.mode, finding.uid
-            ),
-            if finding.owned_replaceable {
-                theme.warn
-            } else {
-                theme.err
-            },
-        ));
-        lines.push(Line::styled(
-            format!("  {}", finding.remediation),
-            theme.muted,
-        ));
+        let style = if finding.owned_replaceable {
+            theme.warn
+        } else {
+            theme.err
+        };
+        body.extend([
+            Block::Text(Line::styled(
+                format!(
+                    "[{}] {} mode={:04o} uid={}",
+                    finding.layout, finding.path, finding.mode, finding.uid
+                ),
+                style,
+            )),
+            Block::Inset(finding.remediation.to_string()),
+        ]);
     }
     if custody.findings.is_empty() && custody.error.is_none() {
-        lines.push(Line::styled(t(lang, Msg::CustodyNoFindings), theme.muted));
+        body.push(Block::Text(Line::styled(
+            t(lang, Msg::CustodyNoFindings),
+            theme.muted,
+        )));
     }
-    lines.push(Line::default());
-    let keys_line = if custody.repairing.is_some() {
-        Line::styled(t(lang, Msg::CustodyChecking), theme.muted)
+    body.push(Block::Gap);
+    body.push(if custody.repairing.is_some() {
+        Block::Text(Line::styled(t(lang, Msg::CustodyChecking), theme.muted))
     } else {
-        Line::styled(t(lang, keys), theme.accent)
-    };
-    lines.push(keys_line);
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        Block::Text(Line::styled(t(lang, keys), theme.accent))
+    });
+    Modal {
+        theme,
+        title: t(lang, Msg::CustodyTitle),
+        meta: None,
+        width: 80,
+        body,
+        keys: Vec::new(),
+    }
 }
 
-fn draw_confirm(frame: &mut Frame<'_>, state: &AppState, confirm: &ConfirmDecision) {
+fn confirm_modal<'a>(state: &'a AppState, confirm: &ConfirmDecision) -> Modal<'a> {
     let theme = &state.theme;
     let lang = state.lang;
     let title = match confirm.decision {
@@ -182,25 +196,26 @@ fn draw_confirm(frame: &mut Frame<'_>, state: &AppState, confirm: &ConfirmDecisi
         Decision::Deny => Msg::ConfirmDenyTitle,
     };
     let body = vec![
-        Line::from(vec![
-            Span::styled(format!("{} ", t(lang, Msg::FieldCapability)), theme.muted),
-            Span::styled(confirm.capability.as_str().to_owned(), theme.text),
-        ]),
-        Line::from(vec![
-            Span::styled(format!("{} ", t(lang, Msg::FieldId)), theme.muted),
-            Span::styled(confirm.exact_id.clone(), theme.text),
-        ]),
-        Line::default(),
-        Line::styled(t(lang, Msg::ConfirmDecisionBody), theme.muted),
+        Block::Field(
+            t(lang, Msg::FieldCapability).to_owned(),
+            Line::styled(confirm.capability.to_string(), theme.title),
+        ),
+        Block::Field(
+            t(lang, Msg::FieldId).to_owned(),
+            Line::styled(SafeText::new(&confirm.exact_id).to_string(), theme.text),
+        ),
+        Block::Gap,
+        Block::Text(Line::styled(t(lang, Msg::ConfirmDecisionBody), theme.muted)),
     ];
-    frame.render_widget(
-        ConfirmModal {
-            theme,
-            title: t(lang, title),
-            body,
-            confirm: t(lang, Msg::Confirm),
-            cancel: t(lang, Msg::Cancel),
-        },
-        frame.area(),
-    );
+    Modal {
+        theme,
+        title: t(lang, title),
+        meta: None,
+        width: 64,
+        body,
+        keys: vec![
+            ("Enter", t(lang, Msg::Confirm)),
+            ("Esc", t(lang, Msg::Cancel)),
+        ],
+    }
 }

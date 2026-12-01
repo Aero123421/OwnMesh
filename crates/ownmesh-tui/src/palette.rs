@@ -49,6 +49,22 @@ pub fn label(lang: Lang, command: Command) -> String {
     }
 }
 
+/// The key that runs `command` outside the palette, when there is one.
+#[must_use]
+pub fn shortcut(command: Command) -> Option<&'static str> {
+    const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    match command {
+        Command::Goto(view) => DIGITS.get(view.index()).copied(),
+        Command::Refresh => Some("r"),
+        Command::Approve => Some("a"),
+        Command::Deny => Some("d"),
+        Command::Wizard => Some("w"),
+        Command::Help => Some("?"),
+        Command::Quit => Some("q"),
+        Command::Reauthenticate | Command::Connector => None,
+    }
+}
+
 fn keywords(command: Command) -> &'static str {
     match command {
         Command::Goto(view) => view.keywords(),
@@ -103,5 +119,14 @@ mod tests {
         assert!(filter(Lang::RuRu, "устрой").contains(&Command::Goto(View::Devices)));
         assert!(filter(Lang::JaJp, "approve").contains(&Command::Approve));
         assert!(filter(Lang::EnUs, "zzzz-no-match").is_empty());
+    }
+
+    #[test]
+    fn shortcuts_match_the_digit_keys() {
+        for view in View::ALL {
+            let key = shortcut(Command::Goto(view)).and_then(|k| k.chars().next());
+            assert_eq!(key.and_then(View::from_digit), Some(view));
+        }
+        assert_eq!(shortcut(Command::Connector), None);
     }
 }

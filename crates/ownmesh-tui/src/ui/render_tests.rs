@@ -11,9 +11,10 @@ use crate::sanitize::SafeText;
 use crate::state::wizard::{ConfigWrite, Identity};
 use crate::state::{
     AppState, ConfirmDecision, CustodyState, Decision, Fault, FaultKind, Overlay, PaletteState,
-    Pane, ReqId, SetupOutcome, SetupRequest, StartOptions, View, WizardState, WizardStep,
+    Pane, ReqId, SetupOutcome, SetupRequest, StartOptions, ToastTone, View, WizardState,
+    WizardStep,
 };
-use crate::theme::{ColorMode, UiEnv};
+use crate::theme::{ColorMode, Glyphs, UiEnv};
 use crate::width::display_width;
 use ownmesh_policy::AccessPreset;
 use ratatui::backend::TestBackend;
@@ -268,6 +269,46 @@ pub(super) fn overlays(lang: Lang) -> Vec<Overlay> {
     list
 }
 
+/// Agent down after a successful local read, as `reducer::data` leaves it.
+pub(super) fn agent_down(lang: Lang, env: UiEnv, detail: &str) -> AppState {
+    let mut state = AppState::new(StartOptions {
+        lang: Some(lang),
+        env,
+        open_wizard: false,
+    });
+    state.local.begin(ReqId(1));
+    state.local.resolve(ReqId(1), Ok(local(lang)));
+    state.agent.begin(ReqId(2));
+    let fault = Fault::new(FaultKind::AgentOffline, detail);
+    state.agent.resolve(ReqId(2), Err(fault.clone()));
+    state.approvals.slot.fail_now(fault.clone());
+    state.sessions.slot.fail_now(fault.clone());
+    state.workspaces.slot.fail_now(fault.clone());
+    state.transfers.slot.fail_now(fault);
+    state
+}
+
+/// Every view, overlay, and a toast, connected and disconnected.
+pub(super) fn scenes(lang: Lang, env: UiEnv) -> Vec<AppState> {
+    let mut out = Vec::new();
+    for base in [populated(lang, env), agent_down(lang, env, "socket gone")] {
+        for view in View::ALL {
+            let mut state = base.clone();
+            state.view = view;
+            out.push(state);
+        }
+        for overlay in overlays(lang) {
+            let mut state = base.clone();
+            state.overlay = Some(overlay);
+            out.push(state);
+        }
+        let mut state = base.clone();
+        state.notify(Msg::ApprovalsTimedOut, ToastTone::Error, Some(safe("x")));
+        out.push(state);
+    }
+    out
+}
+
 fn envs() -> [UiEnv; 3] {
     [
         UiEnv::default(),
@@ -345,19 +386,41 @@ fn chrome_has_header_tabs_and_hints_on_three_lines() {
     }
 }
 
+/// Every symbol the Unicode glyph set can draw, plus the ones catalog copy
+/// carries (`…`, `·`, arrows), which ASCII mode folds.
+fn unicode_symbols() -> Vec<char> {
+    let mut chars: Vec<char> = Glyphs::unicode_symbols()
+        .into_iter()
+        .flat_map(str::chars)
+        .chain([
+            '…', '·', '→', '↑', '↓', '×', '—', '╭', '╮', '╰', '╯', '█', '░',
+        ])
+        .filter(|c| !c.is_ascii())
+        .collect();
+    chars.sort_unstable();
+    chars.dedup();
+    chars
+}
+
 #[test]
 fn ascii_mode_draws_no_box_or_unicode_glyphs() {
     let env = UiEnv {
         ascii: true,
         ..UiEnv::default()
     };
+    let banned = unicode_symbols();
     for lang in Lang::ALL {
-        let mut state = populated(lang, env);
-        for view in View::ALL {
-            state.view = view;
-            let text = screen(&render(&state, 120, 40));
-            for glyph in ['─', '│', '╭', '╮', '╰', '╯', '●', '…', '›', '⠋'] {
-                assert!(!text.contains(glyph), "{lang:?} {view:?} drew {glyph}");
+        for state in scenes(lang, env) {
+            for (width, height) in SIZES {
+                let text = screen(&render(&state, width, height));
+                for glyph in &banned {
+                    assert!(
+                        !text.contains(*glyph),
+                        "{lang:?} {:?} {:?} {width}x{height} drew {glyph}\n{text}",
+                        state.view,
+                        state.overlay
+                    );
+                }
             }
         }
     }
@@ -369,12 +432,20 @@ fn no_color_mode_sets_no_foreground_or_background() {
         color: ColorMode::NoColor,
         ..UiEnv::default()
     };
-    let mut state = populated(Lang::JaJp, env);
-    for view in View::ALL {
-        state.view = view;
-        let buf = render(&state, 120, 40);
-        for cell in buf.content() {
-            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "{view:?}");
+    for lang in Lang::ALL {
+        for state in scenes(lang, env) {
+            for (width, height) in [(80, 24), (120, 40), (200, 50)] {
+                let buf = render(&state, width, height);
+                for cell in buf.content() {
+                    assert_eq!(
+                        (cell.fg, cell.bg),
+                        (Color::Reset, Color::Reset),
+                        "{lang:?} {:?} {:?} {width}x{height}",
+                        state.view,
+                        state.overlay
+                    );
+                }
+            }
         }
     }
 }
