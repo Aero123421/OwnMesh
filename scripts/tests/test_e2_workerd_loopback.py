@@ -2361,7 +2361,7 @@ def main() -> int:
 
             # E3/E4/E5: session scope must NOT bypass command policy in Recommended.
             # E4: public MCP workspace CRUD against device-local registry.
-            extra_ws = workspace_dir.parent / "ws-extra-e4"
+            extra_ws = temp / "ws-extra-e4"
             extra_ws.mkdir(parents=True, exist_ok=True)
             ws_add_sc = structured(
                 mcp_call(

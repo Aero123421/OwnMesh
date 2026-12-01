@@ -1,5 +1,66 @@
 # Changelog
 
+## v2.0.1 — 2026-12-01
+
+Security, durability, cross-OS, MCP interoperability, and release-integrity hotfix
+release on the v2.0 line. The shipped contract is `release/SUPPORTED_SURFACES.json`;
+release evidence keeps `completeness_claim: false`. See `docs/RELEASE_NOTES_v2.0.1.md`.
+
+- **Control Plane crypto, OAuth & MCP v2 unification (#411, #247, #407, #415, #412)**:
+  - Refresh rotation receipts now derive their AES-256-GCM key via `HKDF-SHA256`
+    (`info = "ownmesh/refresh-receipt/v1"`) with AAD binding
+    (`old_refresh_token_hash|refresh_family|client_id|principal_id`), CAS-guarded
+    receipt inserts, and safe concurrent-retry convergence; `device_code`
+    redemption commits atomically with token issuance and audit insert.
+  - Public `/mcp` and `/mcp/v2` now both serve the compact MCP v2 catalog
+    (eliminating the legacy 53-tool bypass), negotiate MCP protocol versions
+    `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`, serve
+    `/.well-known/oauth-protected-resource/mcp/v2`, bind taint to the OAuth grant
+    across refreshes and session IDs, expose Gemini-compatible schemas (translating
+    omitted `workspace_id` cleanly while staying fail-closed), and support opt-in
+    CORS via `OWNMESH_ALLOWED_ORIGINS`.
+- **Daemon trust boundaries, Git/seccomp/AppArmor hardening (#412, #402, #401, #405)**:
+  - `workspace.{add,update,remove}` and `runtime_transfer` now enforce local
+    policy, `ProtectedTrees`, credential-path refusal, and execution-trap refusal
+    (including `.git` gitdir files such as `sub/.git`).
+  - `ownmesh-fs` and Developer auto-run `git` preflight repo configs (rejecting
+    `filter.*`, `include*`, `gpg.*`, `log.showSignature`, symlinked configs, and
+    submodules), remove `cat` from auto-run, block `--help`, inject 11 safe git
+    overrides, and forbid read grants from lifting sensitive-location prompts.
+  - Linux seccomp blocks `clone3` (`ENOSYS`), namespace-creating `clone` flags
+    (`EPERM`), and non-TCP `SOCK_STREAM` protocols (`SCTP`/`MPTCP`) in
+    `LoopbackProxy`; `env_sanitize` expands its caller-supplied denylist;
+    AppArmor profiles fix credential filenames and deny broker secret reads while
+    preserving `private/staged/` execution.
+- **Remote wipe, lockdown convergence, DO authority & Cross-OS (#413, #402, #408, #414, #416, #243, #244, #248)**:
+  - Remote wipe now writes `wiped.flag`, sends an Ed25519-signed `/wipe-ack`
+    (`ownmesh.wipe-ack/v2`), erases local keys/state/spools/journals, and exits 78
+    before opening IPC on restart; control-plane lockdown updates in-memory
+    runtime lockdown immediately; `daemon.reload_transport` reloads credentials on
+    `ownmesh unlock` and `ownmesh device enroll`.
+  - Fixed `TransitionKind::Terminate` crash recovery, 12 KiB review page cap
+    within the 64 KiB replay budget, `pty_host` UTF-8 char-boundary truncation,
+    buffered Broker v2 framing, `OsRng` 256-bit broker secrets, `verify_strict`,
+    OwnMesh token/PEM log redaction, `openat2` `EPERM` fallback, Windows
+    Protected DACL keystore custody (`create_unlock_once`) and `.old.<pid>`
+    running `.exe` replacement/rollback, macOS `rustix::process::geteuid()`, and
+    IPv6 literal dialing.
+  - Hardened `LockdownCoordinatorDO` (`deleteChunked(128)`, serialized
+    `trigger`/`lift`, widened propagation cutoff + `revocation_epoch`, coalesced
+    `lockdownState()`), isolated `EMERGENCY_RATE_LIMITER`, strict IP limits on
+    public routes, D1 migrations `0028` and `0029`, chunked `DeviceRoom` expiry
+    draining, cursor-paginated `DeviceOperationLog.prune()` with guaranteed alarm
+    rescheduling, fail-closed post-cutover `HybridOperationStore`, tenant-scoped
+    `AuditLedgerDO`, 16-passkey LRU recovery, localized HTML error recovery pages,
+    and `docs/runbooks/incident-response.md`.
+- **CI, SBOM & Supply Chain (#409, #417, #418, #335)**:
+  - Fixed `scripts/ci/plan.py` per-file fail-closed unknown-path classification,
+    hardened `scripts/ci/verify_ruleset.py`, wired blocking `hygiene`,
+    `cargo audit --deny unsound --deny yanked` (`rustix` 1.1.6, `tokio` 1.54.1,
+    `chacha20` 0.10.2), and `cargo deny`, replaced `cdxgen --no-install-deps`
+    with lockfile-backed CycloneDX 1.5 SBOM generation & fail-closed validation,
+    and added `dist/minisign.pub` to release provenance attestation.
+
 ## v2.0.0 — 2026-12-01
 
 OwnMesh v2 is a clean break from v1: no v1 compatibility shims. The shipped

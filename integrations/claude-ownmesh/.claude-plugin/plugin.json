@@ -1,6 +1,6 @@
 {
   "name": "ownmesh",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "OwnMesh device capability runtime over Streamable HTTP MCP (experimental, unverified live).",
   "author": {
     "name": "OwnMesh"
