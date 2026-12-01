@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import re
@@ -571,7 +572,8 @@ class InstallerAdversarialTests(unittest.TestCase):
             mv_shim = shim_dir / "mv"
             mv_shim.write_text(
                 "#!/bin/sh\n"
-                'if [ "$3" = "$OWNMESH_TEST_FAIL_DEST" ]; then exit 91; fi\n'
+                'for last_arg; do :; done\n'
+                'if [ "$last_arg" = "$OWNMESH_TEST_FAIL_DEST" ]; then exit 91; fi\n'
                 f"exec {shlex.quote(real_mv or '/bin/mv')} \"$@\"\n",
                 encoding="utf-8",
                 newline="\n",
@@ -1048,13 +1050,10 @@ class InstallerAdversarialTests(unittest.TestCase):
                 newline="\n",
             )
             (package / "ownmesh").chmod(0o755)
-            # `/proc/<pid>/exe` names the mapped ELF image, so the daemon
-            # fixture must be a real binary rather than a shell script (whose
-            # link would point at the interpreter instead of the install dir).
-            sleep_binary = shutil.which("sleep")
-            if sleep_binary is None:
-                self.skipTest("no sleep binary to use as an ELF daemon fixture")
-            shutil.copyfile(sleep_binary, package / "ownmeshd")
+            # `/proc/<pid>/exe` must name the installed ELF image, not a
+            # script interpreter. Copy Python itself: Ubuntu 26.04's multicall
+            # `sleep` exits when the copied executable is named `ownmeshd`.
+            shutil.copyfile(sys.executable, package / "ownmeshd")
             (package / "ownmeshd").chmod(0o755)
             pub, _sec = _pack(package, assets, asset_name, windows=False)
 
@@ -1078,7 +1077,7 @@ class InstallerAdversarialTests(unittest.TestCase):
             # Start the installed daemon, then replace its executable so the
             # kernel marks the still-mapped inode as deleted.
             daemon = subprocess.Popen(
-                [str(install / "ownmeshd"), "120"],
+                [str(install / "ownmeshd"), "-I", "-S", "-c", "import time; time.sleep(120)"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -1095,9 +1094,10 @@ class InstallerAdversarialTests(unittest.TestCase):
                 replacement.chmod(0o755)
                 os.replace(replacement, install / "ownmeshd")
 
-                self.assertTrue(
-                    os.readlink(link).endswith(" (deleted)"),
-                    "fixture did not reproduce the stale-inode state",
+                self.assertEqual(
+                    os.readlink(link),
+                    f"{install.resolve() / 'ownmeshd'} (deleted)",
+                    "fixture did not reproduce the stale-inode state at the install path",
                 )
 
                 trace.write_text("", encoding="utf-8")
@@ -1110,6 +1110,7 @@ class InstallerAdversarialTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertIsNone(daemon.poll(), "daemon fixture exited during the installer run")
             finally:
                 daemon.kill()
                 daemon.wait(timeout=10)
@@ -1147,7 +1148,7 @@ class InstallerAdversarialTests(unittest.TestCase):
         self.assertIn("tar -tvzf", text)
         self.assertIn("tar -xOzf", text)
         # OwnMesh payload extract must stream single members (`$member`), not full-archive xzf.
-        self.assertIn('tar -xOzf "$archive" "$member"', text)
+        self.assertIn('tar -xOzf "$archive" -- "$member"', text)
         self.assertIn("SERVICE_WAS_RUNNING", text)
         self.assertIn('"$INSTALL_DIR/ownmesh" service restart', text)
         self.assertIn("updated daemon health check failed; previous binaries restored", text)
@@ -1426,6 +1427,474 @@ class InstallerAdversarialTests(unittest.TestCase):
             self.assertNotEqual(completed.returncode, 0)
             combined = completed.stdout + completed.stderr
             self.assertIn("SHA-256 mismatch", combined)
+
+
+PINNED_PUB_KEY = "RWSkRgn7PoGWxQVPfPTcZzF3P8Wi5JMb+EOydWtYYosHDIEsLUnGl8eI"
+
+
+class UnixInstallerSupplyChainRegressionTests(unittest.TestCase):
+    """#334 regressions: pinned key, exact hosts, sums, replay, downgrade, rollback."""
+
+    def setUp(self) -> None:
+        if _is_windows():
+            self.skipTest("unix installer")
+        self.asset_name, windows = _asset_name()
+        if windows:
+            self.skipTest("not unix host")
+        self._tmp = tempfile.TemporaryDirectory(prefix="ownmesh-installer-334-")
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _assets(self, name: str, package: Path | None = None) -> tuple[Path, Path, Path]:
+        if package is None:
+            package = self.tmp / f"{name}-pkg"
+            _write_fake_bins(package, windows=False)
+        assets = self.tmp / f"{name}-assets"
+        pub, sec = _pack(package, assets, self.asset_name, windows=False)
+        return assets, pub, sec
+
+    def _resign(self, assets: Path, sec: Path, sums_text: str) -> None:
+        sums = assets / "SHA256SUMS"
+        sums.write_text(sums_text, encoding="ascii", newline="\n")
+        (assets / "SHA256SUMS.minisig").unlink()
+        _sign_sums(sums, sec, assets / "SHA256SUMS.minisig")
+
+    def _run(self, assets: Path, install: Path, **extra: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.update(
+            {
+                "OWNMESH_ASSET_DIR": str(assets),
+                "OWNMESH_INSTALL_DIR": str(install),
+                "OWNMESH_NO_MODIFY_PATH": "1",
+            }
+        )
+        for key in ("OWNMESH_BASE_URL", "OWNMESH_MINISIGN_PUB", "OWNMESH_VERSION", "OWNMESH_ALLOW_DOWNGRADE"):
+            env.pop(key, None)
+        env.update(extra)
+        return subprocess.run(
+            ["sh", str(SH_INSTALLER)],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    def test_downloaded_minisign_pub_is_never_trusted(self) -> None:
+        assets, pub, _ = self._assets("bypass")
+        attacker_key = pub.read_text(encoding="ascii").splitlines()[1]
+        # Old bypass: the pinned key hidden in the comment line satisfied a
+        # substring check while minisign verified with the attacker key.
+        (assets / "minisign.pub").write_text(
+            f"untrusted comment: {PINNED_PUB_KEY}\n{attacker_key}\n", encoding="ascii"
+        )
+        install = self.tmp / "bypass-install"
+        failed = self._run(assets, install)
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertIn("minisign verification failed", failed.stderr)
+        self.assertFalse((install / "ownmesh").exists())
+
+    def test_override_key_must_be_exact_line_two(self) -> None:
+        assets, pub, _ = self._assets("override")
+        lines = pub.read_text(encoding="ascii").splitlines()
+        cases = {
+            "suffix": f"{lines[0]}\n{lines[1]} trailing\n",
+            "comment-only": f"untrusted comment: {lines[1]}\n{PINNED_PUB_KEY}x\n",
+            "extra-line": f"{lines[0]}\n{lines[1]}\n{lines[1]}\n",
+            "no-comment": f"{lines[1]}\n{lines[1]}\n",
+        }
+        for label, body in cases.items():
+            key_file = self.tmp / f"{label}.pub"
+            key_file.write_text(body, encoding="ascii")
+            failed = self._run(assets, self.tmp / f"{label}-install", OWNMESH_MINISIGN_PUB=str(key_file))
+            self.assertNotEqual(failed.returncode, 0, label)
+            self.assertIn("OWNMESH_MINISIGN_PUB", failed.stderr, label)
+        ok = self._run(assets, self.tmp / "override-ok", OWNMESH_MINISIGN_PUB=str(pub))
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_duplicate_sha256sums_entry_is_refused(self) -> None:
+        assets, pub, sec = self._assets("dup-sums")
+        good = (assets / "SHA256SUMS").read_text(encoding="ascii")
+        self._resign(assets, sec, good + f"{'0' * 64}  {self.asset_name}\n")
+        failed = self._run(assets, self.tmp / "dup-install", OWNMESH_MINISIGN_PUB=str(pub))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("duplicate", failed.stderr)
+
+    def _with_release_meta(self, name: str, meta_version: str) -> tuple[Path, Path]:
+        assets, pub, sec = self._assets(name)
+        meta = assets / "ownmesh-release-meta.json"
+        meta.write_text(
+            '{\n  "schema_version": 1,\n  "version": "%s",\n  "channel": "stable"\n}\n' % meta_version,
+            encoding="ascii",
+        )
+        sums = (assets / "SHA256SUMS").read_text(encoding="ascii")
+        self._resign(assets, sec, sums + f"{_sha256(meta)}  ownmesh-release-meta.json\n")
+        return assets, pub
+
+    def test_release_meta_version_replay_is_refused(self) -> None:
+        assets, pub = self._with_release_meta("replay", "1.0.0")
+        failed = self._run(
+            assets, self.tmp / "replay-install", OWNMESH_MINISIGN_PUB=str(pub), OWNMESH_VERSION="1.1.0-test"
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("version replay refused", failed.stderr)
+        assets, pub = self._with_release_meta("meta-ok", "1.1.0-test")
+        ok = self._run(
+            assets, self.tmp / "meta-ok-install", OWNMESH_MINISIGN_PUB=str(pub), OWNMESH_VERSION="1.1.0-test"
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_downgrade_is_refused_unless_explicitly_allowed(self) -> None:
+        assets, pub, _ = self._assets("downgrade")
+        install = self.tmp / "downgrade-install"
+        install.mkdir()
+        current = install / "ownmesh"
+        current.write_text('#!/bin/sh\necho "ownmesh 2.0.0"\n', encoding="utf-8", newline="\n")
+        current.chmod(0o755)
+        failed = self._run(assets, install, OWNMESH_MINISIGN_PUB=str(pub))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("refusing downgrade from 2.0.0 to 1.1.0-test", failed.stderr)
+        self.assertIn("2.0.0", current.read_text(encoding="utf-8"))
+        allowed = self._run(assets, install, OWNMESH_MINISIGN_PUB=str(pub), OWNMESH_ALLOW_DOWNGRADE="1")
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        self.assertIn("1.1.0-test", current.read_text(encoding="utf-8"))
+
+    def test_option_like_or_whitespace_member_names_are_refused(self) -> None:
+        for label, member in (("dash", "-ownmesh"), ("space", "own mesh")):
+            package = self.tmp / f"{label}-pkg"
+            _write_fake_bins(package, windows=False)
+            (package / member).write_text("x\n", encoding="utf-8")
+            assets, pub, _ = self._assets(label, package)
+            failed = self._run(assets, self.tmp / f"{label}-install", OWNMESH_MINISIGN_PUB=str(pub))
+            self.assertNotEqual(failed.returncode, 0, label)
+            self.assertTrue(
+                "leading '-'" in failed.stderr or "refusing" in failed.stderr.lower(), failed.stderr
+            )
+
+    def test_base_url_requires_an_exact_allow_listed_host(self) -> None:
+        assets, pub, _ = self._assets("hosts")
+        for base in (
+            "https://evil.github.com/x",
+            "https://github.com.evil.example/x",
+            "https://github.com:8443/x",
+            "https://github-releases.githubusercontent.com/x",
+        ):
+            failed = self._run(assets, self.tmp / "hosts-install", OWNMESH_MINISIGN_PUB=str(pub), OWNMESH_BASE_URL=base)
+            self.assertNotEqual(failed.returncode, 0, base)
+            self.assertIn("allow-list", failed.stderr, base)
+
+    def test_interrupted_replace_rolls_back_automatically(self) -> None:
+        assets, pub, _ = self._assets("interrupt")
+        install = self.tmp / "interrupt-install"
+        install.mkdir()
+        old = install / "ownmesh"
+        old.write_text("#!/bin/sh\necho ownmesh-old-marker\n", encoding="utf-8", newline="\n")
+        old.chmod(0o755)
+        shim_dir = self.tmp / "interrupt-shim"
+        shim_dir.mkdir()
+        real_mv = shutil.which("mv") or "/bin/mv"
+        shim = shim_dir / "mv"
+        # Deliver SIGTERM to the installer while the third binary is replaced.
+        shim.write_text(
+            "#!/bin/sh\n"
+            "for last_arg; do :; done\n"
+            'if [ "$last_arg" = "$OWNMESH_TEST_KILL_DEST" ]; then kill -TERM "$PPID"; fi\n'
+            f'exec {shlex.quote(real_mv)} "$@"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        shim.chmod(0o755)
+        failed = self._run(
+            assets,
+            install,
+            OWNMESH_MINISIGN_PUB=str(pub),
+            PATH=str(shim_dir) + os.pathsep + os.environ["PATH"],
+            OWNMESH_TEST_KILL_DEST=str(install / "ownmeshd"),
+        )
+        self.assertEqual(failed.returncode, 143, failed.stdout + failed.stderr)
+        self.assertIn("install interrupted; previous binaries restored", failed.stderr)
+        self.assertIn("ownmesh-old-marker", old.read_text(encoding="utf-8"))
+        for binary in BINS[1:]:
+            self.assertFalse((install / binary).exists(), binary)
+        self.assertEqual(list(install.glob(".ownmesh-backup.*")), [])
+        self.assertEqual(list(install.glob(".*.new.*")), [])
+
+    def test_installer_never_reads_a_minisign_pub_beside_the_script(self) -> None:
+        text = SH_INSTALLER.read_text(encoding="utf-8")
+        self.assertNotIn('$(dirname "$0")/minisign.pub', text)
+        self.assertNotIn('$ASSET_DIR/minisign.pub', text)
+        self.assertNotIn("grep -Fq \"$PINNED_MINISIGN_PUB_KEY\"", text)
+        self.assertIn("--proto-redir '=https'", text)
+        self.assertNotRegex(text, r"(?m)^[^#\n]*\bwget\s")
+        self.assertNotIn('.new.$$', text)
+
+
+_FAKE_CURL = """#!/bin/sh
+# Test double: records each requested URL and never follows redirects itself.
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --location | -L) echo "curl was asked to follow redirects" >&2; exit 99 ;;
+    --output) out="$2"; shift 2 ;;
+    --) url="$2"; break ;;
+    *) shift ;;
+  esac
+done
+printf '%s\\n' "$url" >>"$OWNMESH_TEST_CURL_LOG"
+: >"$out"
+case "$OWNMESH_TEST_REDIRECT:$url" in
+  serve:https://release-assets.githubusercontent.com/assets/*)
+    name="${url##*/}"
+    if [ -f "$OWNMESH_TEST_ASSETS/$name" ]; then
+      cp -- "$OWNMESH_TEST_ASSETS/$name" "$out"
+      printf '200 '
+    else
+      printf '404 '
+    fi
+    ;;
+  serve:*) printf '302 https://release-assets.githubusercontent.com/assets/%s' "${url##*/}" ;;
+  *) printf '302 %s' "$OWNMESH_TEST_REDIRECT" ;;
+esac
+"""
+
+
+class UnixInstallerRedirectAndPathOrderTests(unittest.TestCase):
+    """Neon PR 6b: hop-by-hop redirect validation and PATH-after-health-check.
+
+    Signature verification is stubbed (OWNMESH_MINISIGN=true-like stub) so these
+    run without minisign; trust-root behaviour is covered by the suites above.
+    """
+
+    def setUp(self) -> None:
+        if _is_windows():
+            self.skipTest("unix installer")
+        self.asset_name, windows = _asset_name()
+        if windows:
+            self.skipTest("not unix host")
+        self._tmp = tempfile.TemporaryDirectory(prefix="ownmesh-installer-6b-")
+        self.tmp = Path(self._tmp.name)
+        self.shims = self.tmp / "shims"
+        self.shims.mkdir()
+        for name, body in (("curl", _FAKE_CURL), ("fake-minisign", "#!/bin/sh\nexit 0\n")):
+            shim = self.shims / name
+            shim.write_text(body, encoding="utf-8", newline="\n")
+            shim.chmod(0o755)
+        self.pub = self.tmp / "operator.pub"
+        self.pub.write_text(f"untrusted comment: test\n{PINNED_PUB_KEY}\n", encoding="ascii")
+        self.curl_log = self.tmp / "curl.log"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _release(self, version_ok: bool = True) -> Path:
+        package = self.tmp / "pkg"
+        _write_fake_bins(package, windows=False)
+        if not version_ok:
+            broken = package / "ownmesh"
+            broken.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+            broken.chmod(0o755)
+        assets = self.tmp / "assets"
+        assets.mkdir()
+        archive = assets / self.asset_name
+        with tarfile.open(archive, "w:gz") as tf:
+            for path in package.iterdir():
+                tf.add(path, arcname=path.name)
+        (assets / "SHA256SUMS").write_text(f"{_sha256(archive)}  {self.asset_name}\n", encoding="ascii")
+        (assets / "SHA256SUMS.minisig").write_text("stubbed\n", encoding="ascii")
+        return assets
+
+    def _run(self, **extra: str) -> subprocess.CompletedProcess[str]:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("OWNMESH_") and key not in {"HOME", "SHELL"}
+        }
+        env.update(
+            {
+                "HOME": str(self.tmp / "home"),
+                "SHELL": "/bin/bash",
+                "PATH": str(self.shims) + os.pathsep + os.environ["PATH"],
+                "OWNMESH_MINISIGN": str(self.shims / "fake-minisign"),
+                "OWNMESH_MINISIGN_PUB": str(self.pub),
+                "OWNMESH_TEST_CURL_LOG": str(self.curl_log),
+            }
+        )
+        env.update(extra)
+        (self.tmp / "home").mkdir(exist_ok=True)
+        return subprocess.run(
+            ["sh", str(SH_INSTALLER)],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    def _requested(self) -> list[str]:
+        if not self.curl_log.exists():
+            return []
+        return self.curl_log.read_text(encoding="utf-8").splitlines()
+
+    def test_allow_listed_redirect_hops_are_followed_manually(self) -> None:
+        assets = self._release()
+        install = self.tmp / "install"
+        done = self._run(
+            OWNMESH_TEST_REDIRECT="serve",
+            OWNMESH_TEST_ASSETS=str(assets),
+            OWNMESH_INSTALL_DIR=str(install),
+            OWNMESH_NO_MODIFY_PATH="1",
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue((install / "ownmesh").is_file())
+        requested = self._requested()
+        base = "https://github.com/Aero123421/OwnMesh/releases/latest/download/"
+        for name in (self.asset_name, "SHA256SUMS", "SHA256SUMS.minisig"):
+            hop = requested.index(base + name)
+            self.assertEqual(requested[hop + 1], f"https://release-assets.githubusercontent.com/assets/{name}")
+
+    def test_redirect_to_untrusted_scheme_or_host_is_refused_before_request(self) -> None:
+        assets = self._release()
+        for target, message in (
+            ("http://release-assets.githubusercontent.com/x", "non-https"),
+            ("https://evil.example/x", "allow-list"),
+            ("https://github.com.evil.example/x", "allow-list"),
+            ("https://user@github.com/x", "userinfo"),
+        ):
+            self.curl_log.unlink(missing_ok=True)
+            install = self.tmp / "refused-install"
+            failed = self._run(
+                OWNMESH_TEST_REDIRECT=target,
+                OWNMESH_TEST_ASSETS=str(assets),
+                OWNMESH_INSTALL_DIR=str(install),
+                OWNMESH_NO_MODIFY_PATH="1",
+            )
+            self.assertNotEqual(failed.returncode, 0, target)
+            self.assertIn(message, failed.stderr, target)
+            self.assertEqual(len(self._requested()), 1, f"{target}: hop was requested")
+            self.assertFalse((install / "ownmesh").exists(), target)
+
+    def test_redirect_chain_is_bounded_to_five_hops(self) -> None:
+        assets = self._release()
+        failed = self._run(
+            OWNMESH_TEST_REDIRECT="https://github.com/Aero123421/OwnMesh/loop",
+            OWNMESH_TEST_ASSETS=str(assets),
+            OWNMESH_INSTALL_DIR=str(self.tmp / "loop-install"),
+            OWNMESH_NO_MODIFY_PATH="1",
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("refusing more than 5 redirects", failed.stderr)
+        self.assertEqual(len(self._requested()), 6)
+
+    def test_failed_install_never_modifies_shell_profiles(self) -> None:
+        home = self.tmp / "home"
+        failed = self._run(OWNMESH_ASSET_DIR=str(self._release(version_ok=False)))
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertIn("installed binary did not start; previous binaries restored", failed.stderr)
+        for profile in (".bashrc", ".zshrc", ".profile"):
+            self.assertFalse((home / profile).exists(), profile)
+
+        shutil.rmtree(self.tmp / "assets")
+        shutil.rmtree(self.tmp / "pkg")
+        done = self._run(OWNMESH_ASSET_DIR=str(self._release()))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('export PATH="$HOME/.local/bin:$PATH"', (home / ".bashrc").read_text(encoding="utf-8"))
+
+    def test_sh_installer_never_lets_curl_follow_redirects(self) -> None:
+        text = SH_INSTALLER.read_text(encoding="utf-8")
+        code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+        self.assertFalse([line for line in code if re.search(r"(--location|\scurl\b.*\s-L\b)", line)])
+        loop = text[text.index("https_download() {") : text.index("\n}\n", text.index("https_download() {"))]
+        self.assertIn('assert_safe_url "$dl_url"', loop)
+        self.assertIn("%{redirect_url}", loop)
+        # PATH persistence follows the final IN_REPLACE=0 and every health check.
+        call = text.index("\nmaybe_add_to_path\n")
+        self.assertGreater(call, text.rindex("\nIN_REPLACE=0\n"))
+        self.assertGreater(call, text.index("updated daemon health check failed; previous binaries restored"))
+        self.assertGreater(call, text.index("installed binary did not start; previous binaries restored"))
+        self.assertEqual(text.count("\nmaybe_add_to_path\n"), 1)
+
+
+class Ps1SupplyChainRegressionTests(unittest.TestCase):
+    """#334 regressions for the Windows installer (static + pwsh helper execution)."""
+
+    def test_ps1_trust_and_transport_guards(self) -> None:
+        text = PS_INSTALLER.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?im)^[^#\n]*\bInvoke-WebRequest\b")
+        self.assertIn("$request.AllowAutoRedirect = $false", text)
+        self.assertIn('"Tls13"', text)
+        self.assertNotIn('$PSScriptRoot "minisign.pub"', text)
+        self.assertNotIn('Join-Path $AssetDir "minisign.pub"', text)
+        self.assertNotIn('-notlike "*$PinnedMinisignPubKey*"', text)
+        self.assertIn("$keyLine -cne $PinnedMinisignPubKey", text)
+        self.assertIn("[IO.File]::Replace($Source, $Destination, [NullString]::Value)", text)
+        self.assertNotIn("[IO.File]::Replace($Source, $Destination, $null)", text)
+        self.assertIn("version replay refused", text)
+        self.assertIn("Refusing downgrade from", text)
+        self.assertNotIn("github-releases.githubusercontent.com", text)
+        # PATH is persisted only after the post-install health check.
+        self.assertLess(
+            text.index("Post-install verification failed; previous binaries restored"),
+            text.index('[Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")'),
+        )
+
+    def test_ps1_helpers_fail_closed_under_pwsh(self) -> None:
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        if not pwsh:
+            self.skipTest("powershell not available")
+        key = PINNED_PUB_KEY
+        script = r"""
+param([string]$Path, [string]$Work)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)
+$names = @("Assert-SafeUrl", "Find-ChecksumInSums", "Compare-SemVer", "Write-OverridePublicKey")
+$ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+    Where-Object { $names -contains $_.Name } | ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+function Throws([scriptblock]$Block) { try { & $Block; return "no-throw" } catch { return "throws" } }
+$sums = Join-Path $Work "sums"
+Set-Content $sums ("a" * 64 + "  x.zip`n" + "b" * 64 + " *x.zip")
+$keyFile = Join-Path $Work "key.pub"
+Set-Content $keyFile "untrusted comment: KEY`nKEY trailing".Replace("KEY", "%KEY%")
+[ordered]@{
+    subdomain = Throws { Assert-SafeUrl "https://evil.github.com/a" }
+    port = Throws { Assert-SafeUrl "https://github.com:8443/a" }
+    exact = Throws { Assert-SafeUrl "https://objects.githubusercontent.com/a" }
+    duplicate = Throws { Find-ChecksumInSums -SumsPath $sums -AssetName "x.zip" }
+    suffix_key = Throws { Write-OverridePublicKey -SourcePath $keyFile -Destination (Join-Path $Work "o") }
+    prerelease = Compare-SemVer "1.2.0-rc.1" "1.2.0"
+    downgrade = Compare-SemVer "1.1.0-test" "2.0.0"
+} | ConvertTo-Json -Compress
+""".replace("%KEY%", key)
+        with tempfile.TemporaryDirectory(prefix="ownmesh-ps1-helpers-") as tmp:
+            script_path = Path(tmp) / "helpers.ps1"
+            script_path.write_text(script, encoding="utf-8")
+            completed = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script_path), "-Path", str(PS_INSTALLER), "-Work", tmp],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        result = json.loads(completed.stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            result,
+            {
+                "subdomain": "throws",
+                "port": "throws",
+                "exact": "no-throw",
+                "duplicate": "throws",
+                "suffix_key": "throws",
+                "prerelease": -1,
+                "downgrade": -1,
+            },
+        )
 
 
 class RenderDistributionTests(unittest.TestCase):

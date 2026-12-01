@@ -1,11 +1,11 @@
 //! Windows broker runner built entirely on the audited IPC Job Object façade.
 //!
-//! This module contains no Win32 FFI and no `Command` fallback. A production
-//! service can instantiate it only after its installer has custody-validated
-//! `staging_dir`; it is deliberately not wired into `run_broker` until that
-//! service lifecycle proof exists.
+//! No Win32 FFI or `Command` fallback. The installer must verify custody of
+//! `staging_dir` before the production service instantiates this runner.
 
-use crate::windows::WindowsBrokerRunner;
+mod active;
+
+use self::active::ActiveExecution;
 use ownmesh_broker_client::{BrokerRequestV2, BrokerResponseV2, MAX_BROKER_OUTPUT_BYTES};
 use ownmesh_domain::MAX_STRUCTURED_EXECUTABLE_BYTES;
 use ownmesh_ipc::spawn_suspended_windows_job;
@@ -32,15 +32,6 @@ pub struct WindowsJobRunner {
     stopping: Arc<AtomicBool>,
     #[cfg(test)]
     before_resume: Arc<Mutex<Option<TestBeforeResumeGate>>>,
-}
-
-struct ActiveExecution {
-    request_id: String,
-    cancelled: Arc<AtomicBool>,
-    /// Serializes the one-way transition from a suspended, contained child to
-    /// `ResumeThread` with cancellation.  A Cancel which linearizes first
-    /// must never allow that child to begin executing.
-    launch_gate: Arc<Mutex<()>>,
 }
 
 #[cfg(test)]
@@ -82,96 +73,6 @@ impl WindowsJobRunner {
     }
 }
 
-impl WindowsBrokerRunner for WindowsJobRunner {
-    fn run(&self, request: &BrokerRequestV2) -> BrokerResponseV2 {
-        if self.stopping.load(Ordering::Acquire) {
-            return response_error(
-                &request.request_id,
-                "Windows broker is stopping; refusing new Job execution".into(),
-            );
-        }
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let launch_gate = Arc::new(Mutex::new(()));
-        let registered = self.active.lock().map(|mut active| {
-            active.insert(
-                request.nonce.clone(),
-                ActiveExecution {
-                    request_id: request.request_id.clone(),
-                    cancelled: Arc::clone(&cancellation),
-                    launch_gate: Arc::clone(&launch_gate),
-                },
-            );
-            // Close the tiny race between the first stop fence and this
-            // insertion. A runner which registers after shutdown starts must
-            // enter its polling loop already cancelled.
-            if self.stopping.load(Ordering::Acquire) {
-                cancellation.store(true, Ordering::Release);
-            }
-        });
-        if registered.is_err() {
-            return response_error(
-                &request.request_id,
-                "Windows active execution lock poisoned".into(),
-            );
-        }
-        let result = self.run_checked(request, &cancellation, &launch_gate);
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&request.nonce);
-        }
-        match result {
-            Ok(response) => response,
-            Err(error) => response_error(&request.request_id, error),
-        }
-    }
-
-    fn cancel(&self, request_id: &str, nonce: &str) -> bool {
-        let Ok(active) = self.active.lock() else {
-            return false;
-        };
-        let Some(execution) = active.get(nonce) else {
-            return false;
-        };
-        if execution.request_id != request_id {
-            return false;
-        }
-        let cancellation = Arc::clone(&execution.cancelled);
-        let launch_gate = Arc::clone(&execution.launch_gate);
-        drop(active);
-        // This establishes an exact linearization point with `resume`: if the
-        // child has not yet started, it remains suspended and its private Job
-        // is dropped instead of executing even one instruction.
-        let _launch = launch_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cancellation.store(true, Ordering::Release);
-        true
-    }
-
-    fn cancel_all(&self) -> usize {
-        self.stopping.store(true, Ordering::Release);
-        let Ok(active) = self.active.lock() else {
-            return 0;
-        };
-        let executions = active
-            .values()
-            .map(|execution| {
-                (
-                    Arc::clone(&execution.cancelled),
-                    Arc::clone(&execution.launch_gate),
-                )
-            })
-            .collect::<Vec<_>>();
-        drop(active);
-        for (cancellation, launch_gate) in &executions {
-            let _launch = launch_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cancellation.store(true, Ordering::Release);
-        }
-        executions.len()
-    }
-}
-
 impl WindowsJobRunner {
     fn run_checked(
         &self,
@@ -184,7 +85,6 @@ impl WindowsJobRunner {
         {
             return Err("Windows runner rejects caller cwd, environment, or empty argv".into());
         }
-        reject_shell(&facts.argv[0])?;
         if facts.max_output_bytes == 0 || facts.max_output_bytes > MAX_BROKER_OUTPUT_BYTES {
             return Err("Windows runner output bound is invalid".into());
         }
@@ -368,6 +268,10 @@ fn stage_pinned_executable(
     }
     let source = std::fs::canonicalize(source)
         .map_err(|error| format!("canonicalize Windows source executable: {error}"))?;
+    reject_shell(
+        source.to_str().ok_or("Windows source path is not UTF-8")?,
+        &facts.argv[0],
+    )?;
     let before = std::fs::symlink_metadata(&source).map_err(|error| error.to_string())?;
     if !before.file_type().is_file()
         || before.file_type().is_symlink()
@@ -466,14 +370,12 @@ fn recheck_retained_stage(
     Ok(())
 }
 
-fn reject_shell(argv0: &str) -> Result<(), String> {
-    let base = argv0.rsplit(['\\', '/']).next().unwrap_or(argv0);
-    let base = base.strip_suffix(".exe").unwrap_or(base);
-    if ["cmd", "powershell", "pwsh", "sh", "bash"]
-        .iter()
-        .any(|shell| base.eq_ignore_ascii_case(shell))
-    {
-        return Err("Windows broker runner rejects shell execution".into());
+fn reject_shell(source: &str, argv0: &str) -> Result<(), String> {
+    use ownmesh_exec::{classify_command_kind, CommandKind};
+    if [source, argv0].into_iter().any(|program| {
+        classify_command_kind(CommandKind::Structured, program, &[]) != CommandKind::Structured
+    }) {
+        return Err("Windows broker runner rejects shell and interpreter execution".into());
     }
     Ok(())
 }
@@ -543,6 +445,7 @@ fn cancelled_before_launch_response(request_id: &str) -> BrokerResponseV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::WindowsBrokerRunner;
     use ownmesh_broker_client::{ExecutablePinV2, OperationFactsV2};
 
     fn long_running_ping_request(nonce: &str) -> Option<BrokerRequestV2> {

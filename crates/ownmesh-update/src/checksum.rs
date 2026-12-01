@@ -29,7 +29,8 @@ pub fn verify_checksum(data: &[u8], expected_hex: &str) -> UpdateResult<()> {
 ///
 /// # Errors
 ///
-/// Returns [`UpdateError::MissingMetadata`] when the file is empty or malformed.
+/// Returns [`UpdateError::MissingMetadata`] when the file is empty, malformed,
+/// or lists the same file name twice.
 pub fn parse_sha256sums(text: &str) -> UpdateResult<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (idx, raw_line) in text.lines().enumerate() {
@@ -57,7 +58,16 @@ pub fn parse_sha256sums(text: &str) -> UpdateResult<BTreeMap<String, String>> {
                 idx + 1
             )));
         }
-        out.insert(name.to_owned(), digest.to_ascii_lowercase());
+        if out
+            .insert(name.to_owned(), digest.to_ascii_lowercase())
+            .is_some()
+        {
+            // A second line for the same asset could shadow the signed digest.
+            return Err(UpdateError::MissingMetadata(format!(
+                "SHA256SUMS line {}: duplicate entry for '{name}'",
+                idx + 1
+            )));
+        }
     }
     if out.is_empty() {
         return Err(UpdateError::MissingMetadata(
@@ -65,4 +75,19 @@ pub fn parse_sha256sums(text: &str) -> UpdateResult<BTreeMap<String, String>> {
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sha256sums;
+
+    #[test]
+    fn duplicate_names_are_refused() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let text = format!("{a}  ownmesh.tar.gz\n{b} *ownmesh.tar.gz\n");
+        let err = parse_sha256sums(&text).unwrap_err().to_string();
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(parse_sha256sums(&format!("{a}  ownmesh.tar.gz\n")).is_ok());
+    }
 }

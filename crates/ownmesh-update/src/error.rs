@@ -43,9 +43,9 @@ pub enum UpdateError {
     /// Install / apply failure.
     #[error("install failed: {0}")]
     Install(String),
-    /// Homebrew-managed install must use brew.
-    #[error("homebrew-managed install; run `brew upgrade ownmesh` instead of self-update")]
-    HomebrewManaged,
+    /// Package-manager-owned install (Homebrew, WinGet, Scoop, Nix) must use that manager.
+    #[error("{0}-managed install; run `{cmd}` instead of self-update", cmd = .0.upgrade_command())]
+    PackageManaged(crate::package_manager::PackageManager),
     /// HTTP / IO transport failure (message is redacted by callers when needed).
     #[error("transport error: {0}")]
     Transport(String),

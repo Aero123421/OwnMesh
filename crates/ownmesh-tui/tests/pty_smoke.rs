@@ -10,10 +10,10 @@
 //!   usage guidance instead of starting the UI (issue #137).
 //! - On Windows/ConPTY, closing the controlling pseudoconsole terminates the
 //!   loop promptly (issue #137 read-error branch). This is POSIX-skipped:
-//!   there the kernel raises SIGHUP on master close, which terminates the
-//!   child regardless of application handling, so the assertion cannot
-//!   distinguish the controlled-exit path; the duplicated reader fd also
-//!   keeps the pty alive in this harness.
+//!   the duplicated reader fd keeps the pty alive in this harness.
+//! - SIGTERM, SIGHUP, and SIGINT leave the alternate screen before exiting
+//!   with the cancelled status (POSIX).
+//! - Growing the terminal past 108 columns redraws the two-pane layout.
 //!
 //! The platform pins mirror `ownmesh-session-host`: Darwin teardown needs
 //! portable-pty 0.9, Windows stays on 0.8.1 (`ConPTY` cursor handshake).
@@ -37,11 +37,7 @@ const RESTORE_SCREEN_MARKER: &[u8] = b"\x1b[?1049l";
 
 struct TuiProcess {
     child: Box<dyn Child + Send + Sync>,
-    /// Held so the Windows-only `ConPTY` teardown test can close the master.
-    /// On POSIX this harness can neither observe nor usefully trigger a
-    /// master hangup (SIGHUP masks application handling), so the field is
-    /// intentionally unread there.
-    #[allow(dead_code)]
+    /// Resized by the layout test; closed by the Windows `ConPTY` teardown test.
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
     output: Arc<Mutex<Vec<u8>>>,
@@ -65,6 +61,8 @@ fn isolated_env(command: &mut CommandBuilder, base: &std::path::Path) {
         std::fs::create_dir_all(&dir).expect("create isolated dir");
         command.env(name, dir.as_os_str());
     }
+    // Assertions match English copy; never inherit the runner's language.
+    command.env("OWNMESH_LANG", "en-US");
 }
 
 fn spawn_tui(base: &std::path::Path) -> TuiProcess {
@@ -178,6 +176,67 @@ fn ctrl_c_exits_promptly_from_the_dashboard() {
     );
     // The clean-quit path must restore the terminal, not just exit.
     wait_for_marker(&tui, RESTORE_SCREEN_MARKER, "restore the alternate screen");
+}
+
+#[test]
+fn growing_the_terminal_redraws_two_panes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut tui = spawn_tui(dir.path());
+    wait_until_drawn(&tui);
+    tui.master
+        .as_ref()
+        .expect("master")
+        .resize(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("resize pty");
+    // Only the two-pane Overview draws the summary column.
+    wait_for_marker(&tui, b"Pending approvals", "draw two panes after resize");
+    send_ctrl_c(&mut tui);
+    assert!(
+        wait_for_exit(&mut tui).is_some(),
+        "Ctrl+C after resize must quit"
+    );
+}
+
+/// Exit status for a signal-initiated exit (`ExitCode::TimeoutCancelled`).
+#[cfg(unix)]
+const CANCELLED_EXIT: u32 = 6;
+
+#[cfg(unix)]
+#[test]
+fn termination_signals_restore_the_terminal_first() {
+    for signal in ["TERM", "HUP", "INT"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tui = spawn_tui(dir.path());
+        wait_until_drawn(&tui);
+        let pid = tui.child.process_id().expect("child pid");
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill -{signal} failed");
+        let status = wait_for_exit(&mut tui).unwrap_or_else(|| {
+            panic!(
+                "SIG{signal} did not end the TUI; output:\n{}",
+                dump_output(&tui)
+            )
+        });
+        assert_eq!(
+            status.exit_code(),
+            CANCELLED_EXIT,
+            "SIG{signal} must be handled, not fatal: {status}"
+        );
+        wait_for_marker(
+            &tui,
+            RESTORE_SCREEN_MARKER,
+            "restore the screen on a signal",
+        );
+    }
 }
 
 #[test]

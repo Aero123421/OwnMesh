@@ -1,26 +1,14 @@
 //! Secret store trait and backend implementations.
 
 use crate::error::{IdentityError, IdentityResult};
+use crate::file_keystore::{
+    ensure_private_dir, resolve_fallback_passphrase, EncryptedFileKeystore,
+};
 use crate::secret::{SecretBytes, SecretPurpose};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-/// Apply owner-only permissions to secret material before it is committed.
-#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
-fn restrict_secret_file(file: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-    }
-    Ok(())
-}
 
 /// Abstract secret storage backend.
 pub trait SecretStore: Send + Sync {
@@ -145,128 +133,6 @@ impl SecretStore for OsKeychainStore {
 
     fn backend_name(&self) -> &'static str {
         "os-keychain"
-    }
-}
-
-/// Headless encrypted file keystore (ChaCha20-Poly1305 + Argon2id).
-///
-/// Unlock source is an explicit passphrase (env / prompt). Plaintext refresh-token
-/// files are intentionally not supported.
-pub struct EncryptedFileKeystore {
-    dir: PathBuf,
-    passphrase: SecretBytes,
-}
-
-impl EncryptedFileKeystore {
-    /// Open (or create) a keystore directory unlocked by `passphrase`.
-    #[must_use]
-    pub fn new(dir: impl Into<PathBuf>, passphrase: impl AsRef<[u8]>) -> Self {
-        Self {
-            dir: dir.into(),
-            passphrase: SecretBytes::new(passphrase.as_ref().to_vec()),
-        }
-    }
-
-    fn path_for(&self, purpose: SecretPurpose) -> PathBuf {
-        self.dir.join(format!("{}.oms", purpose.account()))
-    }
-
-    fn derive_key(&self, salt: &[u8; 16]) -> IdentityResult<[u8; 32]> {
-        use argon2::{Algorithm, Argon2, Params, Version};
-        let params = Params::new(19_456, 2, 1, Some(32))
-            .map_err(|err| IdentityError::Crypto(format!("argon2 params: {err}")))?;
-        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut key = [0_u8; 32];
-        argon
-            .hash_password_into(self.passphrase.expose(), salt, &mut key)
-            .map_err(|err| IdentityError::Crypto(format!("argon2 derive: {err}")))?;
-        Ok(key)
-    }
-}
-
-impl SecretStore for EncryptedFileKeystore {
-    fn store(&self, purpose: SecretPurpose, secret: &SecretBytes) -> IdentityResult<()> {
-        use chacha20poly1305::aead::{Aead, KeyInit};
-        use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-        use rand::RngCore;
-
-        std::fs::create_dir_all(&self.dir)?;
-
-        let mut salt = [0_u8; 16];
-        let mut nonce_bytes = [0_u8; 12];
-        rand::thread_rng().fill_bytes(&mut salt);
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-
-        let key = self.derive_key(&salt)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|err| IdentityError::Crypto(format!("chacha key: {err}")))?;
-        let nonce = Nonce::from(nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(&nonce, secret.expose())
-            .map_err(|err| IdentityError::Crypto(format!("encrypt: {err}")))?;
-
-        let mut file_bytes = Vec::with_capacity(4 + 16 + 12 + ciphertext.len());
-        file_bytes.extend_from_slice(b"OMK1");
-        file_bytes.extend_from_slice(&salt);
-        file_bytes.extend_from_slice(&nonce_bytes);
-        file_bytes.extend_from_slice(&ciphertext);
-
-        let path = self.path_for(purpose);
-        // The shared primitive applies permissions before writing, syncs the
-        // encrypted bytes, and atomically replaces without pre-deleting `path`.
-        ownmesh_persist::write_atomically_with(&path, &file_bytes, restrict_secret_file)?;
-        Ok(())
-    }
-
-    fn load(&self, purpose: SecretPurpose) -> IdentityResult<Option<SecretBytes>> {
-        use chacha20poly1305::aead::{Aead, KeyInit};
-        use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-
-        let path = self.path_for(purpose);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = std::fs::read(&path)?;
-        if raw.len() < 4 + 16 + 12 + 16 {
-            return Err(IdentityError::Keystore(format!(
-                "keystore file too short: {}",
-                path.display()
-            )));
-        }
-        if &raw[..4] != b"OMK1" {
-            return Err(IdentityError::Keystore(format!(
-                "unknown keystore magic in {}",
-                path.display()
-            )));
-        }
-        let salt: [u8; 16] = raw[4..20]
-            .try_into()
-            .map_err(|_| IdentityError::Keystore("salt slice".into()))?;
-        let nonce_bytes: [u8; 12] = raw[20..32]
-            .try_into()
-            .map_err(|_| IdentityError::Keystore("nonce slice".into()))?;
-        let ciphertext = &raw[32..];
-
-        let key = self.derive_key(&salt)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|err| IdentityError::Crypto(format!("chacha key: {err}")))?;
-        let nonce = Nonce::from(nonce_bytes);
-        let plain = cipher
-            .decrypt(&nonce, ciphertext)
-            .map_err(|_| IdentityError::Keystore("decrypt failed (bad passphrase?)".into()))?;
-        Ok(Some(SecretBytes::new(plain)))
-    }
-
-    fn delete(&self, purpose: SecretPurpose) -> IdentityResult<()> {
-        let path = self.path_for(purpose);
-        if path.exists() {
-            std::fs::remove_file(path)?;
-        }
-        Ok(())
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "encrypted-file"
     }
 }
 
@@ -401,6 +267,7 @@ const LEGACY_MIRROR_CLEANUP_PURPOSES: &[SecretPurpose] = &[
     SecretPurpose::DevicePrivateKey,
     SecretPurpose::HumanRefreshToken,
     SecretPurpose::DeviceEnrollmentProof,
+    SecretPurpose::DeviceCredential,
 ];
 
 impl PreferredSecretStore<OsKeychainStore, EncryptedFileKeystore> {
@@ -422,11 +289,11 @@ impl PreferredSecretStore<OsKeychainStore, EncryptedFileKeystore> {
         fallback_dir: impl AsRef<Path>,
     ) -> IdentityResult<Self> {
         let fallback_dir = fallback_dir.as_ref();
-        std::fs::create_dir_all(fallback_dir)?;
+        ensure_private_dir(fallback_dir)?;
         let passphrase = resolve_fallback_passphrase(fallback_dir)?;
         let mut store = Self::from_backends(
             OsKeychainStore::new(service),
-            EncryptedFileKeystore::new(fallback_dir, passphrase),
+            EncryptedFileKeystore::new(fallback_dir, passphrase.as_slice()),
         );
         store.diagnostic_path = Some(fallback_dir.join(CREDENTIAL_STORE_DIAGNOSTIC_FILE));
         store.fallback_dir = Some(fallback_dir.to_path_buf());
@@ -523,7 +390,7 @@ impl<P: SecretStore, F: SecretStore> PreferredSecretStore<P, F> {
             let kind = match self.primary.load(purpose) {
                 Ok(None) => ResidualFallbackKind::FallbackOnly,
                 Ok(Some(primary_secret)) => {
-                    if primary_secret.expose() == fallback_secret.expose() {
+                    if primary_secret.ct_eq(&fallback_secret) {
                         ResidualFallbackKind::ConfirmedMirrorPresent
                     } else {
                         ResidualFallbackKind::DivergentFromPrimary
@@ -551,6 +418,8 @@ impl<P: SecretStore, F: SecretStore> PreferredSecretStore<P, F> {
                 SecretPurpose::HumanRefreshToken,
                 SecretPurpose::DeviceEnrollmentProof,
                 SecretPurpose::DeviceCredential,
+                SecretPurpose::DevicePrivateKeyPending,
+                SecretPurpose::NotifyWebhookTargets,
             ]
             .into_iter()
             .filter(|purpose| dir.join(format!("{}.oms", purpose.account())).is_file())
@@ -659,7 +528,7 @@ impl<P: SecretStore, F: SecretStore> PreferredSecretStore<P, F> {
                 continue;
             };
 
-            if primary_secret.expose() != fallback_secret.expose() {
+            if !primary_secret.ct_eq(&fallback_secret) {
                 // Distinct material — not a legacy mirror of primary.
                 continue;
             }
@@ -677,6 +546,34 @@ impl<P: SecretStore, F: SecretStore> PreferredSecretStore<P, F> {
         }
         self.record_cleanup_success(removed_mirrors);
         Ok(())
+    }
+
+    /// After a successful primary write, delete the fallback entry for `purpose` once the
+    /// primary read-back confirms it holds `written`. Best effort: failures are logged and
+    /// remain visible through [`Self::residual_fallback_secrets`]; the write itself succeeded.
+    fn drop_superseded_fallback(&self, purpose: SecretPurpose, written: &SecretBytes) {
+        // Unreadable fallback entries are superseded too; only "absent" needs no work.
+        if matches!(self.fallback.load(purpose), Ok(None)) {
+            return;
+        }
+        let confirmed = matches!(
+            self.primary.load(purpose),
+            Ok(Some(stored)) if stored.ct_eq(written)
+        );
+        if !confirmed {
+            tracing::warn!(
+                purpose = purpose.account(),
+                "primary write not confirmed by read-back; superseded fallback secret retained"
+            );
+            return;
+        }
+        if let Err(error) = self.fallback.delete(purpose) {
+            tracing::warn!(
+                purpose = purpose.account(),
+                error = %error,
+                "failed to delete superseded fallback secret after primary write"
+            );
+        }
     }
 
     fn record_cleanup_success(&self, removed_mirrors: usize) {
@@ -740,7 +637,9 @@ impl<P: SecretStore, F: SecretStore> SecretStore for PreferredSecretStore<P, F> 
                 if let Ok(mut g) = self.prefer_primary.lock() {
                     *g = true;
                 }
-                // Primary success is authoritative — do not mirror into fallback.
+                // Primary success is authoritative — do not mirror into fallback, and drop
+                // any older fallback copy so a later primary outage cannot resurrect it.
+                self.drop_superseded_fallback(purpose, secret);
                 Ok(())
             }
             Err(primary_err) => {
@@ -803,44 +702,6 @@ impl<P: SecretStore, F: SecretStore> SecretStore for PreferredSecretStore<P, F> 
     }
 }
 
-fn resolve_fallback_passphrase(dir: &Path) -> IdentityResult<Vec<u8>> {
-    if let Ok(pass) = std::env::var("OWNMESH_KEYSTORE_PASSWORD") {
-        if !pass.is_empty() {
-            return Ok(pass.into_bytes());
-        }
-    }
-    resolve_file_fallback_passphrase(dir)
-}
-
-fn resolve_file_fallback_passphrase(dir: &Path) -> IdentityResult<Vec<u8>> {
-    let unlock_path = dir.join(".unlock");
-    match std::fs::read(&unlock_path) {
-        Ok(bytes) => return validate_unlock_data(bytes, &unlock_path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-
-    let mut candidate = vec![0_u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut candidate);
-    match ownmesh_persist::create_once_with(&unlock_path, &candidate, restrict_secret_file)? {
-        ownmesh_persist::CreateOnce::Created => Ok(candidate),
-        ownmesh_persist::CreateOnce::AlreadyExists => {
-            validate_unlock_data(std::fs::read(&unlock_path)?, &unlock_path)
-        }
-    }
-}
-
-fn validate_unlock_data(bytes: Vec<u8>, path: &Path) -> IdentityResult<Vec<u8>> {
-    if bytes.len() != 32 {
-        return Err(IdentityError::Invalid(format!(
-            "fallback unlock data at {} must be exactly 32 bytes (found {})",
-            path.display(),
-            bytes.len()
-        )));
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,7 +711,6 @@ mod tests {
     use crate::secret::SecretString;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
     use tempfile::tempdir;
 
     /// Test double: optional forced failures on store/load/delete; otherwise memory-backed.
@@ -1438,113 +1298,71 @@ mod tests {
     }
 
     #[test]
-    fn fallback_unlock_creation_is_create_once_under_concurrency() {
-        const THREADS: usize = 16;
-        let dir = tempdir().unwrap();
-        let root = Arc::new(dir.path().to_path_buf());
-        let barrier = Arc::new(Barrier::new(THREADS));
-
-        let workers: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let root = Arc::clone(&root);
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    resolve_file_fallback_passphrase(&root)
-                })
-            })
-            .collect();
-
-        let resolved: Vec<Vec<u8>> = workers
-            .into_iter()
-            .map(|worker| worker.join().unwrap().unwrap())
-            .collect();
-        assert!(resolved.iter().all(|bytes| bytes == &resolved[0]));
-        assert_eq!(resolved[0].len(), 32);
-        assert_eq!(std::fs::read(root.join(".unlock")).unwrap(), resolved[0]);
+    fn primary_write_deletes_superseded_fallback_copy() {
+        let store = PreferredSecretStore::from_backends(
+            MemorySecretStore::default(),
+            MemorySecretStore::default(),
+        );
+        for purpose in [
+            SecretPurpose::DevicePrivateKey,
+            SecretPurpose::DeviceCredential,
+        ] {
+            store
+                .fallback
+                .store(purpose, &SecretBytes::new(b"old-from-outage".to_vec()))
+                .unwrap();
+            store
+                .store(purpose, &SecretBytes::new(b"new-on-primary".to_vec()))
+                .unwrap();
+            assert!(store.fallback.load(purpose).unwrap().is_none());
+            assert_eq!(
+                store.load(purpose).unwrap().unwrap().expose(),
+                b"new-on-primary"
+            );
+        }
     }
 
     #[test]
-    fn malformed_existing_fallback_unlock_data_is_rejected_without_replacement() {
-        let dir = tempdir().unwrap();
-        let unlock = dir.path().join(".unlock");
-        let malformed = vec![7_u8; 31];
-        std::fs::write(&unlock, &malformed).unwrap();
-
-        let err = resolve_file_fallback_passphrase(dir.path())
-            .expect_err("malformed unlock data must not be accepted");
-        assert!(matches!(err, IdentityError::Invalid(_)));
-        assert_eq!(std::fs::read(unlock).unwrap(), malformed);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn encrypted_keystore_commits_owner_only_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempdir().unwrap();
-        let store = EncryptedFileKeystore::new(dir.path(), b"test-passphrase-for-ci");
+    fn primary_write_keeps_fallback_when_read_back_fails() {
+        let primary = ControllableStore::ok("primary");
+        let store = PreferredSecretStore::from_backends(primary, MemorySecretStore::default());
         let purpose = SecretPurpose::HumanRefreshToken;
         store
-            .store(purpose, &SecretBytes::new(b"secret".to_vec()))
+            .fallback
+            .store(purpose, &SecretBytes::new(b"old".to_vec()))
             .unwrap();
+        store.primary.fail_load.store(true, Ordering::SeqCst);
+        store
+            .store(purpose, &SecretBytes::new(b"new".to_vec()))
+            .unwrap();
+        assert_eq!(
+            store.fallback.load(purpose).unwrap().unwrap().expose(),
+            b"old"
+        );
+    }
 
-        let mode = std::fs::metadata(store.path_for(purpose))
+    #[test]
+    fn cleanup_removes_device_credential_mirror() {
+        let store = PreferredSecretStore::from_backends(
+            MemorySecretStore::default(),
+            MemorySecretStore::default(),
+        );
+        let secret = SecretBytes::new(b"cred-envelope".to_vec());
+        store
+            .primary
+            .store(SecretPurpose::DeviceCredential, &secret)
+            .unwrap();
+        store
+            .fallback
+            .store(SecretPurpose::DeviceCredential, &secret)
+            .unwrap();
+        store.cleanup_legacy_fallback_mirrors().unwrap();
+        assert_eq!(store.cleanup_report().removed_mirrors, 1);
+        assert!(store
+            .fallback
+            .load(SecretPurpose::DeviceCredential)
             .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn encrypted_keystore_failed_replace_preserves_old_secret() {
-        use std::fs::OpenOptions;
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let dir = tempdir().unwrap();
-        let store = EncryptedFileKeystore::new(dir.path(), b"test-passphrase-for-ci");
-        let purpose = SecretPurpose::HumanRefreshToken;
-        store
-            .store(purpose, &SecretBytes::new(b"stable-old-secret".to_vec()))
-            .unwrap();
-
-        let path = store.path_for(purpose);
-        let guard = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&path)
-            .expect("exclusive destination lock");
-        store
-            .store(purpose, &SecretBytes::new(b"new-secret".to_vec()))
-            .expect_err("atomic replacement must fail while destination is locked");
-        drop(guard);
-
-        let loaded = store.load(purpose).unwrap().expect("old secret remains");
-        assert_eq!(loaded.expose(), b"stable-old-secret");
-    }
-
-    #[test]
-    fn encrypted_keystore_roundtrip_device_and_refresh() {
-        let dir = tempdir().unwrap();
-        let store = EncryptedFileKeystore::new(dir.path(), b"test-passphrase-for-ci");
-        let key = load_or_create_device_key(&store).unwrap();
-        let fp = key.public_identity().fingerprint.clone();
-
-        store_human_refresh_token(&store, &SecretString::new("refresh-token-abc-xyz")).unwrap();
-
-        // Simulate process restart with a new store handle.
-        let store2 = EncryptedFileKeystore::new(dir.path(), b"test-passphrase-for-ci");
-        let key2 = load_or_create_device_key(&store2).unwrap();
-        assert_eq!(key2.public_identity().fingerprint, fp);
-        let token = load_human_refresh_token(&store2).unwrap().unwrap();
-        assert_eq!(token.expose(), "refresh-token-abc-xyz");
-
-        // Secrets must not appear in debug of store path listings.
-        let listing = format!("{:?}", std::fs::read_dir(dir.path()).unwrap());
-        assert!(!listing.contains("refresh-token-abc-xyz"));
+            .is_none());
     }
 
     #[test]

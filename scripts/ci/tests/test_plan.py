@@ -213,6 +213,10 @@ class DiffRangeTests(unittest.TestCase):
         self.assertEqual(
             plan.diff_range("base", "head", "pull_request"), "base...head")
 
+    def test_merge_group_uses_two_dot_strict_range(self):
+        self.assertEqual(
+            plan.diff_range("base", "head", "merge_group"), "base..head")
+
     def test_changed_files_push_passes_two_dot_to_git(self):
         seen: list[list[str]] = []
         orig = plan.sh

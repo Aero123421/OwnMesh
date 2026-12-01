@@ -5,6 +5,9 @@
 //! artifact lives at a fixed root-controlled path and is hash-bound by the
 //! install record.
 
+mod launchd;
+
+use self::launchd::{service_loaded, start_service, stop_service, wait_ready, wait_stopped};
 use crate::install::{BrokerInstallConfig, InstallRecord, InstallStatus, INSTALL_FILE};
 use crate::serve::{
     BrokerServeConfig, UnixSocketSecurity, CAPABILITY_SIGNING_FILE, CAPABILITY_VERIFY_FILE,
@@ -16,7 +19,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 const LABEL: &str = "dev.ownmesh.privileged-broker";
 const APP_DIR: &str = "/Library/Application Support/OwnMesh";
@@ -162,7 +164,7 @@ pub(crate) fn install_macos_broker(
         Ok(record) => Ok(record),
         Err(error) => {
             let rollback = stop_service()
-                .and_then(|()| wait_stopped())
+                .and_then(|()| wait_stopped(config.daemon_uid, config.daemon_gid))
                 .and_then(|()| {
                     require_only_directory_entries(
                         Path::new(STATE),
@@ -195,7 +197,7 @@ pub(crate) fn uninstall_macos_broker() -> Result<(), String> {
     let record = read_record(&record_path)?;
     validate_record(&record)?;
     stop_service()?;
-    wait_stopped()?;
+    wait_stopped(record.daemon_uid, record.daemon_gid)?;
     validate_runtime_tree(&record)?;
     for (path, hash, mode) in [
         (PLIST, record.unit_sha256.as_str(), 0o644),
@@ -256,7 +258,7 @@ pub(crate) fn broker_status_macos() -> Result<InstallStatus, String> {
     let installed = service_loaded() && socket_ok;
     Ok(InstallStatus {
         installed,
-        network: "disabled",
+        network: "unenforced",
         endpoint: Some(record.endpoint),
         endpoint_kind: record.endpoint_kind,
         secret_present: regular_owned_mode(
@@ -347,70 +349,6 @@ fn launchd_plist() -> Vec<u8> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>{LABEL}</string>\n  <key>ProgramArguments</key>\n  <array><string>{BROKER}</string><string>run</string><string>--config</string><string>{CONFIG}</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>ProcessType</key><string>Background</string>\n  <key>Umask</key><integer>63</integer>\n</dict>\n</plist>\n"
     )
     .into_bytes()
-}
-
-fn start_service() -> Result<(), String> {
-    if !service_loaded() {
-        launchctl(&["bootstrap", "system", PLIST])?;
-    }
-    launchctl(&["kickstart", "-k", &format!("system/{LABEL}")])
-}
-
-fn stop_service() -> Result<(), String> {
-    if service_loaded() {
-        launchctl(&["bootout", &format!("system/{LABEL}")])?;
-    }
-    Ok(())
-}
-
-fn service_loaded() -> bool {
-    Command::new("/bin/launchctl")
-        .args(["print", &format!("system/{LABEL}")])
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
-fn launchctl(args: &[&str]) -> Result<(), String> {
-    let output = Command::new("/bin/launchctl")
-        .args(args)
-        .output()
-        .map_err(|error| format!("execute launchctl: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "launchctl {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
-fn wait_ready(record: &InstallRecord) -> Result<(), String> {
-    for _ in 0..50 {
-        if service_loaded()
-            && endpoint_socket_valid(
-                Path::new(SOCKET),
-                record.daemon_uid,
-                record.daemon_gid,
-                0o600,
-            )
-        {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Err("macOS broker did not become ready with a custody-valid Unix socket".into())
-}
-
-fn wait_stopped() -> Result<(), String> {
-    for _ in 0..50 {
-        if !service_loaded() && !Path::new(SOCKET).exists() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Err("macOS broker remained active after launchd bootout".into())
 }
 
 fn validate_record(record: &InstallRecord) -> Result<(), String> {
@@ -673,7 +611,7 @@ fn set_root_mode(path: &Path, mode: u32) -> Result<(), String> {
     ensure_no_acl(path)
 }
 
-fn ensure_no_acl(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_no_acl(path: &Path) -> Result<(), String> {
     let output = Command::new("/bin/ls")
         .arg("-lde")
         .arg(path)
@@ -827,7 +765,7 @@ fn rollback_created(paths: &[PathBuf]) -> Result<(), String> {
 fn absent_status(note: &str) -> InstallStatus {
     InstallStatus {
         installed: false,
-        network: "disabled",
+        network: "unenforced",
         endpoint: None,
         endpoint_kind: String::new(),
         secret_present: false,

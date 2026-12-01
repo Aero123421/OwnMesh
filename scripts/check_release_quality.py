@@ -90,6 +90,49 @@ def find_mutable_action_pins(workflow_text: str) -> list[str]:
     return mutable
 
 
+def minisign_key_line(pub_text: str) -> str:
+    """Return the exact line-2 public key of a minisign .pub file ("" if malformed)."""
+    lines = pub_text.splitlines()
+    if len(lines) < 2 or not lines[0].startswith("untrusted comment:"):
+        return ""
+    key = lines[1].strip()
+    return key if re.fullmatch(r"RW[A-Za-z0-9+/]{54}", key) else ""
+
+
+def check_embedded_minisign_key() -> None:
+    """Installers and self-update must embed exactly the tracked trust root."""
+    pub_path = ROOT / "docs/release-keys/minisign.pub"
+    if not pub_path.is_file():
+        return
+    key = minisign_key_line(pub_path.read_text(encoding="utf-8"))
+    require(key != "", "docs/release-keys/minisign.pub line 2 must be a minisign public key")
+    if not key:
+        return
+    sh_text = read("installers/ownmesh-installer.sh")
+    ps_text = read("installers/ownmesh-installer.ps1")
+    sh_pins = re.findall(r'(?m)^PINNED_MINISIGN_PUB_KEY="([^"]*)"$', sh_text)
+    ps_pins = re.findall(r'(?m)^\s*\$PinnedMinisignPubKey = "([^"]*)"$', ps_text)
+    require(sh_pins == [key], "Unix installer PINNED_MINISIGN_PUB_KEY must equal docs/release-keys/minisign.pub")
+    require(ps_pins == [key], "Windows installer $PinnedMinisignPubKey must equal docs/release-keys/minisign.pub")
+    key_id = pub_path.read_text(encoding="utf-8").splitlines()[0].rsplit(" ", 1)[-1]
+    require_text(sh_text, f"minisign public key {key_id}", "Unix installer pinned key comment")
+    require_text(ps_text, f"minisign public key {key_id}", "Windows installer pinned key comment")
+    # Self-update embeds the tracked file itself, so it cannot drift.
+    require_text(
+        read("crates/ownmesh-update/src/trust.rs"),
+        'include_str!("../../../docs/release-keys/minisign.pub")',
+        "self-update embedded minisign trust root",
+    )
+    # The embedded pin is the only default trust root (#334): never a key from
+    # the asset directory, beside the script, or the repository checkout.
+    for label, text, forbidden in (
+        ("Unix", sh_text, ('$ASSET_DIR/minisign.pub', '$(dirname "$0")', "grep -Fq \"$PINNED_MINISIGN_PUB_KEY\"")),
+        ("Windows", ps_text, ('Join-Path $AssetDir "minisign.pub"', "$PSScriptRoot", '-notlike "*$PinnedMinisignPubKey*"')),
+    ):
+        for needle in forbidden:
+            require(needle not in text, f"{label} installer must not trust {needle!r} (pinned key bypass)")
+
+
 def main() -> int:
     ERRORS.clear()
 
@@ -315,10 +358,9 @@ def main() -> int:
     require_text(tiers_doc, "heavy_deferred", "tiers doc heavy-deferred proof")
     require_text(tiers_doc, "coderabbit-call", "tiers doc CodeRabbit automation")
     require_text(tiers_doc, "coderabbit-gate", "tiers doc CodeRabbit gate")
-    require_text(read("CONTRIBUTING.md"), "CodeRabbitレビューはCIが自動", "CONTRIBUTING automated CodeRabbit")
+    require_text(read("CONTRIBUTING.md"), "CodeRabbit reviews are requested automatically by CI", "CONTRIBUTING automated CodeRabbit")
     require_text(read(".github/pull_request_template.md"), "CodeRabbit", "PR template CodeRabbit automation")
     # Installer gates: Windows installer only on installer/release changes; Unix once via release-policy suite.
-    require_text(rust_job if (rust_job := job_block(ci, "rust")) == "" else rust_job, "", "placeholder") if False else None
     require_text(win_job, "python scripts/tests/test_installers.py", "Windows installer gate")
     require_text(rel_policy_job, "scripts/ci/run.py release-policy", "release-policy via canonical runner")
     # Release-policy runs each checker once (no glob rediscovery); commands live in suites.toml.
@@ -395,7 +437,6 @@ def main() -> int:
     require_text(sbom_job, "--fail-on-error --validate", "SBOM fail-fast validation")
 
     # Shared installer/pinning gates (unchanged trust).
-    rust_job_old = job_block(ci, "rust")
     # Old `rust` matrix job is gone in tiered CI; installer pins now live in
     # platform-windows + release-policy. Assert pins where they now live.
     require_text(
@@ -510,6 +551,7 @@ def main() -> int:
     require("RELEASE_NOTES_v1.0.1.md" not in release, "release body must not be fixed to v1.0.1")
     require_text(release, "RELEASE_NOTES_${GITHUB_REF_NAME}.md", "Release notes lookup")
     require((ROOT / "docs/release-keys/minisign.pub").is_file(), "minisign trust root must be tracked")
+    check_embedded_minisign_key()
     require((ROOT / "installers/ownmesh-installer.sh").is_file(), "unix installer must exist")
     require((ROOT / "installers/ownmesh-installer.ps1").is_file(), "windows installer must exist")
     require((ROOT / "packaging/homebrew/ownmesh.rb.template").is_file(), "homebrew template must exist")

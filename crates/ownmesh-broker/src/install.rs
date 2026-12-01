@@ -170,36 +170,11 @@ pub fn install_broker(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = base;
-        let invoking_user = std::env::var("SUDO_UID")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|uid| *uid != 0)
-            .ok_or_else(|| {
-                "macOS install requires an explicit non-root daemon identity; invoke through `sudo ownmesh privileged install`"
-                    .to_string()
-            })?;
-        let invoking_group = std::env::var("SUDO_GID")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|gid| *gid != 0)
-            .ok_or_else(|| "macOS install requires SUDO_GID for the invoking user".to_string())?;
-        let broker = std::env::current_exe()
-            .map_err(|error| format!("resolve broker executable: {error}"))?;
-        let daemon = broker.with_file_name("ownmeshd");
-        let config = BrokerInstallConfig {
-            endpoint: endpoint_override,
-            trusted_executable: daemon,
-            daemon_uid: invoking_user,
-            daemon_gid: invoking_group,
-            socket_security: UnixSocketSecurity {
-                owner_uid: invoking_user,
-                group_gid: invoking_group,
-                mode: 0o600,
-            },
-            allowed_uids: vec![invoking_user],
-        };
-        return crate::macos_lifecycle::install_macos_broker(&broker, &config);
+        let _ = (base, endpoint_override);
+        return Err(
+            "macOS broker install requires an explicit non-root daemon UID and GID (fail-closed)"
+                .into(),
+        );
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -334,6 +309,8 @@ fn install_linux(
         };
         let config_bytes = serde_json::to_vec_pretty(&run)
             .map_err(|e| format!("serialize service config: {e}"))?;
+        // The daemon loader currently requires mode 0600. Its read path and
+        // this installer must change together to support an unprivileged read.
         write_new_root_file(Path::new(LINUX_CONFIG), &config_bytes, 0o600)?;
         created.push(PathBuf::from(LINUX_CONFIG));
         let unit_bytes = systemd_unit();
@@ -499,7 +476,7 @@ pub fn broker_status(base: &Path) -> Result<InstallStatus, String> {
         let installed = active && socket_ok;
         Ok(InstallStatus {
             installed,
-            network: "disabled",
+            network: if installed { "disabled" } else { "unenforced" },
             endpoint: Some(rec.endpoint),
             endpoint_kind: rec.endpoint_kind,
             secret_present: regular_file_owned_mode(
@@ -544,7 +521,7 @@ pub fn broker_status(base: &Path) -> Result<InstallStatus, String> {
 fn absent_status(note: &str) -> InstallStatus {
     InstallStatus {
         installed: false,
-        network: "disabled",
+        network: "unenforced",
         endpoint: None,
         endpoint_kind: String::new(),
         secret_present: false,
@@ -603,7 +580,7 @@ pub fn load_linux_run_config(_path: &Path) -> Result<crate::serve::BrokerServeCo
 
 #[cfg(target_os = "linux")]
 fn systemd_unit() -> Vec<u8> {
-    format!("[Unit]\nDescription=OwnMesh networkless privileged broker\nAfter=local-fs.target\n\n[Service]\nType=simple\nUser=root\nGroup=root\nExecStart={LINUX_BROKER} run --config {LINUX_CONFIG}\nRestart=on-failure\nRestartSec=1\nUMask=0077\nNoNewPrivileges=yes\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nLockPersonality=yes\nReadWritePaths={LINUX_STATE} {LINUX_RUNTIME}\n\n[Install]\nWantedBy=multi-user.target\n").into_bytes()
+    format!("[Unit]\nDescription=OwnMesh networkless privileged broker\nAfter=local-fs.target\nStartLimitIntervalSec=30\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=root\nGroup=root\nExecStart={LINUX_BROKER} run --config {LINUX_CONFIG}\nRestart=on-failure\nRestartSec=1\nUMask=0077\nNoNewPrivileges=yes\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nLockPersonality=yes\nSystemCallFilter=@system-service\nSystemCallArchitectures=native\nMemoryDenyWriteExecute=yes\nPrivateDevices=yes\nProtectClock=yes\nProtectKernelLogs=yes\nProtectHostname=yes\nReadWritePaths={LINUX_STATE} {LINUX_RUNTIME}\n\n[Install]\nWantedBy=multi-user.target\n").into_bytes()
 }
 
 #[cfg(target_os = "linux")]
@@ -616,7 +593,7 @@ fn require_root() -> Result<(), String> {
 }
 #[cfg(target_os = "linux")]
 fn systemctl(args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new("systemctl")
+    let out = std::process::Command::new("/usr/bin/systemctl")
         .args(args)
         .output()
         .map_err(|e| format!("execute systemctl: {e}"))?;
@@ -632,7 +609,7 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 }
 #[cfg(target_os = "linux")]
 fn systemctl_status(command: &str, unit: &str) -> Result<bool, String> {
-    let status = std::process::Command::new("systemctl")
+    let status = std::process::Command::new("/usr/bin/systemctl")
         .args([command, "--quiet", unit])
         .status()
         .map_err(|e| format!("execute systemctl {command}: {e}"))?;
@@ -664,7 +641,7 @@ fn wait_active(record: &InstallRecord) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn active_pid_matches(expected: &Path) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
-    let output = std::process::Command::new("systemctl")
+    let output = std::process::Command::new("/usr/bin/systemctl")
         .args([
             "show",
             "--property=MainPID",
@@ -941,6 +918,17 @@ mod tests {
             let unit = String::from_utf8(systemd_unit()).unwrap();
             assert!(unit.contains("PrivateNetwork=yes"));
             assert!(unit.contains("RestrictAddressFamilies=AF_UNIX"));
+            for directive in [
+                "SystemCallFilter=@system-service",
+                "MemoryDenyWriteExecute=yes",
+                "PrivateDevices=yes",
+                "ProtectClock=yes",
+                "ProtectKernelLogs=yes",
+                "ProtectHostname=yes",
+                "StartLimitBurst=5",
+            ] {
+                assert!(unit.contains(directive), "missing {directive}");
+            }
             assert!(unit.contains("ExecStart=/usr/lib/ownmesh/ownmesh-broker run --config /etc/ownmesh/ownmesh-broker.json"));
             assert!(!unit.contains("sh -c"));
         }

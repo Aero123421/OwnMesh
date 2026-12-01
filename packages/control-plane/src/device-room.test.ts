@@ -146,7 +146,7 @@ test("DeviceRoom routes operation.request agent <-> client over harness WS", asy
       client,
       "operation.request",
       deviceId,
-      { op: "ownmesh_fs_list", path: "/workspace" },
+      { op: "ownmesh_fs_list", path: "/workspace", workspace_id: "ws_default" },
       corr,
     ),
   );
@@ -376,7 +376,7 @@ test("operation.request clears pending when no ready agent", async () => {
       client,
       "operation.request",
       deviceId,
-      { op: "ownmesh_fs_list", path: "/" },
+      { op: "ownmesh_fs_list", path: "/", workspace_id: "ws_default" },
       corr,
     ),
   );

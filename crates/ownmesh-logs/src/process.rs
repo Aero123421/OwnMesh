@@ -1,7 +1,7 @@
 //! Process log provider.
 //!
 //! Reads a process-captured stdout/stderr log file (written by session host /
-//! exec spool). Shares the same line-offset cursor contract as other providers.
+//! exec spool). Shares the file provider's byte-offset cursor contract.
 //! Optional `pid` is metadata only — never used to kill or signal.
 
 use crate::file::FileLogProvider;
@@ -38,7 +38,7 @@ impl ProcessLogProvider {
 
     #[must_use]
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
+        self.label = Some(crate::sanitize_log_text(&label.into()));
         self
     }
 

@@ -24,29 +24,6 @@ export function json(data: unknown, init: JsonInit = {}): Response {
   return new Response(JSON.stringify(data, null, 0), { ...rest, headers });
 }
 
-/** HTML helper with optional no-store (consent / device verification pages). */
-export function html(body: string, init: JsonInit = {}): Response {
-  const { noStore, headers: initHeaders, ...rest } = init;
-  const headers = new Headers(initHeaders);
-  if (!headers.has("content-type")) {
-    headers.set("content-type", "text/html; charset=utf-8");
-  }
-  if (!headers.has("content-security-policy")) {
-    headers.set(
-      "content-security-policy",
-      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    );
-  }
-  // `no-referrer` serializes Origin as `null` for ordinary form POSTs. That
-  // breaks strict same-origin verification. `same-origin` keeps local form
-  // provenance while still suppressing Referer on the OAuth redirect away.
-  headers.set("referrer-policy", "same-origin");
-  headers.set("x-content-type-options", "nosniff");
-  headers.set("x-frame-options", "DENY");
-  if (noStore) applyNoStore(headers);
-  return new Response(body, { ...rest, headers });
-}
-
 export function nowIso(ms: number = Date.now()): string {
   return new Date(ms).toISOString();
 }
@@ -158,12 +135,12 @@ export async function readRequestTextLimited(
   return new TextDecoder().decode(bytes);
 }
 
-export async function readRequestJsonLimited<
-  T = unknown,
->(req: Request, maxBytes: number = MAX_REQUEST_BODY_BYTES): Promise<T> {
-  const text = await readRequestTextLimited(req, maxBytes);
-  if (!text) return {} as T;
-  return JSON.parse(text) as T;
+/** #339: valid JSON that is not an object (null, array, scalar) is a 400, never a 500. */
+export class JsonShapeError extends SyntaxError { readonly status = 400; }
+export async function readRequestJsonLimited<T = unknown>(req: Request, maxBytes: number = MAX_REQUEST_BODY_BYTES): Promise<T> {
+  const value: unknown = JSON.parse((await readRequestTextLimited(req, maxBytes)) || "{}");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new JsonShapeError("JSON body must be an object");
+  return value as T;
 }
 
 export class UnsupportedMediaTypeError extends Error {
@@ -360,7 +337,7 @@ export function generateUserCode(
 // ---------------------------------------------------------------------------
 
 /** Internal ops that the edge Worker may invoke on a DeviceRoom. */
-export type InternalContextOp = "ws" | "operation" | "live_operation" | "op_store";
+export type InternalContextOp = "ws" | "operation" | "live_operation" | "op_store" | "wait" | "contain" | "lockdown";
 
 /**
  * Claims bound into `x-ownmesh-internal-context`.

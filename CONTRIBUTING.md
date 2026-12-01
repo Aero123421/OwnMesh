@@ -153,7 +153,7 @@ commits. The rule applies from here forward.
 3. Ensure the quality gates above pass locally.
 4. Describe **what** and **why**; link specifications or ADRs when relevant.
 5. Call out security / privilege / protocol impact explicitly.
-6. CodeRabbitレビューはCIが自動で依頼する（PR open/更新時は `@coderabbitai review`、`review-ready` ラベル時は `full review`）。手動の `@coderabbitai review` はCIが未発火だった場合のフォールバックのみ。
+6. CodeRabbit reviews are requested automatically by CI (`@coderabbitai review` on PR open/update, and `full review` when the `review-ready` label is applied). Only post `@coderabbitai review` manually as a fallback if CI did not trigger.
 
 ## Test taxonomy and placement (Issue #230)
 

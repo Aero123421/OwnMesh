@@ -1,39 +1,86 @@
 # ownmesh-tui
 
-OwnMesh terminal UI (Ratatui + Crossterm) with full §13 screens, setup wizard, Ctrl+K palette, and en-US / ja-JP / zh-Hans / ru-RU i18n.
+OwnMesh terminal UI (Ratatui + Crossterm) in an Elm-style architecture:
+pure state, a pure reducer, and an async runtime. Ships en-US / ja-JP /
+zh-Hans / ru-RU.
 
 ```bash
 ownmesh-tui                 # interactive UI
-ownmesh-tui --status        # one-shot daemon status over IPC
-ownmesh-tui --wizard        # open setup wizard
-ownmesh-tui --lang ja-JP    # force language
+ownmesh-tui --status        # one-shot daemon status over IPC (alias: --once)
+ownmesh-tui --wizard        # open the setup wizard
+ownmesh-tui --lang ja-JP    # force language (else OWNMESH_LANG, else config.lang)
 ownmesh-tui --check-i18n    # translation completeness (CI)
 ```
 
-## Screens
+## Architecture
 
-Dashboard · Devices · Workspaces · Sessions · Approvals · Transfers · Activity · Diagnostics · Settings
+```text
+input thread / timers / signals / worker results ──Action──▶ reducer::reduce
+                                                              │        │
+                                            Effect (I/O) ◀────┘        ▼
+                                            worker::*            ui::draw(&AppState)
+```
+
+- `state/`: `AppState` split by view, `AsyncSlot<T>` (drops stale responses by
+  `latest_req_id`, keeps the last snapshot on error), `SelectableList<T>`,
+  and one exclusive `Option<Overlay>`.
+- `reducer/`: `reduce(&mut AppState, Action) -> Vec<Effect>`. No I/O, no
+  clock, no environment.
+- `worker/`: IPC, config/policy files, control-plane HTTP, `ownmesh doctor`,
+  and the jobs that borrow the terminal (setup, re-authentication, approvals).
+- `runtime.rs`: one `tokio::select!` loop. It draws only when something
+  changed and ticks only while a spinner or toast is visible. SIGINT,
+  SIGTERM, and SIGHUP restore raw mode and the alternate screen before exit.
+- `ui/`, `widgets/`: rendering. Remote text arrives as `SafeText` only.
+
+## Views
+
+`1` Overview · `2` Approvals · `3` Devices · `4` Workspaces · `5` Sessions ·
+`6` Transfers. `[` and `]` cycle through the remaining views: Activity,
+Diagnostics, Settings, Passkeys.
+
+From 108 columns, list views show master (42 %) and detail (58 %) side by
+side. Between 80 and 107 columns there is one pane: `Enter` opens the
+detail, `Esc` goes back.
 
 ## Keys
 
 | Key | Action |
 |-----|--------|
-| `q` | Quit |
-| `Ctrl+K` | Command palette |
-| `F1` / `?` | Help |
-| `Tab` / `←` `→` | Cycle screens |
-| `1`–`0` | Jump to screen |
+| `q` / `Ctrl+C` | Quit (`Ctrl+C` works in every view and overlay) |
+| `Ctrl+K`, `:` | Command palette |
+| `?` / `F1` | Keys |
+| `1`–`6`, `[` `]` | Switch views |
+| `↑↓` / `j k`, `Enter` / `l`, `Esc` / `h` | Move, open detail, back |
+| `r` | Refresh the current view |
+| `a` / `d` | Approve / deny (confirmation, then a browser passkey check) |
 | `w` | Setup wizard |
-| Approvals: `a` / `d` / `r` | Approve / Deny / Refresh |
-| Settings: `l` / `p` / Enter | Language / Preset / Save |
+| Settings: `←→` / `Enter`, `s` | Change value, save |
 
-## Transfers (facts only)
+## Honest state
 
-The Transfers screen mirrors `ownmesh-transfer` as shipped:
+- IPC uses `OWNMESH_CLIENT_CREDENTIAL` or the daemon's
+  `management-client.credential`, like the CLI.
+- An unreachable Agent shows "unknown", never an empty list or zero pending.
+- Devices are fetched only on `r`. A rotated refresh token is saved before
+  it is used. If saving fails, the UI says so.
+- Diagnostics run `ownmesh doctor --offline --json` on request.
+- Activity and Passkeys have no local data source, and say so.
+- Settings change only the language and preset. `policy.rules` and
+  `delegate_remote_mcp` are kept. Full Access with custom rules is refused.
+- The wizard reports success only when setup completed and the Agent answers.
 
-- Local plan + hash-verified local copy (`LocalLoopback`)
-- Cloud relay **default OFF**, fail-closed when no direct path
-- Does **not** advertise LAN discovery / direct encrypted P2P (deferred; W-§12)
+## Display
+
+| Variable | Effect |
+|----------|--------|
+| `NO_COLOR` (non-empty) | Attributes only, no colors |
+| `OWNMESH_COLOR` | `truecolor`, `256`, `16`, `none`, or `high` (high contrast) |
+| `OWNMESH_ASCII=1` | ASCII borders and glyphs |
+| `OWNMESH_REDUCED_MOTION=1` | No spinner animation |
+
+While the UI is open, logs go to `$OWNMESH_RUNTIME_DIR/tui.log` (mode 0600),
+never to the terminal.
 
 ## Tests
 
@@ -41,6 +88,9 @@ The Transfers screen mirrors `ownmesh-transfer` as shipped:
 cargo test -p ownmesh-tui
 ```
 
-Covers CJK width / Russian overflow snapshots at 80×24, wizard preset persistence (Recommended / Workspace Only / Full User / Full Access), and i18n completeness.
-
-Panic and normal exit always restore the terminal (raw mode / alternate screen).
+- Reducer transitions, including stale drops, error fallback, and `Esc` cancel.
+- `TestBackend` renders at 80×24 and 120×40 in all four locales, plus ASCII
+  and `NO_COLOR`.
+- Injection tests: ANSI, OSC 8/52, C1, bidi, zero-width, and TAG payloads
+  never reach a cell.
+- PTY smoke tests: `Ctrl+C`, signals, resize, and the non-TTY refusal.

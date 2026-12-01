@@ -116,6 +116,51 @@ pub fn emit_fallback_envelope(cli: &Cli, exit: ExitCode) {
     );
 }
 
+/// Report a command-line parse error and return the process exit status.
+///
+/// Strict value enums reject bad input inside clap, before dispatch. Under
+/// `--json` (before any `--`), the error still produces the canonical
+/// envelope on stdout; clap's full rendering goes to stderr. Help and version
+/// requests print normally.
+pub fn report_parse_error(err: &clap::Error) -> i32 {
+    use clap::error::ErrorKind;
+    let json = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json");
+    if !json
+        || matches!(
+            err.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        let _ = err.print();
+        return err.exit_code();
+    }
+    let rendered = err.render().to_string();
+    eprintln!("{}", rendered.trim_end());
+    let message = rendered
+        .lines()
+        .next()
+        .unwrap_or("invalid arguments")
+        .trim_start_matches("error: ");
+    ENVELOPE_EMITTED.store(true, Ordering::SeqCst);
+    println!(
+        "{}",
+        json!({
+            "schema_version": ERROR_SCHEMA_VERSION,
+            "ok": false,
+            "error": {
+                "code": "OWNMESH_E_INVALID_ARGUMENT",
+                "message": message,
+                "hint": "run with --help for usage",
+            },
+            "exit_code": ExitCode::UsageConfig.code(),
+        })
+    );
+    ExitCode::UsageConfig.code()
+}
+
 /// Record that a command emitted its own conforming envelope.
 ///
 /// Used by the few surfaces that build a richer payload inline (for example a

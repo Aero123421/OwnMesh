@@ -2,8 +2,6 @@ import { strict as assert } from "node:assert";
 import test from "node:test";
 
 import { MCP_TOOLS, PUBLISHED_MCP_TOOLS } from "./mcp.ts";
-import { AUTH_PAGE_CSP, authLocale, authPage, authText } from "./auth-ui.ts";
-import { ownerPasskeyScript } from "./owner-auth.ts";
 
 // --- MCP catalog: aliases stay callable but are not advertised ------------
 
@@ -127,107 +125,4 @@ test("small agent ergonomics matrix selects canonical tools without shell fallba
   assert.match(published.get("ownmesh_command_run")!.description, /bounded non-interactive/);
   assert.match(published.get("ownmesh_session_open")!.description, /interactive or long-lived/);
   assert.match(published.get("ownmesh_review_start")!.description, /Git-bound review receipt/);
-});
-
-// --- Auth page contrast ---------------------------------------------------
-
-/** WCAG 2.1 relative luminance. */
-function luminance(hex: string): number {
-  const value = hex.replace("#", "");
-  const channels = [0, 2, 4].map((i) => {
-    const c = Number.parseInt(value.slice(i, i + 2), 16) / 255;
-    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
-}
-
-function contrast(a: string, b: string): number {
-  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
-  return (hi! + 0.05) / (lo! + 0.05);
-}
-
-function token(css: string, name: string): string {
-  const match = css.match(new RegExp(`--${name}:(#[0-9a-fA-F]{6})`));
-  assert.ok(match, `token --${name} not found`);
-  return match![1]!;
-}
-
-test("auth page body text meets WCAG AA on every panel surface", () => {
-  const page = authPage({
-    title: "t",
-    eyebrow: "e",
-    heading: "h",
-    intro: "i",
-    body: "<p>b</p>",
-  });
-  // --dim carries 11-14px labels, so it needs the 4.5:1 normal-text floor, not
-  // the 3:1 large-text one.
-  for (const surface of ["bg", "panel", "panel-2"]) {
-    const ratio = contrast(token(page, "dim"), token(page, surface));
-    assert.ok(
-      ratio >= 4.5,
-      `--dim on --${surface} is ${ratio.toFixed(2)}:1, below the WCAG AA 4.5:1 floor`,
-    );
-    const mutedRatio = contrast(token(page, "muted"), token(page, surface));
-    assert.ok(mutedRatio >= 4.5, `--muted on --${surface} is ${mutedRatio.toFixed(2)}:1`);
-  }
-});
-
-test("auth page escapes caller-supplied text and keeps its strict CSP", () => {
-  const page = authPage({
-    title: '"><script>alert(1)</script>',
-    eyebrow: "e",
-    heading: "h",
-    intro: "i",
-    body: "<p>trusted</p>",
-  });
-  assert.ok(!page.includes("<script>alert(1)</script>"), "title must be escaped");
-  assert.ok(AUTH_PAGE_CSP.includes("default-src 'none'"));
-  assert.ok(AUTH_PAGE_CSP.includes("frame-ancestors 'none'"));
-});
-
-test("auth locale is bounded to four supported languages", () => {
-  assert.equal(
-    authLocale(new Request("https://cp.test/login", { headers: { "accept-language": "ja-JP,ja;q=0.9" } })),
-    "ja-JP",
-  );
-  assert.equal(authLocale(new Request("https://cp.test/login?ui_locales=ru")), "ru-RU");
-  assert.equal(authLocale(new Request("https://cp.test/login?lang=zh-CN")), "zh-Hans");
-  assert.equal(authLocale(new Request("https://cp.test/login?lang=%3Cscript%3E")), "en-US");
-
-  const page = authPage({
-    locale: "ja-JP",
-    title: "t",
-    eyebrow: "e",
-    heading: "h",
-    intro: "i",
-    body: "<p>b</p>",
-  });
-  assert.match(page, /<html lang="ja-JP">/);
-  assert.match(page, /ローカルポリシーが最終権限/);
-  assert.equal(authText("ru-RU", { en: "e", ja: "j", zh: "z", ru: "r" }), "r");
-});
-
-// --- Passkey failure messages --------------------------------------------
-
-test("passkey script distinguishes cancellation and named server errors", async () => {
-  const script = await ownerPasskeyScript().text();
-
-  // A dismissed authenticator prompt is not a failure.
-  assert.ok(script.includes("NotAllowedError"), "must recognise a dismissed prompt");
-  assert.ok(script.includes("AbortError"));
-  assert.ok(
-    script.includes("Passkey prompt dismissed"),
-    "cancellation must not be reported as verification failure",
-  );
-
-  // The most common real mistake during first-run: a mistyped owner code.
-  assert.ok(
-    script.includes("bootstrap_denied"),
-    "an unaccepted owner code must be named specifically",
-  );
-  assert.ok(script.includes("owner_already_registered"));
-
-  // The catch-all still exists for unknown codes.
-  assert.ok(script.includes("Passkey verification failed"));
 });

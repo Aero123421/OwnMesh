@@ -1,0 +1,24 @@
+# Local git hooks managed by lefthook (Issues #382 / #383).
+# Install with: lefthook install (or `just bootstrap`).
+
+pre-commit:
+  parallel: true
+  commands:
+    rustfmt:
+      glob: "*.rs"
+      run: cargo fmt --all --check
+    gitleaks:
+      run: gitleaks protect --staged --no-banner --redact
+    anti-slop:
+      glob: "*.{rs,ts}"
+      run: python3 scripts/ci/anti_slop.py
+
+pre-push:
+  parallel: true
+  commands:
+    clippy:
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    tsc:
+      run: pnpm -r typecheck
+    anti-slop:
+      run: python3 scripts/ci/anti_slop.py

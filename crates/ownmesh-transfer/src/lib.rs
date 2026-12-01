@@ -29,14 +29,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use uuid::Uuid;
+use validate::{
+    lease_record, parse_lease_expiry, parse_source_reservation, source_reservation_record,
+    valid_id, validate_hash, validate_relative_path,
+};
+
+mod validate;
 
 /// Maximum payload held by the transfer core at once.
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
-const SHA256_HEX_LEN: usize = 64;
 const JOURNAL_SCHEMA: u8 = 1;
 
 /// Stable crate name used by diagnostics and tests.
@@ -164,96 +168,6 @@ fn remove_owner_only_file_retry(path: &Path) -> TransferResult<()> {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     Err(TransferError::CustodyUnavailable)
-}
-
-fn canonical_uuid(value: &str) -> bool {
-    Uuid::parse_str(value)
-        .map(|parsed| parsed.hyphenated().to_string() == value)
-        .unwrap_or(false)
-}
-
-fn lease_record(plan_id: &str, expires_at_unix: u64) -> Vec<u8> {
-    format!(
-        "{plan_id}\n{expires_at_unix}\n{}\n",
-        Uuid::new_v4().hyphenated()
-    )
-    .into_bytes()
-}
-
-fn parse_lease_expiry(bytes: &[u8], plan_id: &str) -> Option<u64> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut lines = text.split_terminator('\n');
-    let record_plan = lines.next()?;
-    let expiry = lines.next()?.parse::<u64>().ok()?;
-    let nonce = lines.next()?;
-    if record_plan != plan_id || !canonical_uuid(nonce) || lines.next().is_some() {
-        return None;
-    }
-    (text == format!("{record_plan}\n{expiry}\n{nonce}\n")).then_some(expiry)
-}
-
-fn source_reservation_record(plan: &TransferPlan) -> Vec<u8> {
-    format!(
-        "{}\n{}\n{}\n{}\n",
-        plan.id(),
-        plan.grant().expires_at_unix,
-        plan.size_bytes,
-        Uuid::new_v4().hyphenated()
-    )
-    .into_bytes()
-}
-
-fn parse_source_reservation(bytes: &[u8], plan_id: &str) -> Option<SourceReservation> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut lines = text.split_terminator('\n');
-    let record_plan = lines.next()?;
-    let expires_at_unix = lines.next()?.parse::<u64>().ok()?;
-    let bytes = lines.next()?.parse::<u64>().ok()?;
-    let nonce = lines.next()?;
-    if record_plan != plan_id || !canonical_uuid(nonce) || lines.next().is_some() {
-        return None;
-    }
-    (text == format!("{record_plan}\n{expires_at_unix}\n{bytes}\n{nonce}\n")).then_some(
-        SourceReservation {
-            expires_at_unix,
-            bytes,
-        },
-    )
-}
-
-fn valid_id(value: &str, field: &str) -> TransferResult<()> {
-    if value.is_empty() || value.len() > 256 || value.bytes().any(|byte| byte.is_ascii_control()) {
-        return Err(TransferError::InvalidBinding(field.into()));
-    }
-    Ok(())
-}
-
-fn validate_hash(value: &str, field: &str) -> TransferResult<()> {
-    if value.len() != SHA256_HEX_LEN
-        || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || value.bytes().any(|byte| byte.is_ascii_uppercase())
-    {
-        return Err(TransferError::InvalidPlan(field.into()));
-    }
-    Ok(())
-}
-
-fn validate_relative_path(value: &str, field: &str) -> TransferResult<()> {
-    if value.is_empty() || value.len() > 4096 || value.contains('\0') {
-        return Err(TransferError::InvalidBinding(field.into()));
-    }
-    let path = Path::new(value);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(TransferError::InvalidBinding(field.into()));
-    }
-    Ok(())
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {
@@ -795,6 +709,10 @@ pub struct TransferJournal {
     published_size: Option<u64>,
     #[serde(default)]
     published_sha256: Option<String>,
+    /// Declared plan size charged against `JournalLimits::max_part_bytes`.
+    /// Absent only in journals written before that quota existed.
+    #[serde(default)]
+    size_bytes: Option<u64>,
 }
 
 impl TransferJournal {
@@ -822,6 +740,7 @@ impl TransferJournal {
             expires_at_unix,
             published_size: None,
             published_sha256: None,
+            size_bytes: Some(plan.size_bytes),
         })
     }
     fn validate_for(&self, plan: &TransferPlan) -> TransferResult<()> {
@@ -830,6 +749,7 @@ impl TransferJournal {
             || self.plan_sha256 != plan.plan_sha256
             || self.epoch == 0
             || self.fence == 0
+            || self.size_bytes.is_some_and(|size| size != plan.size_bytes)
         {
             return Err(TransferError::CorruptJournal);
         }
@@ -1154,6 +1074,9 @@ pub struct JournalLimits {
     pub max_plans: usize,
     /// Aggregate byte ceiling for immutable plan records.
     pub max_plan_bytes: usize,
+    /// Aggregate declared plan size of live receiver journals, bounding the
+    /// `.part` bytes those transfers may grow to.
+    pub max_part_bytes: u64,
 }
 impl Default for JournalLimits {
     fn default() -> Self {
@@ -1164,6 +1087,7 @@ impl Default for JournalLimits {
             max_snapshot_bytes: 10 * 1024 * 1024 * 1024,
             max_plans: 256,
             max_plan_bytes: 1024 * 1024,
+            max_part_bytes: 10 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -1175,11 +1099,6 @@ pub struct JournalLease {
     path: PathBuf,
     store_lock_path: PathBuf,
     body: Vec<u8>,
-}
-
-struct SourceReservation {
-    expires_at_unix: u64,
-    bytes: u64,
 }
 
 const SOURCE_CLEANUP_SCHEMA: u8 = 1;
@@ -1328,6 +1247,7 @@ impl JournalStore {
             || limits.max_snapshot_bytes == 0
             || limits.max_plans == 0
             || limits.max_plan_bytes < 512
+            || limits.max_part_bytes == 0
         {
             return Err(TransferError::JournalQuotaExceeded);
         }
@@ -2176,12 +2096,21 @@ impl JournalStore {
         if lease.plan_id != plan.id || expires_at_unix <= now_unix {
             return Err(TransferError::StaleFence);
         }
-        let journal = if let Some(mut existing) = self.load(plan)? {
+        let existing = self.load(plan)?;
+        // Check before sweeping: the sweep would delete this journal and let
+        // the claim restart the plan at a fresh, lower epoch and fence.
+        if existing
+            .as_ref()
+            .is_some_and(|journal| journal.expires_at_unix <= now_unix)
+        {
+            return Err(TransferError::StaleFence);
+        }
+        self.cleanup_expired_unlocked(now_unix)?;
+        let journal = if let Some(mut existing) = existing {
             if matches!(
                 existing.state,
                 JournalState::Cancelled | JournalState::Failed | JournalState::Published
             ) || (existing.state == JournalState::Completed && room_cursor.is_none())
-                || existing.expires_at_unix <= now_unix
                 || epoch <= existing.epoch
                 || fence <= existing.fence
             {
@@ -2191,6 +2120,7 @@ impl JournalStore {
             existing.epoch = epoch;
             existing.fence = fence;
             existing.expires_at_unix = expires_at_unix;
+            existing.size_bytes = Some(plan.size_bytes);
             if let Some((next_sequence, next_offset)) = room_cursor {
                 let local_next_sequence = existing
                     .contiguous_ack
@@ -2212,18 +2142,28 @@ impl JournalStore {
             }
             existing
         } else {
-            let count = fs::read_dir(&self.root)
-                .map_err(io_error)?
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    name.ends_with(".json")
-                        && !name.ends_with(".plan.json")
-                        && !name.ends_with(".source-cleanup.json")
-                })
-                .count();
-            if count >= self.limits.max_journals {
+            let journals = self.journals_unlocked()?;
+            if journals.len() >= self.limits.max_journals {
+                return Err(TransferError::JournalQuotaExceeded);
+            }
+            // Charge declared sizes, not on-disk bytes: a part grows to its
+            // plan size, so admission must reserve that whole size up front.
+            let mut part_bytes = plan.size_bytes;
+            for (_, journal) in &journals {
+                if matches!(
+                    journal.state,
+                    JournalState::Pending | JournalState::Receiving | JournalState::Completed
+                ) {
+                    // A journal without a declared size has no bound to charge.
+                    let size = journal
+                        .size_bytes
+                        .ok_or(TransferError::JournalQuotaExceeded)?;
+                    part_bytes = part_bytes
+                        .checked_add(size)
+                        .ok_or(TransferError::Overflow)?;
+                }
+            }
+            if part_bytes > self.limits.max_part_bytes {
                 return Err(TransferError::JournalQuotaExceeded);
             }
             let mut fresh = TransferJournal::fresh(plan, owner_id, epoch, fence, expires_at_unix)?;
@@ -2392,7 +2332,9 @@ impl JournalStore {
         self.cleanup_expired_unlocked(now_unix)
     }
 
-    fn cleanup_expired_unlocked(&self, now_unix: u64) -> TransferResult<usize> {
+    /// Every receiver journal, each checked for schema, exact name, and a
+    /// nonzero fence. Any unreadable or corrupt entry fails the whole read.
+    fn journals_unlocked(&self) -> TransferResult<Vec<(PathBuf, TransferJournal)>> {
         let entries: Vec<PathBuf> = fs::read_dir(&self.root)
             .map_err(io_error)?
             .filter_map(Result::ok)
@@ -2409,7 +2351,7 @@ impl JournalStore {
         if entries.len() > self.limits.max_journals {
             return Err(TransferError::JournalQuotaExceeded);
         }
-        let mut expired = Vec::new();
+        let mut journals = Vec::with_capacity(entries.len());
         for path in entries {
             let bytes = read_owner_only_file_bounded(&path, self.limits.max_bytes)
                 .map_err(|_| TransferError::CorruptJournal)?;
@@ -2422,10 +2364,16 @@ impl JournalStore {
             {
                 return Err(TransferError::CorruptJournal);
             }
-            if journal.expires_at_unix <= now_unix {
-                expired.push((path, journal));
-            }
+            journals.push((path, journal));
         }
+        Ok(journals)
+    }
+
+    fn cleanup_expired_unlocked(&self, now_unix: u64) -> TransferResult<usize> {
+        let expired = self
+            .journals_unlocked()?
+            .into_iter()
+            .filter(|(_, journal)| journal.expires_at_unix <= now_unix);
         let mut removed = 0;
         for (journal_path, journal) in expired {
             for (_, part) in self.generation_parts(&journal.plan_id)? {

@@ -1,6 +1,7 @@
 //! `ownmesh setup` — first-run config wizard (TTY + non-interactive / JSON).
 
-use crate::cli::{Cli, DeviceCmd, LoginArgs, ServiceActionArgs, ServiceCmd, SetupArgs};
+use crate::cli::{Cli, SetupArgs};
+use crate::commands::setup_chain::{emit_with_steps, Step};
 use ownmesh_config::{
     load_config, recover_config_policy_transaction, redact_control_plane_url,
     save_config_and_policy_transactional, validate_control_plane_base_url, InstanceConfig,
@@ -71,20 +72,15 @@ pub fn parse_policy_preset(name: &str) -> Result<AccessPreset, String> {
             Ok(AccessPreset::FullUserAccess)
         }
         "full_access" | "fullaccess" | "full" => Ok(AccessPreset::FullAccess),
+        "developer" | "dev" => Ok(AccessPreset::Developer),
         other => Err(format!(
-            "unknown policy preset `{other}` (expected workspace_only|recommended|full_user_access|full_access)"
+            "unknown policy preset `{other}` (expected workspace_only|recommended|developer|full_user_access|full_access)"
         )),
     }
 }
 
 fn preset_slug(preset: AccessPreset) -> &'static str {
-    match preset {
-        AccessPreset::WorkspaceOnly => "workspace_only",
-        AccessPreset::Recommended => "recommended",
-        AccessPreset::FullUserAccess => "full_user_access",
-        AccessPreset::FullAccess => "full_access",
-        AccessPreset::Custom => "custom",
-    }
+    preset.wire_name()
 }
 
 /// Merge CLI flags + optional JSON document into one request.
@@ -117,7 +113,7 @@ pub fn build_request(args: &SetupArgs) -> Result<SetupRequest, String> {
         req.instance_id = Some(id.clone());
     }
     if let Some(preset) = &args.policy_preset {
-        req.policy_preset = Some(preset.clone());
+        req.policy_preset = Some(preset.wire_name().to_owned());
     }
     if let Some(lang) = &args.language {
         req.lang = Some(lang.clone());
@@ -444,6 +440,8 @@ pub fn apply_setup(
             display_name: None,
         }],
         service_socket: ownmesh_config::ServiceSocketConfig::default(),
+        notify: ownmesh_config::NotifyConfig::default(),
+        network: ownmesh_config::NetworkConfig::default(),
     };
     cfg.validate()
         .map_err(|e| ApplySetupError::usage(format!("config validation failed: {e}")))?;
@@ -653,23 +651,23 @@ pub fn run_setup(cli: &Cli, args: &SetupArgs) -> Result<(), ExitCode> {
         e.exit_code()
     })?;
 
-    emit_result(cli, &result);
-
+    let mut steps = Vec::new();
     if args.quickstart || args.login || args.device_login {
-        super::login::run_login(
-            cli,
-            &LoginArgs {
-                device: args.device_login,
-            },
-        )?;
+        let login = Step::new("login", &["login"]);
+        steps.push(if args.device_login {
+            login.with_args(&["--device"])
+        } else {
+            login
+        });
     }
     if args.quickstart || args.enroll {
-        super::device_cmd::dispatch_device(cli, &DeviceCmd::Enroll)?;
+        steps.push(Step::new("device_enroll", &["device", "enroll"]));
     }
     if args.quickstart {
-        super::service::dispatch_service(cli, &ServiceCmd::Install(ServiceActionArgs::default()))?;
+        steps.push(Step::new("service_install", &["service", "install"]));
     }
-    Ok(())
+    let payload = serde_json::to_value(&result).unwrap_or_default();
+    emit_with_steps(cli, payload, || emit_result(cli, &result), &steps)
 }
 
 /// Test helper: setup under an isolated base directory.

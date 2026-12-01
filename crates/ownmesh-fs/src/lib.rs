@@ -15,7 +15,12 @@
 )]
 
 mod custody;
+mod dir_spool;
 mod git;
+mod git_process;
+mod git_spool;
+#[cfg(windows)]
+mod windows_path;
 
 pub use git::{
     git_diff, git_head_oid, git_status, GitDiffOpts, GitDiffPage, GitStatusEntry, GitStatusOpts,
@@ -89,6 +94,8 @@ pub type FsResult<T> = Result<T, FsError>;
 #[derive(Debug, Clone)]
 pub struct WorkspaceRoot {
     root: PathBuf,
+    #[cfg(unix)]
+    root_dir: Option<std::sync::Arc<File>>,
     /// When true, restricted-mode handle-rooted custody is enforced.
     pub(crate) enforce: bool,
 }
@@ -133,9 +140,17 @@ impl WorkspaceRoot {
     /// the result type preserves compatibility with fallible workspace setup.
     pub fn new(root: impl Into<PathBuf>, enforce: bool) -> FsResult<Self> {
         let root = root.into();
-        let canon = dunce_canonicalize(&root).unwrap_or(root);
+        let canon = canonicalize_for_create(&root).unwrap_or(root);
+        #[cfg(unix)]
+        let root_dir = if enforce {
+            custody::retain_root(&canon)?
+        } else {
+            None
+        };
         Ok(Self {
             root: canon,
+            #[cfg(unix)]
+            root_dir,
             enforce,
         })
     }
@@ -152,23 +167,7 @@ impl WorkspaceRoot {
             return Ok(self.root.clone());
         }
         // Reject null bytes / obvious weirdness.
-        if rel.to_string_lossy().contains('\0') {
-            return Err(FsError::InvalidPath(rel.display().to_string()));
-        }
-        #[cfg(windows)]
-        if rel.components().any(|component| {
-            matches!(
-                component,
-                Component::Normal(name) if name.to_string_lossy().contains(':')
-            )
-        }) {
-            // A colon in a normal Windows path component selects an NTFS
-            // alternate data stream. Besides being non-portable, spellings such
-            // as `.env::$DATA` alias the default stream and can bypass policy
-            // classification based on the requested basename. Workspace paths
-            // never need ADS access, so reject it at the shared resolver.
-            return Err(FsError::InvalidPath(rel.display().to_string()));
-        }
+        validate_workspace_path(rel, self.enforce)?;
 
         let candidate = if rel.is_absolute() {
             rel.to_path_buf()
@@ -192,43 +191,9 @@ impl WorkspaceRoot {
             out
         };
 
-        let resolved = if candidate.exists() {
-            dunce_canonicalize(&candidate).map_err(|source| FsError::Io {
-                path: Some(candidate.clone()),
-                source,
-            })?
-        } else {
-            // For create paths: walk up to an existing ancestor, canonicalize it,
-            // then re-join the relative suffix (allows nested creates).
-            let mut suffix = Vec::new();
-            let mut cursor = candidate.as_path();
-            while !cursor.exists() {
-                let name = cursor
-                    .file_name()
-                    .ok_or_else(|| FsError::InvalidPath(candidate.display().to_string()))?;
-                suffix.push(name.to_os_string());
-                cursor = cursor
-                    .parent()
-                    .ok_or_else(|| FsError::InvalidPath(candidate.display().to_string()))?;
-                // No containment check here on purpose: the walk is still
-                // climbing toward an existing ancestor and may legitimately pass
-                // above the root. Containment is enforced once, on the fully
-                // rejoined `resolved` path below.
-                if suffix.len() > 64 {
-                    return Err(FsError::InvalidPath(candidate.display().to_string()));
-                }
-            }
-            let mut base = dunce_canonicalize(cursor).map_err(|source| FsError::Io {
-                path: Some(cursor.to_path_buf()),
-                source,
-            })?;
-            for part in suffix.into_iter().rev() {
-                base.push(part);
-            }
-            base
-        };
+        let resolved = canonicalize_for_create(&candidate)?;
 
-        if self.enforce && !resolved.starts_with(&self.root) {
+        if self.enforce && strip_workspace_root(&resolved, &self.root).is_none() {
             return Err(FsError::EscapesWorkspace(resolved));
         }
         Ok(resolved)
@@ -425,14 +390,76 @@ impl WorkspaceRoot {
     }
 }
 
+// Normalize existing ancestors even if the workspace or target is not created yet.
+fn canonicalize_for_create(path: &Path) -> FsResult<PathBuf> {
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    let mut result = loop {
+        let ancestor = if cursor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            cursor
+        };
+        match dunce_canonicalize(ancestor) {
+            Ok(canonical) => break canonical,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some((parent, name)) = cursor.parent().zip(cursor.file_name()) else {
+                    return Err(FsError::InvalidPath(path.display().to_string()));
+                };
+                if suffix.len() == 64 {
+                    return Err(FsError::InvalidPath(path.display().to_string()));
+                }
+                suffix.push(name);
+                cursor = parent;
+            }
+            Err(source) => {
+                return Err(FsError::Io {
+                    path: Some(ancestor.to_path_buf()),
+                    source,
+                })
+            }
+        }
+    };
+    result.extend(suffix.into_iter().rev());
+    Ok(result)
+}
+
+fn validate_workspace_path(path: &Path, enforce: bool) -> FsResult<()> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(FsError::InvalidPath(path.display().to_string()));
+    }
+    #[cfg(windows)]
+    if path.components().any(|component| {
+        matches!(component, Component::Normal(name)
+            if name.as_encoded_bytes().contains(&b':') || (enforce && !windows_path::valid_component(name)))
+    }) {
+        // In particular, never allow ADS syntax, even in unrestricted mode.
+        return Err(FsError::InvalidPath(path.display().to_string()));
+    }
+    #[cfg(not(windows))]
+    let _ = enforce;
+    Ok(())
+}
+
+pub(crate) fn strip_workspace_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    #[cfg(windows)]
+    {
+        windows_path::strip_root(path, root)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(root).ok()
+    }
+}
+
 pub(crate) fn dunce_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
-    let c = fs::canonicalize(path)?;
-    // Strip Windows \\?\ prefix for stable comparisons.
-    let s = c.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        Ok(PathBuf::from(stripped))
-    } else {
-        Ok(c)
+    #[cfg(windows)]
+    {
+        fs::canonicalize(path).map(windows_path::strip_extended_prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::canonicalize(path)
     }
 }
 
@@ -680,30 +707,27 @@ pub fn list_dir_page_with_limits(
     }
     let limit = max_entries.min(limits.page_entries).max(1);
     let max_page_json_bytes = limits.page_json_bytes;
-    let max_memory_snapshot = limits.memory_entries;
-    let max_spool_entries = limits.spool_entries;
+    let max_memory_snapshot = limits.memory_entries.max(1);
 
-    // Resume from a durable spool cursor without re-walking the tree.
-    // Cursor is bound to this request's canonical root + recursive flag so a
-    // workspace-A spool cannot be substituted into a workspace-B listing.
-    if let Some((spool_id, after)) = decode_v2_list_cursor(cursor) {
-        let snapshot = load_dir_spool(&spool_id, &path, recursive)?;
-        return Ok(page_sorted_snapshot(
-            snapshot,
-            after.as_ref(),
+    if let Some(raw) = cursor.filter(|raw| raw.trim_start().starts_with("v2:")) {
+        let (spool_id, after) = decode_v2_list_cursor(Some(raw))
+            .ok_or_else(|| FsError::InvalidPath("invalid directory list spool cursor".into()))?;
+        return page_disk_snapshot(
+            &path,
+            recursive,
+            ws.enforce,
+            &spool_id,
+            Some(&after),
             limit,
             max_page_json_bytes,
-            Some(spool_id.as_str()),
-        ));
+        );
     }
 
     let after = decode_list_cursor(cursor);
 
-    // Phase 1: walk. Stay in RAM until memory bound, then spill to durable spool.
-    // Byte budget is checked before every append (never only after full serialize).
-    let mut snapshot: Vec<DirEntryInfo> = Vec::new();
-    let mut spool_entries: Vec<DirEntryInfo> = Vec::new();
-    let mut spilled = false;
+    let mut snapshot = Vec::new();
+    let mut spool = dir_spool::Sorter::default();
+    let mut count = 0;
     let mut aggregate_bytes: usize = 0;
 
     let mut push_entry = |info: DirEntryInfo| -> FsResult<()> {
@@ -718,25 +742,14 @@ pub fn list_dir_page_with_limits(
             .saturating_add(info.path.len())
             .saturating_add(ENTRY_JSON_OVERHEAD);
         let next_aggregate = aggregate_bytes.saturating_add(entry_bytes);
-        if next_aggregate > MAX_DIR_SPOOL_FILE_BYTES {
+        if next_aggregate > dir_spool::MAX_BYTES || count >= limits.spool_entries {
             return Err(FsError::EntryLimit);
         }
-        if !spilled {
-            if snapshot.len() >= max_memory_snapshot {
-                // Spill existing snapshot + continue on disk-backed vector with
-                // a much higher hard cap so large valid trees remain retrievable.
-                spool_entries = std::mem::take(&mut snapshot);
-                spilled = true;
-            } else {
-                snapshot.push(info);
-                aggregate_bytes = next_aggregate;
-                return Ok(());
-            }
+        if snapshot.len() >= max_memory_snapshot {
+            spool.spill(&mut snapshot)?;
         }
-        if spool_entries.len() >= max_spool_entries {
-            return Err(FsError::EntryLimit);
-        }
-        spool_entries.push(info);
+        snapshot.push(info);
+        count += 1;
         aggregate_bytes = next_aggregate;
         Ok(())
     };
@@ -750,13 +763,17 @@ pub fn list_dir_page_with_limits(
                 path: Some(path.clone()),
                 source: std::io::Error::other(e.to_string()),
             })?;
-            let meta = entry.metadata().ok();
+            let ft = entry.file_type();
             let info = DirEntryInfo {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 path: entry.path().to_string_lossy().into_owned(),
-                is_dir: entry.file_type().is_dir(),
-                is_symlink: entry.file_type().is_symlink(),
-                size: meta.and_then(|m| if m.is_file() { Some(m.len()) } else { None }),
+                is_dir: ft.is_dir(),
+                is_symlink: ft.is_symlink(),
+                size: if ft.is_file() {
+                    entry.metadata().ok().map(|m| m.len())
+                } else {
+                    None
+                },
             };
             push_entry(info)?;
         }
@@ -774,13 +791,16 @@ pub fn list_dir_page_with_limits(
                 path: Some(entry.path()),
                 source,
             })?;
-            let meta = entry.metadata().ok();
             let info = DirEntryInfo {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 path: entry.path().to_string_lossy().into_owned(),
                 is_dir: ft.is_dir(),
                 is_symlink: ft.is_symlink(),
-                size: meta.and_then(|m| if m.is_file() { Some(m.len()) } else { None }),
+                size: if ft.is_file() {
+                    entry.metadata().ok().map(|m| m.len())
+                } else {
+                    None
+                },
             };
             push_entry(info)?;
         }
@@ -788,56 +808,63 @@ pub fn list_dir_page_with_limits(
     // Explicitly keep the handle alive through the walk above.
     drop(held_dir);
 
-    let mut snapshot = if spilled { spool_entries } else { snapshot };
-
-    // Phase 2: stable total order (required; filesystem order is not lexical).
-    snapshot.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
-
-    let spool_id = if spilled {
-        Some(persist_dir_spool(&path, recursive, &snapshot)?)
-    } else {
-        None
-    };
-
-    Ok(page_sorted_snapshot(
-        snapshot,
-        after.as_ref(),
+    if spool.spilled() {
+        spool.spill(&mut snapshot)?;
+        let id = spool.persist(&path, recursive, ws.enforce, count)?;
+        return page_disk_snapshot(
+            &path,
+            recursive,
+            ws.enforce,
+            &id,
+            after.as_ref(),
+            limit,
+            max_page_json_bytes,
+        );
+    }
+    snapshot.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+    let start = after.as_ref().map_or(0, |(name, path)| {
+        snapshot.partition_point(|entry| (&entry.name, &entry.path) <= (name, path))
+    });
+    collect_directory_page(
+        snapshot.into_iter().skip(start).map(Ok),
+        count - start,
         limit,
         max_page_json_bytes,
-        spool_id.as_deref(),
-    ))
+        None,
+    )
 }
 
-fn page_sorted_snapshot(
-    snapshot: Vec<DirEntryInfo>,
+fn page_disk_snapshot(
+    root: &Path,
+    recursive: bool,
+    restricted: bool,
+    id: &str,
     after: Option<&(String, String)>,
+    limit: usize,
+    page_bytes: usize,
+) -> FsResult<DirListPage> {
+    let error = |source| FsError::Io {
+        path: Some(root.to_path_buf()),
+        source,
+    };
+    let mut disk = dir_spool::Snapshot::open(id, root, recursive, restricted)?;
+    let start = disk.start_after(after).map_err(error)?;
+    let remaining = disk.len - start;
+    let entries = std::iter::repeat_with(|| disk.next().map_err(error));
+    collect_directory_page(entries, remaining, limit, page_bytes, Some(id))
+}
+
+fn collect_directory_page(
+    entries: impl Iterator<Item = FsResult<DirEntryInfo>>,
+    total_matched: usize,
     limit: usize,
     max_page_json_bytes: usize,
     spool_id: Option<&str>,
-) -> DirListPage {
-    // Exclusive cursor lower-bound without a second full clone when possible.
-    let start_idx = match after {
-        None => 0,
-        Some((after_name, after_path)) => snapshot
-            .iter()
-            .position(|info| {
-                info.name.as_str() > after_name.as_str()
-                    || (info.name.as_str() == after_name.as_str()
-                        && info.path.as_str() > after_path.as_str())
-            })
-            .unwrap_or(snapshot.len()),
-    };
-    let total_matched = snapshot.len().saturating_sub(start_idx);
-
+) -> FsResult<DirListPage> {
     let mut page_entries: Vec<DirEntryInfo> = Vec::new();
     let mut page_bytes: usize = 2; // []
-    let mut hit_entry_cap = false;
-    let mut hit_byte_cap = false;
-    for entry in snapshot.into_iter().skip(start_idx) {
-        if page_entries.len() >= limit {
-            hit_entry_cap = true;
-            break;
-        }
+    for entry in entries.take(limit.min(total_matched)) {
+        let entry = entry?;
         let entry_json_len = match serde_json::to_vec(&entry) {
             Ok(v) => v.len(),
             Err(_) => entry
@@ -851,7 +878,6 @@ fn page_sorted_snapshot(
             .saturating_add(comma)
             .saturating_add(entry_json_len);
         if !page_entries.is_empty() && next_bytes > max_page_json_bytes {
-            hit_byte_cap = true;
             break;
         }
         page_bytes = if page_entries.is_empty() {
@@ -861,10 +887,7 @@ fn page_sorted_snapshot(
         };
         page_entries.push(entry);
     }
-    if !hit_byte_cap && total_matched > page_entries.len() {
-        hit_entry_cap = true;
-    }
-    let truncated = hit_entry_cap || hit_byte_cap || total_matched > page_entries.len();
+    let truncated = total_matched > page_entries.len();
     let next_cursor = if truncated {
         page_entries.last().map(|e| match spool_id {
             Some(id) => encode_v2_list_cursor(id, &e.name, &e.path),
@@ -873,237 +896,12 @@ fn page_sorted_snapshot(
     } else {
         None
     };
-    DirListPage {
+    Ok(DirListPage {
         entries: page_entries,
         next_cursor,
         truncated,
         total_matched,
-    }
-}
-
-/// Durable directory list spool (sorted snapshot) for large trees.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DirListSpool {
-    version: u32,
-    root_key: String,
-    recursive: bool,
-    created_unix: u64,
-    entry_count: usize,
-    content_sha256: String,
-    entries: Vec<DirEntryInfo>,
-}
-
-const DIR_SPOOL_VERSION: u32 = 1;
-const DIR_SPOOL_TTL_SECS: u64 = 15 * 60;
-const MAX_DIR_SPOOLS: usize = 32;
-const MAX_DIR_SPOOL_FILE_BYTES: usize = 64 * 1024 * 1024;
-
-fn dir_spool_dir() -> PathBuf {
-    let base = std::env::var_os("OWNMESH_STATE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            #[cfg(windows)]
-            {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|h| PathBuf::from(h).join("OwnMesh").join("state"))
-            }
-            #[cfg(not(windows))]
-            {
-                std::env::var_os("XDG_STATE_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|h| PathBuf::from(h).join(".local/state/OwnMesh"))
-                    })
-                    .map(|h| h.join("state"))
-            }
-        })
-        .unwrap_or_else(|| {
-            let mut p = std::env::temp_dir();
-            p.push(format!(
-                "ownmesh-{}",
-                std::env::var("USERNAME")
-                    .or_else(|_| std::env::var("USER"))
-                    .unwrap_or_else(|_| format!("uid-{}", std::process::id()))
-            ));
-            p.push("state");
-            p
-        });
-    base.join("dir-list-spool")
-}
-
-fn ensure_dir_spool_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(dir)?;
-        let mut perms = meta.permissions();
-        perms.set_mode(0o700);
-        fs::set_permissions(dir, perms)?;
-    }
-    Ok(())
-}
-
-fn cleanup_dir_spools(dir: &Path) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut files: Vec<(PathBuf, u64, u64)> = Vec::new();
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        if now.saturating_sub(modified) > DIR_SPOOL_TTL_SECS {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        files.push((path, modified, meta.len()));
-    }
-    // Keep newest MAX_DIR_SPOOLS; drop oldest beyond quota.
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-    for (path, _, _) in files.into_iter().skip(MAX_DIR_SPOOLS) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn persist_dir_spool(root: &Path, recursive: bool, entries: &[DirEntryInfo]) -> FsResult<String> {
-    let dir = dir_spool_dir();
-    let _ = ensure_dir_spool_dir(&dir);
-    cleanup_dir_spools(&dir);
-
-    let mut hasher = Sha256::new();
-    hasher.update(root.to_string_lossy().as_bytes());
-    hasher.update([u8::from(recursive)]);
-    for e in entries {
-        hasher.update(e.name.as_bytes());
-        hasher.update([0]);
-        hasher.update(e.path.as_bytes());
-        hasher.update([0]);
-    }
-    let content_sha256 = hex::encode(hasher.finalize());
-    let created_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut id_hasher = Sha256::new();
-    id_hasher.update(content_sha256.as_bytes());
-    id_hasher.update(created_unix.to_le_bytes());
-    id_hasher.update(std::process::id().to_le_bytes());
-    let spool_id = hex::encode(id_hasher.finalize());
-    let spool_id = spool_id[..32].to_owned();
-
-    let spool = DirListSpool {
-        version: DIR_SPOOL_VERSION,
-        root_key: root.to_string_lossy().into_owned(),
-        recursive,
-        created_unix,
-        entry_count: entries.len(),
-        content_sha256: content_sha256.clone(),
-        entries: entries.to_vec(),
-    };
-    let encoded = serde_json::to_vec(&spool).map_err(|e| FsError::Io {
-        path: Some(dir.clone()),
-        source: std::io::Error::other(e.to_string()),
-    })?;
-    if encoded.len() > MAX_DIR_SPOOL_FILE_BYTES {
-        return Err(FsError::EntryLimit);
-    }
-    let path = dir.join(format!("{spool_id}.json"));
-    let tmp = dir.join(format!("{spool_id}.json.tmp"));
-    fs::write(&tmp, &encoded).map_err(|source| FsError::Io {
-        path: Some(tmp.clone()),
-        source,
-    })?;
-    fs::rename(&tmp, &path).map_err(|source| FsError::Io {
-        path: Some(path),
-        source,
-    })?;
-    Ok(spool_id)
-}
-
-fn load_dir_spool(
-    spool_id: &str,
-    expected_root: &Path,
-    expected_recursive: bool,
-) -> FsResult<Vec<DirEntryInfo>> {
-    if spool_id.len() != 32 || !spool_id.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(FsError::InvalidPath(
-            "invalid directory list spool id".to_owned(),
-        ));
-    }
-    let path = dir_spool_dir().join(format!("{spool_id}.json"));
-    let meta = fs::symlink_metadata(&path).map_err(|source| FsError::Io {
-        path: Some(path.clone()),
-        source,
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        let _ = fs::remove_file(&path);
-        return Err(FsError::NotFound(path));
-    }
-    if usize::try_from(meta.len()).map_or(true, |n| n > MAX_DIR_SPOOL_FILE_BYTES) {
-        let _ = fs::remove_file(&path);
-        return Err(FsError::EntryLimit);
-    }
-    let bytes = fs::read(&path).map_err(|source| FsError::Io {
-        path: Some(path.clone()),
-        source,
-    })?;
-    let spool: DirListSpool = serde_json::from_slice(&bytes).map_err(|e| FsError::Io {
-        path: Some(path.clone()),
-        source: std::io::Error::other(e.to_string()),
-    })?;
-    if spool.version != DIR_SPOOL_VERSION {
-        let _ = fs::remove_file(&path);
-        return Err(FsError::InvalidPath("unsupported dir spool version".into()));
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if now.saturating_sub(spool.created_unix) > DIR_SPOOL_TTL_SECS {
-        let _ = fs::remove_file(&path);
-        return Err(FsError::NotFound(path));
-    }
-    // Integrity: recompute content hash over entry name/path tuples.
-    let mut hasher = Sha256::new();
-    hasher.update(spool.root_key.as_bytes());
-    hasher.update([u8::from(spool.recursive)]);
-    for e in &spool.entries {
-        hasher.update(e.name.as_bytes());
-        hasher.update([0]);
-        hasher.update(e.path.as_bytes());
-        hasher.update([0]);
-    }
-    let recomputed = hex::encode(hasher.finalize());
-    if recomputed != spool.content_sha256 || spool.entry_count != spool.entries.len() {
-        let _ = fs::remove_file(&path);
-        return Err(FsError::InvalidPath("dir spool integrity failure".into()));
-    }
-    let expected_key = expected_root.to_string_lossy();
-    if spool.root_key != expected_key || spool.recursive != expected_recursive {
-        return Err(FsError::InvalidPath(
-            "directory list cursor does not match request root/recursive identity".into(),
-        ));
-    }
-    Ok(spool.entries)
+    })
 }
 
 fn encode_v2_list_cursor(spool_id: &str, name: &str, path: &str) -> String {
@@ -1114,7 +912,7 @@ fn encode_v2_list_cursor(spool_id: &str, name: &str, path: &str) -> String {
     )
 }
 
-fn decode_v2_list_cursor(cursor: Option<&str>) -> Option<(String, Option<(String, String)>)> {
+fn decode_v2_list_cursor(cursor: Option<&str>) -> Option<(String, (String, String))> {
     let raw = cursor?.trim();
     let rest = raw.strip_prefix("v2:")?;
     let (spool_id, after_part) = rest.split_once('.')?;
@@ -1124,7 +922,7 @@ fn decode_v2_list_cursor(cursor: Option<&str>) -> Option<(String, Option<(String
     let (name_b64, path_b64) = after_part.split_once('.')?;
     let name = String::from_utf8(base64url_decode_nopad(name_b64)?).ok()?;
     let path = String::from_utf8(base64url_decode_nopad(path_b64)?).ok()?;
-    Some((spool_id.to_owned(), Some((name, path))))
+    Some((spool_id.to_owned(), (name, path)))
 }
 
 /// Stat a path; optionally compute SHA-256 for files.
@@ -1241,15 +1039,37 @@ pub fn read_file_range(
     Ok((buf, total, truncated))
 }
 
-/// Write file atomically (exclusive random temp + rename) when possible.
+/// Options for atomic file writes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WriteOptions {
+    /// Sync file data before publishing, and on Unix also sync the parent directory.
+    pub durable: bool,
+}
+
+/// Write file atomically (exclusive temp + rename), without a durability sync.
 ///
 /// # Errors
 ///
 /// Returns an error when the path cannot be resolved or its parent, temporary
 /// file, or final destination cannot be written.
 pub fn write_file(ws: &WorkspaceRoot, rel: impl AsRef<Path>, data: &[u8]) -> FsResult<()> {
+    write_file_with_options(ws, rel, data, WriteOptions::default())
+}
+
+/// Atomically write a file, optionally requesting durability.
+///
+/// # Errors
+///
+/// Returns an error when resolving, writing, renaming, or syncing fails. A
+/// parent-directory sync can fail after publication has already happened.
+pub fn write_file_with_options(
+    ws: &WorkspaceRoot,
+    rel: impl AsRef<Path>,
+    data: &[u8],
+    options: WriteOptions,
+) -> FsResult<()> {
     if ws.enforce {
-        let _final = custody::write_file_enforced(ws, rel.as_ref(), data)?;
+        custody::write_file_with_options(ws, rel.as_ref(), data, options)?;
         return Ok(());
     }
     let path = ws.resolve(rel)?;
@@ -1291,11 +1111,18 @@ pub fn write_file(ws: &WorkspaceRoot, rel: impl AsRef<Path>, data: &[u8]) -> FsR
                 path: Some(tmp.clone()),
                 source,
             })?;
-        f.write_all(data).map_err(|source| FsError::Io {
-            path: Some(tmp.clone()),
-            source,
+        let mut result = f.write_all(data);
+        if options.durable {
+            result = result.and_then(|()| f.sync_data());
+        }
+        drop(f);
+        result.map_err(|source| {
+            let _ = fs::remove_file(&tmp);
+            FsError::Io {
+                path: Some(tmp.clone()),
+                source,
+            }
         })?;
-        f.sync_all().ok();
     }
     fs::rename(&tmp, &path).map_err(|source| {
         let _ = fs::remove_file(&tmp);
@@ -1304,6 +1131,17 @@ pub fn write_file(ws: &WorkspaceRoot, rel: impl AsRef<Path>, data: &[u8]) -> FsR
             source,
         }
     })?;
+    #[cfg(unix)]
+    if options.durable {
+        if let Some(parent) = path.parent() {
+            File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|source| FsError::Io {
+                    path: Some(parent.to_path_buf()),
+                    source,
+                })?;
+        }
+    }
     Ok(())
 }
 
@@ -1348,51 +1186,34 @@ pub fn apply_patch(
     new_content: &[u8],
     expected_sha256: Option<&str>,
 ) -> FsResult<String> {
-    if let Some(expected) = expected_sha256 {
-        if ws.enforce {
-            match custody::open_regular_file_read(ws, rel.as_ref()) {
-                Ok((mut file, path)) => {
-                    let actual = custody::hash_open_file(&mut file, &path)?;
-                    if actual != expected {
-                        return Err(FsError::HashMismatch {
-                            path,
-                            expected: expected.to_string(),
-                            actual,
-                        });
-                    }
-                }
-                Err(FsError::NotFound(path)) => {
-                    if expected != empty_hash() {
-                        return Err(FsError::HashMismatch {
-                            path,
-                            expected: expected.to_string(),
-                            actual: empty_hash().to_string(),
-                        });
-                    }
+    let rel = rel.as_ref();
+    match expected_sha256 {
+        Some(expected) if ws.enforce => {
+            custody::patch_file_enforced(ws, rel, |file, path| {
+                let actual = match file {
+                    Some(file) => custody::hash_open_file(file, path)?,
+                    None => empty_hash().to_owned(),
+                };
+                verify_patch_hash(path, expected, actual)?;
+                Ok(new_content)
+            })?;
+        }
+        Some(expected) => {
+            let path = ws.resolve(rel)?;
+            let actual = match hash_file(&path) {
+                Ok(hash) => hash,
+                Err(FsError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    empty_hash().to_owned()
                 }
                 Err(err) => return Err(err),
-            }
-        } else {
-            let path = ws.resolve(rel.as_ref())?;
-            if path.exists() {
-                let actual = hash_file(&path)?;
-                if actual != expected {
-                    return Err(FsError::HashMismatch {
-                        path,
-                        expected: expected.to_string(),
-                        actual,
-                    });
-                }
-            } else if expected != empty_hash() {
-                return Err(FsError::HashMismatch {
-                    path,
-                    expected: expected.to_string(),
-                    actual: empty_hash().to_string(),
-                });
-            }
+            };
+            verify_patch_hash(&path, expected, actual)?;
+            write_file(ws, rel, new_content)?;
         }
+        None => write_file(ws, rel, new_content)?,
     }
-    write_file(ws, rel, new_content)?;
     Ok(hash_bytes(new_content))
 }
 
@@ -1444,28 +1265,57 @@ pub fn apply_unified_diff(
         return Err(FsError::Patch("unified diff contains no hunks".into()));
     }
 
-    // Load current file (empty pre-image allowed for create-style patches).
-    let current = match read_file_text_bounded(ws, rel.as_ref(), MAX_UNIFIED_DIFF_TARGET_BYTES) {
-        Ok(text) => text,
-        Err(FsError::NotFound(_)) => String::new(),
-        Err(e) => return Err(e),
-    };
-    if let Some(expected) = expected_sha256 {
-        let actual = hash_bytes(current.as_bytes());
-        if actual != expected {
-            let path = ws
-                .resolve(rel.as_ref())
-                .unwrap_or_else(|_| rel.as_ref().to_path_buf());
-            return Err(FsError::HashMismatch {
-                path,
-                expected: expected.to_string(),
-                actual,
-            });
+    let rel = rel.as_ref();
+    let transform = |file: Option<&mut File>, path: &Path| {
+        let current = match file {
+            Some(file) => read_file_text_bounded(file, path, MAX_UNIFIED_DIFF_TARGET_BYTES)?,
+            None => String::new(),
+        };
+        if let Some(expected) = expected_sha256 {
+            verify_patch_hash(path, expected, hash_bytes(current.as_bytes()))?;
         }
+        build_patched_text(&current, &hunks)
+    };
+    if ws.enforce {
+        let mut result = String::new();
+        custody::patch_file_enforced(ws, rel, |file, path| {
+            let output = transform(file, path)?;
+            result = hash_bytes(output.as_bytes());
+            Ok(output)
+        })?;
+        return Ok(result);
     }
+    let path = ws.resolve(rel)?;
+    let mut file = match File::open(&path) {
+        Ok(file) => Some(file),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(FsError::Io {
+                path: Some(path),
+                source,
+            })
+        }
+    };
+    let out = transform(file.as_mut(), &path)?;
+    write_file(ws, rel, out.as_bytes())?;
+    Ok(hash_bytes(out.as_bytes()))
+}
 
-    let old_lines: Vec<&str> = split_lines_preserve(&current);
-    let new_lines = apply_hunks_to_lines(&old_lines, &hunks)?;
+fn verify_patch_hash(path: &Path, expected: &str, actual: String) -> FsResult<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(FsError::HashMismatch {
+            path: path.to_path_buf(),
+            expected: expected.to_owned(),
+            actual,
+        })
+    }
+}
+
+fn build_patched_text(current: &str, hunks: &[DiffHunk]) -> FsResult<String> {
+    let old_lines = split_lines_preserve(current);
+    let new_lines = apply_hunks_to_lines(&old_lines, hunks)?;
     if new_lines.len() > MAX_UNIFIED_DIFF_TARGET_LINES {
         return Err(FsError::Patch(format!(
             "patched file would exceed {MAX_UNIFIED_DIFF_TARGET_LINES} lines"
@@ -1490,8 +1340,7 @@ pub fn apply_unified_diff(
             "patched file would exceed {MAX_UNIFIED_DIFF_TARGET_BYTES} byte budget"
         )));
     }
-    write_file(ws, rel, out.as_bytes())?;
-    Ok(hash_bytes(out.as_bytes()))
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -1550,7 +1399,9 @@ fn parse_unified_diff_hunks(diff_text: &str) -> FsResult<Vec<DiffHunk>> {
                     hunk_lines.push(DiffLine::Context(String::new()));
                     continue;
                 }
-                let (tag, rest) = body.split_at(1);
+                let (tag, rest) = body.split_at_checked(1).ok_or_else(|| {
+                    FsError::Patch("invalid unified diff hunk line prefix".into())
+                })?;
                 match tag {
                     " " => hunk_lines.push(DiffLine::Context(rest.to_owned())),
                     "-" => hunk_lines.push(DiffLine::Delete(rest.to_owned())),
@@ -1620,110 +1471,73 @@ fn split_lines_preserve(text: &str) -> Vec<&str> {
     out
 }
 
-fn apply_hunks_to_lines(old_lines: &[&str], hunks: &[DiffHunk]) -> FsResult<Vec<String>> {
-    let mut result: Vec<String> = old_lines.iter().map(|s| (*s).to_owned()).collect();
-    // Apply from bottom to top so earlier line numbers stay stable.
-    let mut ordered: Vec<&DiffHunk> = hunks.iter().collect();
-    ordered.sort_by(|a, b| b.old_start.cmp(&a.old_start));
-
-    for hunk in ordered {
-        let start_idx = if hunk.old_start == 0 {
-            0usize
+fn apply_hunks_to_lines<'a>(
+    old_lines: &[&'a str],
+    hunks: &'a [DiffHunk],
+) -> FsResult<Vec<&'a str>> {
+    let mut result = Vec::with_capacity(old_lines.len());
+    let mut cursor = 0;
+    for hunk in hunks {
+        // A zero-length range is an insertion *after* old_start. All other
+        // ranges are 1-based and refer to the original file, not the output.
+        let start = if hunk.old_count == 0 {
+            hunk.old_start
         } else {
-            hunk.old_start.saturating_sub(1)
+            hunk.old_start
+                .checked_sub(1)
+                .ok_or_else(|| FsError::Patch("nonempty hunk starts at line 0".into()))?
         };
-        if start_idx > result.len() {
-            return Err(FsError::Patch(format!(
-                "hunk old_start {} past end of file ({} lines)",
-                hunk.old_start,
-                result.len()
-            )));
-        }
-
-        // Verify context/delete lines match the current file slice.
-        let mut cursor = start_idx;
-        let mut delete_count = 0usize;
+        let unchanged = old_lines.get(cursor..start).ok_or_else(|| {
+            FsError::Patch("hunks are overlapping, out of order, or past end of file".into())
+        })?;
+        result.extend_from_slice(unchanged);
+        cursor = start;
         for line in &hunk.lines {
             match line {
                 DiffLine::Context(s) | DiffLine::Delete(s) => {
-                    if cursor >= result.len() || result[cursor] != *s {
+                    if old_lines.get(cursor).copied() != Some(s.as_str()) {
                         return Err(FsError::Patch(format!(
                             "hunk context mismatch at line {}: expected {s:?}, got {:?}",
                             cursor + 1,
-                            result.get(cursor)
+                            old_lines.get(cursor)
                         )));
                     }
-                    if matches!(line, DiffLine::Delete(_)) {
-                        delete_count = delete_count.saturating_add(1);
+                    if matches!(line, DiffLine::Context(_)) {
+                        result.push(s);
                     }
-                    cursor = cursor.saturating_add(1);
+                    cursor += 1;
                 }
-                DiffLine::Add(_) => {}
+                DiffLine::Add(s) => result.push(s),
             }
         }
-        let old_span = cursor.saturating_sub(start_idx);
-        if hunk.old_count > 0 && old_span != hunk.old_count {
+        let old_span = cursor - start;
+        if old_span != hunk.old_count {
             return Err(FsError::Patch(format!(
                 "hunk old_count mismatch: header {}, matched {old_span}",
                 hunk.old_count
             )));
         }
-        let _ = delete_count;
-
-        // Build replacement slice for [start_idx, cursor).
-        let mut replacement = Vec::new();
-        let mut verify_cursor = start_idx;
-        for line in &hunk.lines {
-            match line {
-                DiffLine::Context(s) => {
-                    replacement.push(s.clone());
-                    verify_cursor = verify_cursor.saturating_add(1);
-                }
-                DiffLine::Delete(_) => {
-                    verify_cursor = verify_cursor.saturating_add(1);
-                }
-                DiffLine::Add(s) => {
-                    replacement.push(s.clone());
-                }
-            }
-        }
-        let _ = verify_cursor;
-        result.splice(start_idx..cursor, replacement);
     }
+    result.extend_from_slice(&old_lines[cursor..]);
     Ok(result)
 }
 
-fn read_file_text_bounded(ws: &WorkspaceRoot, rel: &Path, max_bytes: usize) -> FsResult<String> {
-    // Hold the open file (custody path) so we hash/read the same inode we authorized.
-    let (mut f, path) = if ws.enforce {
-        custody::open_regular_file_read(ws, rel)?
-    } else {
-        let path = ws.resolve(rel)?;
-        if !path.exists() {
-            return Err(FsError::NotFound(path));
-        }
-        let f = fs::File::open(&path).map_err(|source| FsError::Io {
-            path: Some(path.clone()),
-            source,
-        })?;
-        (f, path)
-    };
-    let meta = f.metadata().map_err(|source| FsError::Io {
-        path: Some(path.clone()),
+fn read_file_text_bounded(file: &mut File, path: &Path, max_bytes: usize) -> FsResult<String> {
+    let meta = file.metadata().map_err(|source| FsError::Io {
+        path: Some(path.to_path_buf()),
         source,
     })?;
     if !meta.is_file() {
-        return Err(FsError::NotAFile(path));
+        return Err(FsError::NotAFile(path.to_path_buf()));
     }
     if usize::try_from(meta.len()).map_or(true, |n| n > max_bytes) {
         return Err(FsError::TooLarge);
     }
     let mut buf = Vec::new();
-    let mut limited = Read::take(&mut f, max_bytes as u64 + 1);
-    limited
+    file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|source| FsError::Io {
-            path: Some(path.clone()),
+            path: Some(path.to_path_buf()),
             source,
         })?;
     if buf.len() > max_bytes {
@@ -1738,14 +1552,18 @@ fn read_file_text_bounded(ws: &WorkspaceRoot, rel: &Path, max_bytes: usize) -> F
 }
 
 fn hash_file(path: &Path) -> FsResult<String> {
-    let mut f = fs::File::open(path).map_err(|source| FsError::Io {
+    let f = fs::File::open(path).map_err(|source| FsError::Io {
         path: Some(path.to_path_buf()),
         source,
     })?;
+    hash_reader(f, path)
+}
+
+fn hash_reader(mut reader: impl Read, path: &Path) -> FsResult<String> {
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0_u8; 64 * 1024];
     loop {
-        let n = f.read(&mut buf).map_err(|source| FsError::Io {
+        let n = reader.read(&mut buf).map_err(|source| FsError::Io {
             path: Some(path.to_path_buf()),
             source,
         })?;
@@ -1783,6 +1601,7 @@ pub fn looks_sensitive(path: &Path) -> bool {
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let name = name.trim_end_matches(['.', ' ']);
     if name.is_empty() {
         return false;
     }
@@ -1807,7 +1626,7 @@ pub fn looks_sensitive(path: &Path) -> bool {
         "service-account.json",
     ];
     const EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystore", "asc", "gpg"];
-    if EXACT.contains(&name.as_str()) {
+    if EXACT.contains(&name) {
         return true;
     }
     // `.env.local`, `.env.production`, … but not an unrelated `.environment`.
@@ -1820,7 +1639,7 @@ pub fn looks_sensitive(path: &Path) -> bool {
             return true;
         }
     }
-    Path::new(&name)
+    Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {

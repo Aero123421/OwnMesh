@@ -16,9 +16,7 @@ use ownmesh_broker_client::{
     PeerBind, ReplayCache, DEFAULT_CAPABILITY_TTL_SECS, ELEVATED_CAPABILITY_SCOPE,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ownmesh_domain::MAX_STRUCTURED_EXECUTABLE_BYTES;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use ownmesh_exec::{classify_command_kind_in_dir, CommandKind, RunRequest};
+use ownmesh_exec::{CommandKind, RunRequest};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use sha2::{Digest, Sha256};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -35,6 +33,9 @@ use tokio::sync::watch;
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::sync::Semaphore;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod staging;
 
 /// Default relative name for the capability signing key (broker-only).
 pub const CAPABILITY_SIGNING_FILE: &str = "broker.cap.signing";
@@ -827,7 +828,7 @@ pub async fn run_broker(cfg: BrokerServeConfig) -> Result<(), String> {
                 "unsupported: production broker requires UnixSocket IPC (fail-closed)".into(),
             );
         };
-        return run_linux_broker(cfg, path).await;
+        return run_unix_broker(cfg, path).await;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -853,21 +854,80 @@ struct ProductionState {
     /// Root-only immutable executable copies. The runner never uses an
     /// executable pathname supplied by the unprivileged peer.
     staging_dir: PathBuf,
-    active: AsyncMutex<HashMap<String, ActiveExecution>>,
+    active: StdMutex<HashMap<String, ActiveExecution>>,
+    execute_slots: Semaphore,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ProductionState {
+    async fn with_ledger<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut ReplayLedger) -> Result<T, ReplayLedgerError> + Send + 'static,
+    ) -> Result<T, String> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut ledger = state
+                .ledger
+                .lock()
+                .map_err(|_| "replay ledger lock poisoned")?;
+            f(&mut ledger).map_err(|error| replay_error(&error))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ActiveGuard<'a> {
+    active: &'a StdMutex<HashMap<String, ActiveExecution>>,
+    nonce: &'a str,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(self.nonce);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct SocketGuard<'a> {
+    path: &'a Path,
+    identity: (u64, u64),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for SocketGuard<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(self.path)
+            .is_ok_and(|md| self.identity == (md.dev(), md.ino()))
+        {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ActiveExecution {
     request_id: String,
     operation_id: String,
-    nonce: String,
     facts_digest: String,
     peer: ownmesh_broker_client::PeerProcessBindV2,
     cancel: watch::Sender<bool>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn run_linux_broker(cfg: BrokerServeConfig, socket_path: PathBuf) -> Result<(), String> {
+async fn run_unix_broker(cfg: BrokerServeConfig, socket_path: PathBuf) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::task::JoinSet;
+
+    let mut term = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     if let Some(addr_file) = &cfg.addr_file {
         return Err(format!(
             "addr_file {} is unsupported for production broker; do not publish a mutable endpoint marker",
@@ -877,7 +937,7 @@ async fn run_linux_broker(cfg: BrokerServeConfig, socket_path: PathBuf) -> Resul
     let daemon_uid = validate_daemon_dac_policy(cfg.socket_security, &cfg.allowed_uids)?;
     ensure_broker_key_separation(&cfg.secret_file, &cfg.signing_key_file)?;
     let policy = peer::load_trusted_peer_policy(&cfg.trusted_executable, cfg.allowed_uids.clone())?;
-    prepare_linux_socket_path(&socket_path, cfg.socket_security)?;
+    prepare_unix_socket_path(&socket_path, cfg.socket_security)?;
     let secret =
         load_or_create_request_secret(&cfg.secret_file, daemon_uid, cfg.socket_security.group_gid)?;
     let (signing_key, verify_key) = load_or_create_capability_keys(&cfg.signing_key_file)?;
@@ -892,9 +952,14 @@ async fn run_linux_broker(cfg: BrokerServeConfig, socket_path: PathBuf) -> Resul
     let ledger_path = cfg.signing_key_file.with_file_name("replay-ledger.json");
     let ledger = ReplayLedger::open(ledger_path, 16_384).map_err(|error| replay_error(&error))?;
     let staging_dir = cfg.signing_key_file.with_file_name("staged");
-    prepare_staging_dir(&staging_dir)?;
+    staging::prepare_staging_dir(&staging_dir)?;
     let listener = tokio::net::UnixListener::bind(&socket_path)
         .map_err(|error| format!("bind broker socket {}: {error}", socket_path.display()))?;
+    let md = std::fs::symlink_metadata(&socket_path).map_err(|error| error.to_string())?;
+    let socket = SocketGuard {
+        path: &socket_path,
+        identity: (md.dev(), md.ino()),
+    };
     apply_linux_socket_custody(&socket_path, cfg.socket_security)?;
     let state = Arc::new(ProductionState {
         secret,
@@ -904,58 +969,82 @@ async fn run_linux_broker(cfg: BrokerServeConfig, socket_path: PathBuf) -> Resul
         broker_key_id,
         ledger: StdMutex::new(ledger),
         staging_dir,
-        active: AsyncMutex::new(HashMap::new()),
+        active: StdMutex::new(HashMap::new()),
+        execute_slots: Semaphore::new(16),
     });
-    // A full broker returns a bounded error rather than allowing an attacker to
-    // create unbounded pending local IPC tasks.
-    let concurrency = Arc::new(Semaphore::new(16));
-    loop {
-        let (mut stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
-        let Ok(permit) = Arc::clone(&concurrency).try_acquire_owned() else {
-            let _ = write_v2_resp(
-                &mut stream,
-                &BrokerResponseV2 {
-                    request_id: "unknown".into(),
-                    ok: false,
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    error: Some("broker busy; bounded concurrency limit reached".into()),
-                    timed_out: false,
-                    cancelled: false,
-                    truncated: false,
-                    duration_ms: 0,
-                },
-            )
-            .await;
+    // Execute saturation cannot consume all connection slots. On connection
+    // saturation drop the stream without doing any peer-controlled work here.
+    let connections = Arc::new(Semaphore::new(64));
+    let (shutdown, _) = watch::channel(false);
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        let stream = tokio::select! {
+            biased;
+            _ = term.recv() => break Ok(()),
+            _ = interrupt.recv() => break Ok(()),
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => break Err(error.to_string()),
+            },
+        };
+        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
             continue;
         };
         let policy = policy.clone();
         let state = Arc::clone(&state);
-        tokio::spawn(async move {
+        let stop = shutdown.subscribe();
+        tasks.spawn(async move {
             let _permit = permit;
-            let response = handle_linux_production_connection(&mut stream, &policy, state).await;
-            let _ = write_v2_resp(&mut stream, &response).await;
+            let mut reader = BufReader::new(stream);
+            let response = handle_unix_connection(&mut reader, &policy, state, stop).await;
+            let _ = write_v2_resp(reader.get_mut(), &response).await;
         });
-    }
+    };
+    drop(listener);
+    drop(socket);
+    shutdown.send_replace(true);
+    // Give running children time to be cancelled and reaped before aborting tasks.
+    let _ = tokio::time::timeout(BROKER_IO_TIMEOUT, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    result
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn handle_linux_production_connection(
-    stream: &mut tokio::net::UnixStream,
+async fn authorize_unix_connection(
+    stream: &tokio::net::UnixStream,
+    policy: &crate::peer::TrustedPeerPolicy,
+) -> Result<peer::AuthorizedPeer, String> {
+    use std::os::fd::AsFd;
+
+    let socket = stream
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| e.to_string())?;
+    let policy = policy.clone();
+    tokio::task::spawn_blocking(move || peer::authorize_unix_peer(&socket, &policy))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn handle_unix_connection(
+    reader: &mut BufReader<tokio::net::UnixStream>,
     policy: &crate::peer::TrustedPeerPolicy,
     state: Arc<ProductionState>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> BrokerResponseV2 {
     let request_id = "unknown".to_string();
     let started = std::time::Instant::now();
     let result: Result<BrokerResponseV2, String> = async {
-        let accepted = peer::authorize_unix_peer(stream, policy)?;
-        let bytes = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            read_bounded_v2_frame(stream),
-        )
-        .await
-        .map_err(|_| "broker request frame timed out".to_string())??;
+        let accepted = authorize_unix_connection(reader.get_ref(), policy).await?;
+        let bytes = tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => return Err("broker is shutting down".into()),
+            result = tokio::time::timeout(BROKER_IO_TIMEOUT, read_bounded_v2_frame(reader)) =>
+                result.map_err(|_| "broker request frame timed out")??,
+        };
         let intent = parse_broker_wire_intent_v2(&bytes).map_err(|error| error.to_string())?;
         if let BrokerWireIntentV2::Cancel(cancel) = intent {
             verify_cancel_intent_v2_message_auth(&state.secret, &cancel, crate::now_unix())
@@ -972,48 +1061,43 @@ async fn handle_linux_production_connection(
                 ]
                 .concat(),
             ));
+            let nonce = cancel.nonce.clone();
+            let digest = cancel_digest.clone();
+            let expires = cancel.expires_at_unix;
             state
-                .ledger
-                .lock()
-                .map_err(|_| "replay ledger lock poisoned".to_string())?
-                .reserve(
-                    &cancel.nonce,
-                    &cancel_digest,
-                    cancel.expires_at_unix,
-                    crate::now_unix(),
-                )
-                .map_err(|error| replay_error(&error))?;
-            let refreshed = peer::authorize_unix_peer(stream, policy)?;
+                .with_ledger(move |ledger| ledger.reserve(&nonce, &digest, expires, now_unix()))
+                .await?;
+            let refreshed = authorize_unix_connection(reader.get_ref(), policy).await?;
             accepted.validate_refresh(&refreshed)?;
             let peer = refreshed.process_bind_v2();
-            let active = state.active.lock().await;
-            let target = active.get(&cancel.target_nonce).ok_or_else(|| {
-                "cancel target is not an active prepared intent (fail-closed)".to_string()
-            })?;
-            if target.request_id != cancel.target_request_id
-                || target.operation_id != cancel.target_operation_id
-                || target.nonce != cancel.target_nonce
-                || target.facts_digest != cancel.target_facts_digest
-                || target.peer != peer
-            {
-                return Err("cancel fence or OS peer identity mismatch (fail-closed)".into());
-            }
+            let cancel_tx = {
+                let active = state
+                    .active
+                    .lock()
+                    .map_err(|_| "active execution lock poisoned")?;
+                let target = active.get(&cancel.target_nonce).ok_or_else(|| {
+                    "cancel target is not an active prepared intent (fail-closed)".to_string()
+                })?;
+                if target.request_id != cancel.target_request_id
+                    || target.operation_id != cancel.target_operation_id
+                    || target.facts_digest != cancel.target_facts_digest
+                    || target.peer != peer
+                {
+                    return Err("cancel fence or OS peer identity mismatch (fail-closed)".into());
+                }
+                target.cancel.clone()
+            };
+            let nonce = cancel.nonce.clone();
+            let digest = cancel_digest.clone();
             state
-                .ledger
-                .lock()
-                .map_err(|_| "replay ledger lock poisoned".to_string())?
-                .mark_spawned(&cancel.nonce, &cancel_digest, None)
-                .map_err(|error| replay_error(&error))?;
-            target
-                .cancel
+                .with_ledger(move |ledger| ledger.mark_spawned(&nonce, &digest, None))
+                .await?;
+            cancel_tx
                 .send(true)
-                .map_err(|_| "active process cancel watch unavailable".to_string())?;
+                .map_err(|_| "active process cancel watch unavailable")?;
             state
-                .ledger
-                .lock()
-                .map_err(|_| "replay ledger lock poisoned".to_string())?
-                .mark_completed(&cancel.nonce, &cancel_digest)
-                .map_err(|error| replay_error(&error))?;
+                .with_ledger(move |ledger| ledger.mark_completed(&cancel.nonce, &cancel_digest))
+                .await?;
             return Ok(BrokerResponseV2 {
                 request_id: cancel.request_id,
                 ok: true,
@@ -1032,11 +1116,20 @@ async fn handle_linux_production_connection(
         };
         verify_execute_intent_v2_message_auth(&state.secret, &execute, crate::now_unix())
             .map_err(|error| error.to_string())?;
-        let refreshed = peer::authorize_unix_peer(stream, policy)?;
+        let _execute_permit = state
+            .execute_slots
+            .try_acquire()
+            .map_err(|_| "broker busy; execute limit reached")?;
+        let staging_dir = state.staging_dir.clone();
+        let (external, staged) = tokio::task::spawn_blocking(move || {
+            let external = execute.into_unprepared_request();
+            staging::stage_executable(&external, &staging_dir).map(|staged| (external, staged))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let refreshed = authorize_unix_connection(reader.get_ref(), policy).await?;
         accepted.validate_refresh(&refreshed)?;
         let peer = refreshed.process_bind_v2();
-        let external = execute.into_unprepared_request();
-        let staged = stage_linux_executable(&external, &state.staging_dir)?;
         let now = crate::now_unix();
         let capability = CapabilityTokenV2::issue(
             &state.signing_key,
@@ -1050,7 +1143,7 @@ async fn handle_linux_production_connection(
             now,
             external.expires_at_unix.saturating_sub(now),
         );
-        let mut internal = external.clone();
+        let mut internal = external;
         internal.capability = Some(capability);
         verify_capability_v2(
             &state.verify_key,
@@ -1061,57 +1154,60 @@ async fn handle_linux_production_connection(
             now,
         )
         .map_err(|error| error.to_string())?;
-        state
-            .ledger
-            .lock()
-            .map_err(|_| "replay ledger lock poisoned".to_string())?
-            .reserve_verified_request(&internal, now)
-            .map_err(|error| replay_error(&error))?;
         let digest = operation_facts_digest(&internal.facts);
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        state.active.lock().await.insert(
-            internal.nonce.clone(),
-            ActiveExecution {
-                request_id: internal.request_id.clone(),
-                operation_id: internal.operation_id.clone(),
-                nonce: internal.nonce.clone(),
-                facts_digest: digest.clone(),
-                peer: peer.clone(),
-                cancel: cancel_tx,
-            },
-        );
         // Persist the side-effect boundary before the runner may spawn. A crash
         // after this point remains blocked as spawned_uncertain on restart.
+        let (internal, digest) = state
+            .with_ledger(move |ledger| {
+                ledger.reserve_verified_request(&internal, now_unix())?;
+                ledger.mark_spawned(&internal.nonce, &digest, None)?;
+                Ok((internal, digest))
+            })
+            .await?;
         state
-            .ledger
+            .active
             .lock()
-            .map_err(|_| "replay ledger lock poisoned".to_string())?
-            .mark_spawned(&internal.nonce, &digest, None)
-            .map_err(|error| replay_error(&error))?;
+            .map_err(|_| "active execution lock poisoned")?
+            .insert(
+                internal.nonce.clone(),
+                ActiveExecution {
+                    request_id: internal.request_id.clone(),
+                    operation_id: internal.operation_id.clone(),
+                    facts_digest: digest.clone(),
+                    peer,
+                    cancel: cancel_tx.clone(),
+                },
+            );
+        let active = ActiveGuard {
+            active: &state.active,
+            nonce: &internal.nonce,
+        };
         // The Execute connection remains part of the authorization boundary
         // until its response has been produced.  A separate connection may
         // carry an exact CancelIntent, but EOF/reset (or any unexpected second
         // frame) on this one cancels the whole process tree as well.
-        let mut run = Box::pin(run_v2_elevated(&internal, &staged.path, Some(cancel_rx)));
-        let mut disconnect = Box::pin(wait_for_execute_disconnect(stream));
-        let mut response = tokio::select! {
-            response = &mut run => response,
-            () = &mut disconnect => {
-                let _ = state.active.lock().await.get(&internal.nonce)
-                    .map(|active| active.cancel.send(true));
-                run.await
+        let mut response = {
+            let run = run_v2_elevated(&internal, &staged.0, Some(cancel_rx));
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                () = async { let _ = shutdown.wait_for(|stop| *stop).await; } => {
+                    let _ = cancel_tx.send(true);
+                    run.await
+                }
+                _ = reader.fill_buf() => {
+                    let _ = cancel_tx.send(true);
+                    run.await
+                }
+                response = &mut run => response,
             }
         };
-        state.active.lock().await.remove(&internal.nonce);
-        // The broker owns this exact stage path. Best-effort cleanup is safe
-        // only after the running child has been awaited; an uncertain ledger
-        // entry never triggers execution during crash recovery.
-        let _ = std::fs::remove_file(&staged.path);
+        drop(active);
+        drop(staged);
         if let Err(error) = state
-            .ledger
-            .lock()
-            .map_err(|_| "replay ledger lock poisoned".to_string())?
-            .mark_completed(&internal.nonce, &digest)
+            .with_ledger(move |ledger| ledger.mark_completed(&internal.nonce, &digest))
+            .await
         {
             response.ok = false;
             response.error = Some(format!("durable ledger finalize failed: {error}"));
@@ -1139,25 +1235,29 @@ fn replay_error(error: &ReplayLedgerError) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn read_bounded_v2_frame(stream: &mut tokio::net::UnixStream) -> Result<Vec<u8>, String> {
+const BROKER_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn read_bounded_v2_frame(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<Vec<u8>, String> {
     use tokio::io::AsyncReadExt;
-    let mut frame = Vec::with_capacity(MAX_BROKER_REQUEST_BYTES.min(4096));
-    let mut byte = [0_u8; 1];
-    loop {
-        let read = stream
-            .read(&mut byte)
-            .await
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
-            return Err("broker peer closed before request frame".into());
-        }
-        if byte[0] == b'\n' {
-            return Ok(frame);
-        }
-        if frame.len() >= MAX_BROKER_REQUEST_BYTES {
-            return Err("broker request frame exceeds byte limit".into());
-        }
-        frame.push(byte[0]);
+    // V2 wire frames end in a newline, not a length prefix. Retain the reader
+    // so any buffered bytes past the newline still trigger Execute cancellation.
+    let limit = MAX_BROKER_REQUEST_BYTES + 1;
+    let mut frame = Vec::new();
+    reader
+        .take(limit as u64)
+        .read_until(b'\n', &mut frame)
+        .await
+        .map_err(|error| error.to_string())?;
+    if frame.last() == Some(&b'\n') {
+        frame.pop();
+        Ok(frame)
+    } else if frame.len() == limit {
+        Err("broker request frame exceeds byte limit".into())
+    } else {
+        Err("broker peer closed before request frame".into())
     }
 }
 
@@ -1166,28 +1266,15 @@ fn elapsed_ms(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Wait for closure after the one accepted Execute frame.  We intentionally
-/// treat post-frame input as a disconnect-equivalent: an Execute connection
-/// cannot smuggle a second operation while a privileged child is alive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn wait_for_execute_disconnect(stream: &tokio::net::UnixStream) {
-    loop {
-        if stream.readable().await.is_err() {
-            return;
-        }
-        let mut byte = [0_u8; 1];
-        if !matches!(
-            stream.try_read(&mut byte),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-        ) {
-            return;
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn prepare_linux_socket_path(path: &Path, expected: UnixSocketSecurity) -> Result<(), String> {
+pub(crate) fn prepare_unix_socket_path(
+    path: &Path,
+    expected: UnixSocketSecurity,
+) -> Result<(), String> {
+    use rustix::io::{fcntl_setfd, ioctl_fionbio, FdFlags};
+    use rustix::net::{connect, socket, AddressFamily, SocketAddrUnix, SocketType};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
     let parent = path
         .parent()
         .ok_or_else(|| "broker socket requires a root-controlled parent".to_string())?;
@@ -1219,6 +1306,18 @@ fn prepare_linux_socket_path(path: &Path, expected: UnixSocketSecurity) -> Resul
                 },
                 expected,
             )?;
+            let probe =
+                socket(AddressFamily::UNIX, SocketType::STREAM, None).map_err(|e| e.to_string())?;
+            fcntl_setfd(&probe, FdFlags::CLOEXEC)
+                .and_then(|()| ioctl_fionbio(&probe, true))
+                .map_err(|e| e.to_string())?;
+            let addr = SocketAddrUnix::new(path).map_err(|error| error.to_string())?;
+            if connect(probe, &addr) != Err(rustix::io::Errno::CONNREFUSED) {
+                return Err(
+                    "refusing to unlink a broker socket that is not confirmed stale (fail-closed)"
+                        .into(),
+                );
+            }
             std::fs::remove_file(path).map_err(|error| {
                 format!("remove stale broker socket {}: {error}", path.display())
             })?;
@@ -1255,242 +1354,24 @@ fn apply_linux_socket_custody(path: &Path, expected: UnixSocketSecurity) -> Resu
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-struct StagedExecutable {
-    path: PathBuf,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn prepare_staging_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    match std::fs::create_dir(path) {
-        Ok(()) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(format!(
-                "create broker staging directory {}: {error}",
-                path.display()
-            ))
-        }
-    }
-    let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !md.file_type().is_dir()
-        || md.file_type().is_symlink()
-        || md.uid() != 0
-        || md.mode() & 0o077 != 0
-    {
-        return Err(
-            "broker staging directory must be root-owned private non-symlink (fail-closed)".into(),
-        );
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn stage_linux_executable(
-    request: &BrokerRequestV2,
-    staging_dir: &Path,
-) -> Result<StagedExecutable, String> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-
-    let facts = &request.facts;
-    if facts.canonical_cwd.is_some() {
-        return Err("non-None cwd is unsupported for privileged broker execution; safe pinned cwd handoff is not implemented".into());
-    }
-    let source = Path::new(&facts.executable.canonical_path);
-    if !source.is_absolute() {
-        return Err("source executable must be absolute (fail-closed)".into());
-    }
-    let mut input = open_pinned_unix_source(source)?;
-    let before = input.metadata().map_err(|e| e.to_string())?;
-    if !before.file_type().is_file()
-        || before.len() != facts.executable.image_len
-        || before.len() > MAX_STRUCTURED_EXECUTABLE_BYTES
-    {
-        return Err("source executable type or bounded length changed (fail-closed)".into());
-    }
-    let stage = staging_dir.join(format!("exec-{}", uuid::Uuid::new_v4().simple()));
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o500)
-        .open(&stage)
-        .map_err(|e| format!("create private staged executable: {e}"))?;
-    let copy = (|| -> Result<(), String> {
-        let mut hash = Sha256::new();
-        let mut total = 0_u64;
-        let mut buf = [0_u8; 8192];
-        loop {
-            let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            total = total
-                .checked_add(n as u64)
-                .ok_or_else(|| "source executable length overflow".to_string())?;
-            if total > MAX_STRUCTURED_EXECUTABLE_BYTES {
-                return Err("source executable exceeds staging bound".into());
-            }
-            hash.update(&buf[..n]);
-            output.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        }
-        output.sync_all().map_err(|e| e.to_string())?;
-        let after = input.metadata().map_err(|e| e.to_string())?;
-        if after.dev() != before.dev()
-            || after.ino() != before.ino()
-            || after.len() != before.len()
-            || total != facts.executable.image_len
-            || hex::encode(hash.finalize()) != facts.executable.image_sha256
-        {
-            return Err("pinned source executable identity/hash mismatch (fail-closed)".into());
-        }
-        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o500))
-            .map_err(|e| e.to_string())?;
-        let staged = std::fs::symlink_metadata(&stage).map_err(|e| e.to_string())?;
-        if !staged.file_type().is_file()
-            || staged.file_type().is_symlink()
-            || staged.uid() != 0
-            || staged.mode() & 0o277 != 0
-            || staged.len() != total
-        {
-            return Err("staged executable lost root-only immutable custody".into());
-        }
-        Ok(())
-    })();
-    if copy.is_err() {
-        let _ = std::fs::remove_file(&stage);
-    }
-    copy?;
-    Ok(StagedExecutable { path: stage })
-}
-
-#[cfg(target_os = "linux")]
-fn open_pinned_unix_source(path: &Path) -> Result<std::fs::File, String> {
-    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
-    let fd = openat2(
-        CWD,
-        path.as_os_str().as_encoded_bytes(),
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-    )
-    .map_err(|e| format!("openat2 pinned source executable: {e}"))?;
-    Ok(std::fs::File::from(fd))
-}
-
-/// Open every macOS pathname component relative to the retained parent. This
-/// is the `openat2(RESOLVE_NO_SYMLINKS)` equivalent available on Darwin.
-#[cfg(target_os = "macos")]
-fn open_pinned_unix_source(path: &Path) -> Result<std::fs::File, String> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-
-    if !path.is_absolute() {
-        return Err("macOS executable path must be absolute (fail-closed)".into());
-    }
-    let parts = path
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => Some(Ok(name)),
-            std::path::Component::RootDir => None,
-            _ => Some(Err(
-                "macOS executable path contains a non-normal component (fail-closed)".to_string(),
-            )),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if parts.is_empty() || parts.len() > 128 {
-        return Err("macOS executable path component count is invalid".into());
-    }
-    let mut current =
-        std::fs::File::open("/").map_err(|error| format!("open macOS filesystem root: {error}"))?;
-    for (index, part) in parts.iter().enumerate() {
-        let part = CString::new(part.as_bytes())
-            .map_err(|_| "macOS executable path contains NUL".to_string())?;
-        let final_component = index + 1 == parts.len();
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | if final_component {
-                0
-            } else {
-                libc::O_DIRECTORY
-            };
-        // SAFETY: `current` is an owned live directory descriptor, `part` is a
-        // NUL-terminated single component, and a successful fd is immediately
-        // transferred into exactly one `File` owner.
-        let fd = unsafe { libc::openat(current.as_raw_fd(), part.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(format!(
-                "openat no-follow macOS executable component: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `fd` is a new successful descriptor owned by this scope.
-        let next = unsafe { std::fs::File::from_raw_fd(fd) };
-        let metadata = next.metadata().map_err(|error| error.to_string())?;
-        if (!final_component && !metadata.is_dir()) || (final_component && !metadata.is_file()) {
-            return Err("macOS executable component has unexpected type (fail-closed)".into());
-        }
-        current = next;
-    }
-    Ok(current)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_v2_elevated(
     request: &BrokerRequestV2,
     staged_program: &Path,
     cancel: Option<watch::Receiver<bool>>,
 ) -> BrokerResponseV2 {
     let facts = &request.facts;
-    if facts.canonical_cwd.is_some() {
-        return BrokerResponseV2 {
-            request_id: request.request_id.clone(),
-            ok: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: Some("non-None cwd is unsupported for privileged broker execution".into()),
-            timed_out: false,
-            cancelled: false,
-            truncated: false,
-            duration_ms: 0,
-        };
-    }
-    let cwd = None;
-    if classify_command_kind_in_dir(
-        CommandKind::Structured,
-        staged_program.to_string_lossy().as_ref(),
-        &facts.argv[1..],
-        cwd.as_deref(),
-    ) != CommandKind::Structured
-    {
-        return BrokerResponseV2 {
-            request_id: request.request_id.clone(),
-            ok: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: Some("shell-classified executable is forbidden in broker v2".into()),
-            timed_out: false,
-            cancelled: false,
-            truncated: false,
-            duration_ms: 0,
-        };
-    }
     let result = ownmesh_exec::run_command_cancellable(
         &RunRequest {
             kind: CommandKind::Structured,
             program: staged_program.display().to_string(),
             args: facts.argv[1..].to_vec(),
-            cwd,
+            cwd: None,
             env: facts.sanitized_env.clone().into_iter().collect(),
             stdin: None,
             timeout_ms: Some(facts.timeout_ms),
             max_output_bytes: facts.max_output_bytes,
             idempotency_key: None,
+            sandbox: None,
         },
         None,
         cancel,
@@ -1628,16 +1509,37 @@ async fn write_v2_resp<W: AsyncWriteExt + Unpin>(
 ) -> Result<(), String> {
     let mut out = serde_json::to_string(response).map_err(|e| e.to_string())?;
     out.push('\n');
-    writer
-        .write_all(out.as_bytes())
+    tokio::time::timeout(BROKER_IO_TIMEOUT, writer.write_all(out.as_bytes()))
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .map_err(|_| "broker response write timed out".to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn broker_frame_is_bounded_and_retains_buffered_trailing_data() {
+        let mut reader = BufReader::new(&b"first\ntrailing"[..]);
+        assert_eq!(read_bounded_v2_frame(&mut reader).await.unwrap(), b"first");
+        assert_eq!(reader.buffer(), b"trailing");
+
+        let mut bytes = vec![b'x'; MAX_BROKER_REQUEST_BYTES];
+        bytes.push(b'\n');
+        let mut reader = BufReader::new(bytes.as_slice());
+        assert_eq!(
+            read_bounded_v2_frame(&mut reader).await.unwrap().len(),
+            MAX_BROKER_REQUEST_BYTES
+        );
+        *bytes.last_mut().unwrap() = b'x';
+        let mut reader = BufReader::new(bytes.as_slice());
+        assert!(read_bounded_v2_frame(&mut reader)
+            .await
+            .unwrap_err()
+            .contains("byte limit"));
+    }
 
     #[test]
     fn elevated_output_is_drained_but_retained_with_a_hard_cap() {

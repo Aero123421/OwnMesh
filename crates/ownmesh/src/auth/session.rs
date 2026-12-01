@@ -261,20 +261,14 @@ fn assert_no_plaintext_tokens(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Durable temp-file + fsync + rename replacement of the session file.
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("session path has no parent"))?;
     std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("auth_session")
-    ));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    ownmesh_persist::write_atomically(path, data)
+        .map_err(|err| anyhow!("write {}: {err}", path.display()))
 }
 
 #[cfg(test)]

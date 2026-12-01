@@ -36,7 +36,7 @@ where
         return Err(ExitCode::UsageConfig);
     }
     if args
-        .timeout_ms
+        .effective_timeout_ms()
         .is_some_and(|value| value == 0 || value > MAX_REMOTE_TIMEOUT_MS)
     {
         return emit_validation(cli, "timeout-ms must be between 1 and 3600000");
@@ -78,7 +78,7 @@ where
                     "command": args.command[0],
                     "cwd": args.cwd,
                     "idempotency_key": idempotency_key,
-                    "timeout_ms": args.timeout_ms,
+                    "timeout_ms": args.effective_timeout_ms(),
                     "async": false,
                 }),
             )
@@ -91,7 +91,7 @@ where
                     "args": &args.command[1..],
                     "cwd": args.cwd,
                     "idempotency_key": idempotency_key,
-                    "timeout_ms": args.timeout_ms,
+                    "timeout_ms": args.effective_timeout_ms(),
                     "elevated": args.elevated,
                     "async": false,
                 }),
@@ -103,13 +103,17 @@ where
                 .expect("payload object")
                 .remove("cwd");
         }
-        if args.timeout_ms.is_none() {
+        if args.effective_timeout_ms().is_none() {
             payload
                 .as_object_mut()
                 .expect("payload object")
                 .remove("timeout_ms");
         }
-        let wait = Duration::from_millis(args.timeout_ms.unwrap_or(30_000).saturating_add(30_000));
+        let wait = Duration::from_millis(
+            args.effective_timeout_ms()
+                .unwrap_or(30_000)
+                .saturating_add(30_000),
+        );
         let value = call_remote(tool, device, payload, wait)?;
         return render_remote_exec(cli, tool, &value);
     }
@@ -120,7 +124,7 @@ where
         "args": rest,
         "cwd": args.cwd,
         "kind": if args.raw_shell { "raw_shell" } else { "structured" },
-        "timeout_ms": args.timeout_ms,
+        "timeout_ms": args.effective_timeout_ms(),
         "elevated": args.elevated,
         "idempotency_key": args.idempotency_key,
     });
@@ -388,6 +392,7 @@ mod tests {
             idempotency_key: None,
             raw_shell: false,
             timeout_ms: None,
+            timeout: None,
             elevated: true,
             command: vec!["echo".into(), "hi".into()],
         };

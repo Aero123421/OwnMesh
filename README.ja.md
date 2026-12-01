@@ -1,5 +1,10 @@
 # OwnMesh
 
+[![CI](https://github.com/Aero123421/OwnMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Aero123421/OwnMesh/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![Release](https://img.shields.io/github/v/release/Aero123421/OwnMesh)](https://github.com/Aero123421/OwnMesh/releases/latest)
+[![MSRV: 1.92](https://img.shields.io/badge/MSRV-1.92-orange.svg)](./rust-toolchain.toml)
+
 OwnMesh は、ChatGPT などの AI クライアントから、自分の Windows / macOS /
 Linux マシンを使えるようにするソフトウェアです。すべてセルフホストです。
 各デバイスにはオープンソースの Agent を入れ、コントロールプレーンは
@@ -7,8 +12,24 @@ Linux マシンを使えるようにするソフトウェアです。すべて�
 ベンダー管理のサービスはなく、テレメトリも送信もありません。
 
 AI オーケストレータでもリモートデスクトップでもありません。ローカルの
-Agent はユーザー権限で動作し、特権処理は任意導入の別プロセス(ネットワーク
-アクセスなしのブローカー)だけが担当します。
+Agent はユーザー権限で動作し、特権処理は任意導入の別プロセス（ネットワーク
+アクセスなしのブローカー）だけが担当します。
+
+## アーキテクチャ
+
+```mermaid
+flowchart LR
+  Client["AI クライアント\n(ChatGPT / MCP)"]
+  CP["Cloudflare コントロールプレーン\n(Workers / D1 / DO / R2*)"]
+  Local["ローカル ownmeshd\n(ポリシー / ワークスペース管理)"]
+  Broker["ownmesh-broker\n(任意導入・ネットワークレス)"]
+
+  Client <-->|"HTTPS + OAuth 2.1 / Passkey"| CP
+  CP <-->|"認証済み Device WebSocket"| Local
+  Local -. "ローカル IPC (MAC + Nonce)" .-> Broker
+```
+
+*\*クラウドファイルリレー（R2）は既定 OFF です。明示的に転送しない限り、ファイル・コマンド出力・ログはローカルに留まります。クレート構成とセキュリティ境界の詳細は [`ARCHITECTURE.md`](./ARCHITECTURE.md) を参照してください。*
 
 ## できること
 
@@ -25,7 +46,14 @@ Agent はユーザー権限で動作し、特権処理は任意導入の別プ�
   [`release/SUPPORTED_SURFACES.json`](./release/SUPPORTED_SURFACES.json)
   に正本があります。
 
-## インストール
+## クイックスタート
+
+### 前提条件
+
+- **コントロールプレーン導入:** [Node.js](https://nodejs.org/) `>= 22.6`、`pnpm`（Corepack 経由の `9.15.0`）、[Cloudflare](https://dash.cloudflare.com/) アカウント
+- **ローカルマシン:** Linux / macOS / Windows（署名済みバイナリをインストーラで導入、ソースビルド時は Rust `1.92`）
+
+### 1. マシンに OwnMesh をインストールする
 
 Linux / macOS:
 
@@ -41,18 +69,14 @@ $p="$env:TEMP\ownmesh-installer.ps1"; Invoke-WebRequest https://github.com/Aero1
 
 どちらの installer も、署名と checksum の検証が通ってからインストールしま
 す。macOS の 1 行インストールは署名検証用の `minisign` を Homebrew で取得
-します(`minisign` を自分で入れるか `OWNMESH_MINISIGN` で指定すれば不要)。
+します（`minisign` を自分で入れるか `OWNMESH_MINISIGN` で指定すれば不要）。
 Linux では見つからない場合に hash 固定の `minisign` を取得します。
 
 手動で確認したい場合は、installer 本体と `SHA256SUMS`、`SHA256SUMS.minisig`
-をダウンロードし、実行前に検証してください。
-
-公開鍵は、検証対象のリリースではなくリポジトリのクローンから取ってくださ
-い。リリース資産は自分自身を保証できません。
-[`docs/release-keys/minisign.pub`](./docs/release-keys/minisign.pub)、
-key ID `C596813EFB0946A4` を確認します。同じ鍵が installer と
-`ownmesh update` にも埋め込まれており、3 経路が同一の trust root を共有し
-ます。
+をダウンロードし、実行前に検証してください。公開鍵は検証対象のリリースでは
+なくリポジトリのクローンから取ってください（リリース資産は自分自身を保証で
+きません）: [`docs/release-keys/minisign.pub`](./docs/release-keys/minisign.pub)、
+key ID `C596813EFB0946A4`。
 
 初回インストール後の更新は、全 OS 共通で 1 コマンドです。
 
@@ -65,25 +89,27 @@ ownmesh update
 `ownmesh update status` で見られます。Homebrew 管理下では引き続き
 `brew upgrade ownmesh` を使います。
 
-## セットアップ
+### 2. コントロールプレーンを導入する
 
-### 1. コントロールプレーンを導入する
-
-以降の手順で URL が必要になるため、最初に行います。
+リポジトリをクローンし、guided deploy を実行します（`Node >=22.6` と `pnpm` が必要です）:
 
 ```bash
-cd packages/control-plane && corepack enable && pnpm install --frozen-lockfile && pnpm run deploy:guided
+git clone https://github.com/Aero123421/OwnMesh.git
+cd OwnMesh/packages/control-plane
+corepack enable
+pnpm install --frozen-lockfile
+pnpm run deploy:guided
 ```
 
 guided deploy は D1 の作成/再利用、migration、Worker deploy、secret 設定を
 行い、オーナーログイン URL と ChatGPT MCP URL、そして次のコマンドを表示し
 ます。詳細は
 [`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md) と
-[`docs/chatgpt-connection.md`](./docs/chatgpt-connection.md)。
+[`docs/chatgpt-connection.md`](./docs/chatgpt-connection.md) を参照してください。
 
-### 2. マシンを接続する
+### 3. マシンを接続する
 
-デスクトップなら TUI を起動して「Finish setup」を選びます。
+デスクトップなら TUI を起動して **Finish setup** を選びます。
 
 ```bash
 ownmesh
@@ -96,7 +122,7 @@ SSH やヘッドレス環境では、URL と短いコードが表示され、別
 ownmesh setup --control-plane-url https://your-worker.example --quickstart --device-login --non-interactive --force
 ```
 
-### 3. 確認する
+### 4. 確認する
 
 読み取り専用で、状態は変えません。`--check-network` を付けるとコントロー
 ルプレーンの `/health` も確認します。
@@ -139,8 +165,8 @@ sandbox ではありません。子 process 自体の隔離が必要な場合は
 sudo ownmesh privileged install && ownmesh service install
 ```
 
-(Windows では最初のコマンドを Administrator PowerShell で、次を通常ユーザー
-で実行します。)
+（Windows では最初のコマンドを Administrator PowerShell で、次を通常ユーザー
+で実行します。）
 
 - Full Access に隠れた hard deny はありません。選択した policy の
   allow/ask/deny は記載どおりに適用されます。
@@ -164,7 +190,7 @@ SBOM、GitHub build provenance が付きます。
 
 ## 開発
 
-Rust 1.92 / Node 22 / pnpm 9.15.0 をリポジトリ側で固定しています。品質ゲー
+Rust `1.92` / Node `>= 22.6` / `pnpm 9.15.0` をリポジトリ側で固定しています。品質ゲー
 ト:
 
 ```bash
@@ -178,20 +204,22 @@ pnpm -r typecheck
 pnpm -r lint
 ```
 
-セットアップと PR の方針は [CONTRIBUTING](./CONTRIBUTING.md) を参照。
+セットアップと PR の方針は [`CONTRIBUTING.md`](./CONTRIBUTING.md) を参照してください。
 
 ## ドキュメント
 
 - [English README](./README.md)
+- [アーキテクチャ](./ARCHITECTURE.md)
+- [変更履歴 (CHANGELOG)](./CHANGELOG.md)
 - [公開サーフェス](./release/SUPPORTED_SURFACES.json)
 - [初期設定とサービス](./docs/onboarding.md)
 - [Cloudflare deployment](./docs/deploy-cloudflare.md)
 - [ChatGPT connection](./docs/chatgpt-connection.md)
 - [Threat model](./docs/THREAT_MODEL.md)
+- [セキュリティポリシー](./SECURITY.md)
 - [ロードマップ](./docs/ROADMAP.md) — 次に何をやり、何をやらないか
-- [v1.2.33 release notes](./docs/RELEASE_NOTES_v1.2.33.md)
-- [目標仕様](./OWNMESH_SPECIFICATION.ja.md) — 将来ロードマップの正本
+- [サポート](./SUPPORT.md)・[ガバナンス](./GOVERNANCE.md)・[メンテナ](./MAINTAINERS.md)
 
 ## ライセンス
 
-Apache License 2.0 — [LICENSE](./LICENSE)。
+Apache License 2.0 — [LICENSE](./LICENSE) および [NOTICE](./NOTICE) を参照してください。

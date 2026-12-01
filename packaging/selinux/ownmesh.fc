@@ -1,0 +1,6 @@
+# File contexts for the OwnMesh SELinux module (see ownmesh.te).
+/usr/lib/ownmesh/ownmesh-broker   --  gen_context(system_u:object_r:ownmesh_broker_exec_t,s0)
+/usr/(local/)?bin/ownmeshd        --  gen_context(system_u:object_r:ownmeshd_exec_t,s0)
+/etc/ownmesh(/.*)?                    gen_context(system_u:object_r:ownmesh_conf_t,s0)
+/var/lib/ownmesh/broker(/.*)?         gen_context(system_u:object_r:ownmesh_broker_var_lib_t,s0)
+/run/ownmesh(/.*)?                    gen_context(system_u:object_r:ownmesh_var_run_t,s0)

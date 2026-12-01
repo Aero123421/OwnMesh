@@ -24,7 +24,7 @@ test("refresh token reuse is detected and family revoked", async () => {
   __test.reset();
   const first = await __test.issueTokens("client", "user1", "ownmesh.read offline_access");
   const body1 = new URLSearchParams({
-    grant_type: "refresh_token",
+    grant_type: "refresh_token", client_id: "client",
     refresh_token: first.refresh_token,
   });
   const res1 = await __test.handleOAuthToken(
@@ -43,7 +43,7 @@ test("refresh token reuse is detected and family revoked", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: first.refresh_token,
       }),
     }),
@@ -59,7 +59,7 @@ test("refresh token reuse is detected and family revoked", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: rotated.refresh_token,
       }),
     }),
@@ -71,7 +71,7 @@ test("refresh token reuse is detected and family revoked", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client",
         refresh_token: first.refresh_token,
       }),
     }),
@@ -926,29 +926,27 @@ test("Issue #198: generic CIMD client consent never claims ChatGPT", async () =>
   assert.match(page, /Loopback redirect/);
 });
 
-test("Issue #198: ChatGPT stateless path keeps accurate ChatGPT copy", async () => {
+test("Issue #198: ChatGPT CIMD consent keeps accurate ChatGPT copy", async () => {
   const store = new MemoryStore();
   await store.ensureBootstrap();
   const clientId = "https://chatgpt.com/oauth/client.json";
   const redirect = "https://chatgpt.com/connector_platform_oauth_redirect";
-  await store.putClient({
-    client_id: clientId,
-    tenant_id: "ten_default",
-    client_name: "ChatGPT",
-    redirect_uris: [redirect],
-    created_at: new Date().toISOString(),
-  });
+  const fetchClientMetadata: typeof fetch = async (input) => {
+    assert.equal(String(input), clientId);
+    return Response.json({ client_id: clientId, client_name: "ChatGPT", redirect_uris: [redirect], token_endpoint_auth_method: "none" });
+  };
   const res = await handleAuthorize(
     new Request(
       `https://cp.test/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirect)}&code_challenge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&code_challenge_method=S256&scope=ownmesh.read&resource=${encodeURIComponent("https://cp.test/mcp")}`,
     ),
     store,
     "https://cp.test",
-    { principal: { id: "prin_owner", tenant_id: "ten_default" } },
+    { principal: { id: "prin_owner", tenant_id: "ten_default" }, fetchClientMetadata },
   );
   assert.equal(res.status, 200);
   const page = await res.text();
-  assert.match(page, /ChatGPT/);
+  assert.match(page, /ChatGPT stateless/);
+  assert.match(page, /Authorize ChatGPT/);
 });
 
 test("Issue #198: consent helpers bound names and classify provenance", () => {
@@ -1153,7 +1151,7 @@ test("Issue #195: resource binding is required and enforced end to end", async (
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client_res",
         refresh_token: tok.refresh_token!,
         resource: "https://cp.test/other",
       }),
@@ -1166,7 +1164,7 @@ test("Issue #195: resource binding is required and enforced end to end", async (
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        grant_type: "refresh_token",
+        grant_type: "refresh_token", client_id: "client_res",
         refresh_token: tok.refresh_token!,
         resource: "https://cp.test/mcp",
       }),

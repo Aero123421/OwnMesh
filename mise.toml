@@ -1,0 +1,12 @@
+# Local developer toolchain pins (Issues #382 / #383).
+# Rust toolchain version is pinned in rust-toolchain.toml (1.92.0).
+
+[tools]
+node = "22.14.0"
+pnpm = "9.15.0"
+python = "3.12"
+just = "latest"
+lefthook = "latest"
+gitleaks = "latest"
+cargo-nextest = "latest"
+cargo-deny = "latest"

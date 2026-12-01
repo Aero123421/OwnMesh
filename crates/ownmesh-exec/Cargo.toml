@@ -11,8 +11,8 @@ description = "ownmesh-exec"
 readme = "README.md"
 
 # Windows exposes the configured OEM code page only through a tiny FFI surface.
-# Linux descriptor execution also requires one pre_exec closure that performs
-# only safe nix::fexecve over preallocated values. Both are scoped by ADR 0013.
+# Linux descriptor execution uses one pre_exec callback and a preallocated
+# argv/envp for the exec calls. Both are scoped by ADR 0013.
 [lints.rust]
 unsafe_code = "allow"
 
@@ -32,7 +32,7 @@ sha2 = "0.10"
 hex = "0.4"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
+rustix = { version = "1", default-features = false, features = ["event", "fs", "process", "std"] }
 nix = { version = "0.28", default-features = false, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]

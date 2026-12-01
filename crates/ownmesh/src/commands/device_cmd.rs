@@ -15,7 +15,7 @@ use std::time::Duration;
 /// Dispatch device subcommands that are implemented for §5-CLI.
 pub fn dispatch_device(cli: &Cli, cmd: &DeviceCmd) -> Result<(), ExitCode> {
     match cmd {
-        DeviceCmd::Enroll => run_enroll(cli),
+        DeviceCmd::Enroll { name } => run_enroll(cli, name.as_deref()),
         DeviceCmd::List => run_list(cli),
         DeviceCmd::Show { id } => run_show(cli, id),
         DeviceCmd::Rename { id, name } => run_metadata_update(cli, id, Some(name), None),
@@ -26,7 +26,7 @@ pub fn dispatch_device(cli: &Cli, cmd: &DeviceCmd) -> Result<(), ExitCode> {
 }
 
 /// `ownmesh device enroll`
-pub fn run_enroll(cli: &Cli) -> Result<(), ExitCode> {
+pub fn run_enroll(cli: &Cli, name: Option<&str>) -> Result<(), ExitCode> {
     let rt = runtime()?;
     rt.block_on(async {
         let ctx = authed_context(cli).await?;
@@ -39,8 +39,10 @@ pub fn run_enroll(cli: &Cli) -> Result<(), ExitCode> {
             ctx.session.issuer.clone()
         };
 
-        let candidate = device_name_candidate();
-        let name = prompt_device_name(cli, &candidate);
+        let name = match name.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => Some(name.to_owned()),
+            None => prompt_device_name(cli, &device_name_candidate()),
+        };
         let result = enroll_device(
             &ctx.http,
             &issuer,

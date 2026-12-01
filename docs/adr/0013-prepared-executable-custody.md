@@ -49,6 +49,17 @@ Platform implementations are:
   the approved digest, apply write/grow/shrink/seal
   seals, and call `fexecve` on that descriptor with the approved `argv[0]`.
   Later path or in-place inode changes cannot alter the image.
+- **Linux system uutils coreutils:** Ubuntu's packaged multicall executable
+  compares the invocation name with `/proc/self/exe`; an anonymous memfd
+  cannot satisfy that check. For the known system package paths only, when
+  the backing and approved invocation basenames match, an unprivileged daemon
+  opens the backing through root-owned, non-writable ancestors without
+  following symlinks, checks custody and revalidates the inode and digest,
+  then execs that same held descriptor through genuine procfs with the exact
+  approved argv. There is no second open of the executable pathname or retry
+  with a different applet. `no_new_privs` preserves the non-elevated launch
+  boundary. The protected inode relies on the OS administrator being trusted
+  not to modify it in place; user-controlled files still use sealed copies.
 - **Linux shebang scripts:** treat the script and effective interpreter as one
   compound identity. Admission parses the verified shebang, resolves simple
   `/usr/bin/env <name>` through OwnMesh's deterministic execution path, and
@@ -93,10 +104,11 @@ same way. Command text is still the separately approved action input.
 ### 3. Unsafe scope remains narrow and reviewed
 
 `ownmesh-exec` is the fourth workspace crate allowed to contain `unsafe`.
-The new use is one `CommandExt::pre_exec` closure whose only child-side action
-is the safe `nix::unistd::fexecve` wrapper over preallocated C strings. The
-existing Windows code-page FFI remains unchanged. No allocation, logging,
-path lookup, or policy work occurs after fork in that closure.
+Linux uses one `CommandExt::pre_exec` closure to mark inherited descriptors
+close-on-exec and launch the held image. The system uutils path first sets
+`no_new_privs` and uses `execve` on its proc-fd reference; other images use
+`fexecve`. Both use C strings and null-terminated pointer arrays built before
+fork. The existing Windows code-page FFI remains unchanged.
 
 ## Consequences
 

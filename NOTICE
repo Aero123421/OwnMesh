@@ -1,9 +1,9 @@
 OwnMesh
-Copyright 2025-2026 OwnMesh contributors
+Copyright 2025-2026 OwnMesh Contributors
 
 This product is licensed under the Apache License, Version 2.0.
 
-Release artifacts may include CycloneDX 1.5 software bills of materials that
-enumerate a non-empty list of components (each with type and name). Those SBOMs
-are component inventories only; the release SBOM gate does not verify third-party
-license fields or license texts.
+Release artifacts include CycloneDX 1.5 software bills of materials (SBOMs)
+enumerating workspace and control-plane components. Rust third-party dependency
+licenses and advisories are checked using `cargo-deny` alongside `cargo-audit`,
+and JavaScript dependencies are audited via `pnpm audit`.

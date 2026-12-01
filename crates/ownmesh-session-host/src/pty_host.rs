@@ -5,14 +5,29 @@
 
 use ownmesh_session::{PtyBackend, PtyCommand, PtySize, SessionHostHandle};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize as PortableSize};
-use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
+
+mod byte_ring;
+#[cfg(unix)]
+mod unix_io;
+use byte_ring::ByteRing;
+
+#[cfg(unix)]
+type PtyWriter = std::fs::File;
+#[cfg(not(unix))]
+type PtyWriter = Box<dyn Write + Send>;
+#[cfg(unix)]
+type StructuredWriter = std::fs::File;
+#[cfg(not(unix))]
+type StructuredWriter = std::process::ChildStdin;
+type HostReader = Box<dyn Read + Send>;
+
+const STREAM_READ_BYTES: usize = 64 * 1024;
 
 /// Aggregate byte budget for one live host's unread output ring.
 pub const LIVE_OUTPUT_RING_BYTES: usize = 1024 * 1024;
@@ -85,24 +100,7 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if let SessionKindInner::Pty { child, .. } = &mut self.kind {
-            let child = child
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let pid = self.handle.pid;
-            let _ = terminate_child_tree(child.as_mut(), pid);
-            // Drop must not leave a live child just because confirmation
-            // timed out. The known PID is ours for this process lifetime.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-        }
+        let _ = self.terminate_and_wait();
     }
 }
 
@@ -113,12 +111,11 @@ impl Drop for PtySession {
 /// unbounded allocation inside the reader thread.
 pub struct LiveHost {
     pub handle: SessionHostHandle,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Option<PtyWriter>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     output: Arc<Mutex<ByteRing>>,
     stop: Arc<AtomicBool>,
-    reader: Option<JoinHandle<()>>,
 }
 
 /// A long-lived structured child with three distinct pipe channels.
@@ -128,15 +125,15 @@ pub struct LiveHost {
 /// event and a noisy child cannot grow memory without bound.
 pub struct StructuredProcessHost {
     pub handle: SessionHostHandle,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Mutex<Option<StructuredWriter>>,
     child: Mutex<Child>,
     stdout: Arc<Mutex<ByteRing>>,
     stderr: Arc<Mutex<ByteRing>>,
     /// Real child exit code, reaped exactly once by [`Self::reconcile_child_exit`].
     /// Neither reader thread synthesizes a code of its own.
     exit_code: Mutex<Option<u32>>,
-    stop: Arc<AtomicBool>,
-    readers: Vec<JoinHandle<()>>,
+    stop: AtomicBool,
+    read_stop: Arc<AtomicBool>,
     /// One flag per reader, set by its guard *after* the ring is marked
     /// terminal. `true` therefore means "this stream published EOF in order and
     /// will never append again", which a bounded wait can rely on.
@@ -183,27 +180,19 @@ impl StructuredProcessHost {
             .spawn()
             .map_err(|e| format!("structured spawn: {e}"))?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or("structured stdin unavailable")?;
-        let stdout = child.stdout.take().ok_or("structured stdout unavailable")?;
-        let stderr = child.stderr.take().ok_or("structured stderr unavailable")?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let read_stop = Arc::new(AtomicBool::new(false));
+        let (stdin, stdout, stderr) = match structured_pipes(&mut child, &read_stop) {
+            Ok(pipes) => pipes,
+            Err(error) => {
+                let _ = terminate_std_child_tree(&mut child);
+                return Err(error);
+            }
+        };
         let out_ring = Arc::new(Mutex::new(ByteRing::new()));
         let err_ring = Arc::new(Mutex::new(ByteRing::new()));
         let out_done = Arc::new(AtomicBool::new(false));
         let err_done = Arc::new(AtomicBool::new(false));
-        let out_reader = spawn_pipe_ring_reader(
-            stdout,
-            Arc::clone(&out_ring),
-            Arc::clone(&stop),
-            Arc::clone(&out_done),
-        );
-        let err_reader = spawn_pipe_ring_reader(
-            stderr,
-            Arc::clone(&err_ring),
-            Arc::clone(&stop),
-            Arc::clone(&err_done),
-        );
-        Ok(Self {
+        let host = Self {
             handle: SessionHostHandle {
                 session_id: format!("proc_{pid}"),
                 backend: PtyBackend::PipeFallback,
@@ -216,10 +205,23 @@ impl StructuredProcessHost {
             stdout: out_ring,
             stderr: err_ring,
             exit_code: Mutex::new(None),
-            stop,
-            readers: vec![out_reader, err_reader],
+            stop: AtomicBool::new(false),
+            read_stop,
             reader_finished: vec![out_done, err_done],
-        })
+        };
+        spawn_ring_reader(
+            stdout,
+            Arc::clone(&host.stdout),
+            Arc::clone(&host.read_stop),
+            Arc::clone(&host.reader_finished[0]),
+        )?;
+        spawn_ring_reader(
+            stderr,
+            Arc::clone(&host.stderr),
+            Arc::clone(&host.read_stop),
+            Arc::clone(&host.reader_finished[1]),
+        )?;
+        Ok(host)
     }
 
     pub fn write_frame(&self, frame: &[u8]) -> Result<(), String> {
@@ -227,11 +229,7 @@ impl StructuredProcessHost {
             return Err("structured frame must be LF terminated and <= 64KiB".into());
         }
         let mut stdin = self.stdin.lock().map_err(|e| e.to_string())?;
-        let writer = stdin.as_mut().ok_or("structured stdin closed")?;
-        writer
-            .write_all(frame)
-            .and_then(|()| writer.flush())
-            .map_err(|e| e.to_string())
+        write_live(&mut stdin, &self.stop, frame)
     }
 
     pub fn drain_stdout(&self, max: usize) -> Result<RawDrainOutput, String> {
@@ -311,16 +309,20 @@ impl StructuredProcessHost {
     }
 
     pub fn terminate(&mut self) -> Result<(), String> {
+        self.terminate_shared()
+    }
+
+    pub(crate) fn terminate_shared(&self) -> Result<(), String> {
         self.terminate_with(terminate_std_child_tree)
     }
 
-    /// Termination with an injectable kill, so the failure path is testable.
     fn terminate_with(
-        &mut self,
+        &self,
         kill: impl FnOnce(&mut Child) -> Result<(), String>,
     ) -> Result<(), String> {
         self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut stdin) = self.stdin.lock() {
+        // Never wait for a writer blocked on a child that isn't reading stdin.
+        if let Ok(mut stdin) = self.stdin.try_lock() {
             *stdin = None;
         }
         let result = {
@@ -346,11 +348,9 @@ impl StructuredProcessHost {
             self.seal_streams();
         }
 
-        for reader in self.readers.drain(..) {
-            let _ = std::thread::Builder::new().spawn(move || {
-                let _ = reader.join();
-            });
-        }
+        // Unix readiness waits observe cancellation even when inherited pipes
+        // stay open. Never spawn a separate join thread for a blocked reader.
+        self.read_stop.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -422,40 +422,93 @@ impl Drop for StreamEofGuard {
     }
 }
 
-fn spawn_pipe_ring_reader<R: Read + Send + 'static>(
+fn spawn_ring_reader<R: Read + Send + 'static>(
     mut reader: R,
     ring: Arc<Mutex<ByteRing>>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        // The guard runs after the final `push`, preserving the ordering
-        // invariant: every byte read from this stream is in the ring before
-        // its EOF becomes visible.
-        let _eof = StreamEofGuard {
-            ring: Arc::clone(&ring),
-            finished,
-        };
-        let mut buf = [0_u8; 8192];
-        while !stop.load(Ordering::SeqCst) {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Ok(mut r) = ring.lock() {
-                        r.push(&buf[..n]);
+) -> Result<(), String> {
+    // Detach directly; joining can block indefinitely on an inherited pipe.
+    std::thread::Builder::new()
+        .name("ownmesh-session-reader".into())
+        .spawn(move || {
+            // The guard runs after the final `push`, preserving the ordering
+            // invariant: every byte read from this stream is in the ring before
+            // its EOF becomes visible.
+            let _eof = StreamEofGuard {
+                ring: Arc::clone(&ring),
+                finished,
+            };
+            let mut buf = vec![0; STREAM_READ_BYTES];
+            while !stop.load(Ordering::SeqCst) {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut r) = ring.lock() {
+                            r.push(&buf[..n]);
+                        }
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => break,
             }
-        }
-    })
+        })
+        .map(|_| ())
+        .map_err(|err| format!("spawn reader thread: {err}"))
+}
+
+#[cfg(unix)]
+fn write_live(
+    writer: &mut Option<std::fs::File>,
+    stop: &AtomicBool,
+    data: &[u8],
+) -> Result<(), String> {
+    let input = writer.as_mut().ok_or("session stdin unavailable")?;
+    unix_io::write_frame(input, stop, data).map_err(|err| format!("session write: {err}"))
+}
+
+#[cfg(not(unix))]
+fn write_live<W: Write>(
+    writer: &mut Option<W>,
+    stop: &AtomicBool,
+    data: &[u8],
+) -> Result<(), String> {
+    if stop.load(Ordering::SeqCst) {
+        return Err("session stdin closed".into());
+    }
+    let input = writer.as_mut().ok_or("session stdin unavailable")?;
+    let result = input.write_all(data).and_then(|()| input.flush());
+    if stop.load(Ordering::SeqCst) {
+        *writer = None;
+    }
+    result.map_err(|err| err.to_string())
 }
 
 /// Terminal exit code for a reaped child, including signal termination.
+fn structured_pipes(
+    child: &mut Child,
+    stop: &Arc<AtomicBool>,
+) -> Result<(StructuredWriter, HostReader, HostReader), String> {
+    let stdin = child.stdin.take().ok_or("structured stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("structured stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("structured stderr unavailable")?;
+    #[cfg(unix)]
+    let (stdin, stdout, stderr) = {
+        let file = |error: std::io::Error| format!("configure nonblocking pipe: {error}");
+        (
+            unix_io::pipe(stdin).map_err(file)?,
+            unix_io::Reader::new(unix_io::pipe(stdout).map_err(file)?, stop),
+            unix_io::Reader::new(unix_io::pipe(stderr).map_err(file)?, stop),
+        )
+    };
+    #[cfg(not(unix))]
+    let _ = stop;
+    Ok((stdin, Box::new(stdout), Box::new(stderr)))
+}
+
 fn exit_status_code(status: std::process::ExitStatus) -> u32 {
     if let Some(code) = status.code() {
         return u32::try_from(code).unwrap_or(u32::from(u8::MAX));
@@ -477,108 +530,50 @@ fn terminate_std_child_tree(child: &mut Child) -> Result<(), String> {
         return Ok(());
     }
     #[cfg(windows)]
-    {
-        let status = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err("taskkill failed".into());
-        }
-    }
+    taskkill_tree(child.id())?;
     #[cfg(unix)]
     {
-        let group = format!("-{}", child.id());
-        // procps kill parses a negative PID as options without `--` and can
-        // turn e.g. -12345 into -1 (every permitted process, including CI).
-        // Match the platform-specific group operand used by kill_process_tree.
-        #[cfg(target_os = "macos")]
-        let group_args: [&str; 2] = ["-TERM", &group];
-        #[cfg(not(target_os = "macos"))]
-        let group_args: [&str; 3] = ["-TERM", "--", &group];
-        let _ = Command::new("kill").args(group_args).status();
+        // Do not reap the leader between signals: the pgid could be reused.
+        let _ = ownmesh_exec::signal_child_process_group(child.id(), false);
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = ownmesh_exec::signal_child_process_group(child.id(), true);
         let _ = child.kill();
     }
-    let _ = child.wait();
-    Ok(())
+    for _ in 0..TERMINATION_POLL_ATTEMPTS {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err("structured child did not confirm exit within the termination poll window".into())
 }
 
-struct ByteRing {
-    buf: VecDeque<u8>,
-    bytes: usize,
-    /// Visible fact: reader dropped oldest bytes under backpressure.
-    truncated: bool,
-    /// Child exited (EOF observed or try_wait succeeded).
-    exited: bool,
-    /// No further append is accepted. Set together with `exited` when a forced
-    /// termination publishes completion while a reader may still be parked on
-    /// a pipe an orphaned descendant holds open. Sealing is what makes
-    /// "no bytes appear after `exited=true`" an invariant rather than a race:
-    /// a late push is dropped and disclosed through `truncated`.
-    sealed: bool,
-    exit_code: Option<u32>,
-}
-
-impl ByteRing {
-    fn new() -> Self {
-        Self {
-            buf: VecDeque::new(),
-            bytes: 0,
-            truncated: false,
-            exited: false,
-            sealed: false,
-            exit_code: None,
+#[cfg(windows)]
+fn taskkill_tree(pid: u32) -> Result<(), String> {
+    let root = std::env::var_os("SystemRoot");
+    let path = ownmesh_exec::windows_system_taskkill_exe(root.as_deref().map(std::path::Path::new));
+    let mut killer = Command::new(path)
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("spawn taskkill: {err}"))?;
+    for _ in 0..TERMINATION_POLL_ATTEMPTS {
+        if let Some(status) = killer
+            .try_wait()
+            .map_err(|err| format!("poll taskkill: {err}"))?
+        {
+            return status
+                .success()
+                .then_some(())
+                .ok_or_else(|| format!("taskkill failed: {status}"));
         }
+        std::thread::sleep(Duration::from_millis(25));
     }
-
-    fn push(&mut self, chunk: &[u8]) {
-        if chunk.is_empty() {
-            return;
-        }
-        if self.sealed {
-            // Terminal state is already published; accepting these bytes would
-            // make output appear after EOF. Drop them and disclose the loss.
-            self.truncated = true;
-            return;
-        }
-        self.buf.extend(chunk.iter().copied());
-        self.bytes = self.bytes.saturating_add(chunk.len());
-        while self.bytes > LIVE_OUTPUT_RING_BYTES {
-            if self.buf.pop_front().is_some() {
-                self.bytes = self.bytes.saturating_sub(1);
-                self.truncated = true;
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// Drain up to `max_bytes`. Returns `(bytes, ring_truncated, remaining_after)`.
-    ///
-    /// `remaining_after > 0` is a durable continuation fact: the caller must not
-    /// treat this drain as EOF while unread live-ring bytes remain.
-    fn drain(&mut self, max_bytes: usize) -> (Vec<u8>, bool, usize) {
-        let take = max_bytes.min(self.bytes);
-        let mut out = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(b) = self.buf.pop_front() {
-                out.push(b);
-                self.bytes = self.bytes.saturating_sub(1);
-            } else {
-                break;
-            }
-        }
-        let truncated = self.truncated;
-        // truncation flag is sticky until a full successful drain observes empty.
-        if self.bytes == 0 {
-            self.truncated = false;
-        }
-        (out, truncated, self.bytes)
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes
-    }
+    let _ = killer.kill();
+    let _ = killer.try_wait();
+    Err("taskkill did not complete in time".into())
 }
 
 impl LiveHost {
@@ -592,19 +587,16 @@ impl LiveHost {
 
     /// Write raw bytes to the child stdin (no forced newline).
     pub fn write_stdin(&self, data: &[u8]) -> Result<(), String> {
-        let mut guard = self.writer.lock().map_err(|e| e.to_string())?;
-        let writer = guard
-            .as_mut()
-            .ok_or_else(|| "PTY stdin writer is unavailable".to_owned())?;
-        writer.write_all(data).map_err(|e| e.to_string())?;
-        writer.flush().map_err(|e| e.to_string())?;
-        Ok(())
+        let mut writer = self.writer.lock().map_err(|e| e.to_string())?;
+        write_live(&mut writer, &self.stop, data)
     }
 
     /// Resize the live PTY geometry.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         let master = self.master.lock().map_err(|e| e.to_string())?;
         master
+            .as_ref()
+            .ok_or("session PTY closed")?
             .resize(PortableSize {
                 rows,
                 cols,
@@ -620,10 +612,16 @@ impl LiveHost {
     /// Callers that need display text must perform their own explicitly lossy
     /// conversion; durable supervisor spools retain these bytes unchanged.
     pub fn drain_output_bytes(&self, max_bytes: usize) -> Result<RawDrainOutput, String> {
-        // `remaining_bytes > 0` means more live-ring data is pending and must
-        // be surfaced as a continuation (never a silent EOF).
+        self.drain_with(max_bytes, ByteRing::drain)
+    }
+
+    fn drain_with<T>(
+        &self,
+        max_bytes: usize,
+        drain: impl FnOnce(&mut ByteRing, usize) -> (T, bool, usize),
+    ) -> Result<(T, bool, bool, Option<u32>, usize), String> {
         let mut ring = self.output.lock().map_err(|e| e.to_string())?;
-        let (bytes, truncated, remaining) = ring.drain(max_bytes.max(1));
+        let (bytes, truncated, remaining) = drain(&mut ring, max_bytes.max(1));
         // Reader EOF is the ordering barrier for process exit. Polling the
         // child first can publish `exited` before the reader has transferred
         // the PTY's final bytes into this ring, creating a false empty EOF.
@@ -654,15 +652,7 @@ impl LiveHost {
         &self,
         max_bytes: usize,
     ) -> Result<(String, bool, bool, Option<u32>, usize), String> {
-        let (bytes, truncated, exited, exit_code, remaining) =
-            self.drain_output_bytes(max_bytes)?;
-        Ok((
-            String::from_utf8_lossy(&bytes).into_owned(),
-            truncated,
-            exited,
-            exit_code,
-            remaining,
-        ))
+        self.drain_with(max_bytes, ByteRing::drain_text)
     }
 
     /// Bytes still buffered in the live ring (not yet drained into the spool).
@@ -690,30 +680,23 @@ impl LiveHost {
     /// Uses OS process-tree containment (Windows `taskkill /T`, Unix session/pgid
     /// kill) so background descendants of interactive shells do not survive.
     pub fn terminate(&mut self) -> Result<(), String> {
+        self.terminate_shared()
+    }
+
+    pub(crate) fn terminate_shared(&self) -> Result<(), String> {
         self.stop.store(true, Ordering::SeqCst);
-        // Drop writer so the child sees EOF on stdin before kill.
-        if let Ok(mut w) = self.writer.lock() {
-            *w = None;
+        if let Ok(mut writer) = self.writer.try_lock() {
+            *writer = None;
         }
-        let kill_result = {
-            let mut child = self
-                .child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            terminate_child_tree(child.as_mut(), self.handle.pid)
-        };
-        // Never join the reader on the request/Drop path: ConPTY read() can stay
-        // blocked after kill on some Windows hosts and would hang the daemon.
-        // Detach the join into a daemon thread; the stop flag + dropped pipes are
-        // enough for eventual exit.
-        if let Some(handle) = self.reader.take() {
-            let _ = std::thread::Builder::new()
-                .name("ownmesh-pty-reader-join".into())
-                .spawn(move || {
-                    let _ = handle.join();
-                });
-        }
-        kill_result
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        terminate_child_tree(child.as_mut(), self.handle.pid)?;
+        drop(child);
+        let master = self.master.lock().map_err(|err| err.to_string())?.take();
+        drop(master);
+        Ok(())
     }
 }
 
@@ -957,62 +940,20 @@ fn kill_macos_descendants(root_pid: u32, known_tty: Option<&str>) {
     }
 }
 
-/// Kill a process tree by OS facilities that do not require `unsafe`.
-///
-/// - Windows: `taskkill /T /F` walks the parent/child tree (Job Object would need
-///   `unsafe` which this workspace forbids).
-/// - Unix: portable-pty `setsid()` makes the shell a session leader; kill the
-///   session (`pkill -s`) plus process-group and direct PID so background jobs
-///   (`sleep &`) cannot outlive the session.
-fn kill_process_tree(pid: u32) {
+#[cfg(not(target_os = "macos"))]
+fn kill_pty_descendants(pid: u32) {
     #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+    let _ = taskkill_tree(pid);
     #[cfg(unix)]
     {
-        #[cfg(target_os = "macos")]
-        let kill_program = "/bin/kill";
-        #[cfg(not(target_os = "macos"))]
-        let (pkill_program, kill_program) = ("pkill", "kill");
-
-        // Apple pgrep/pkill do not support `-s sid`; use the bounded Darwin
-        // session/ancestry snapshot and direct PID signals instead.
-        #[cfg(target_os = "macos")]
-        kill_macos_descendants(pid, None);
-
-        // Session kill first (covers background jobs that changed PGID).
-        #[cfg(not(target_os = "macos"))]
-        let _ = std::process::Command::new(pkill_program)
+        // A PTY session may have job-control groups other than the leader's.
+        let _ = Command::new("/usr/bin/pkill")
             .args(["-KILL", "-s", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
-        // Negative PID = process group (session leader is usually its own PGID).
-        // BSD /bin/kill does not take GNU `--`; that form is Linux-only.
-        let group = format!("-{pid}");
-        #[cfg(target_os = "macos")]
-        let group_args: [&str; 2] = ["-KILL", &group];
-        #[cfg(not(target_os = "macos"))]
-        let group_args: [&str; 3] = ["-KILL", "--", &group];
-        let _ = std::process::Command::new(kill_program)
-            .args(group_args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = std::process::Command::new(kill_program)
-            .args(["-KILL", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _ = ownmesh_exec::signal_child_process_group(pid, true);
     }
 }
 
@@ -1100,25 +1041,12 @@ fn terminate_child_tree(
     child: &mut (dyn portable_pty::Child + Send + Sync),
     known_pid: Option<u32>,
 ) -> Result<(), String> {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        // Darwin can report a completed wait while the PID is still live in
-        // the process table (concurrent PTY teardown). Trust the table.
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(pid) = known_pid.or_else(|| child.process_id()) {
-                match macos_process_state(pid) {
-                    Ok(
-                        MacosProcessState::Absent
-                        | MacosProcessState::Zombie
-                        | MacosProcessState::Exiting(_),
-                    ) => return Ok(()),
-                    Ok(MacosProcessState::Live(_)) | Err(_) => {}
-                }
-            } else {
-                return Ok(());
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
+    // Once wait has reaped the child, its numeric PID is no longer ours.
+    if child
+        .try_wait()
+        .map_err(|err| format!("query child before kill: {err}"))?
+        .is_some()
+    {
         return Ok(());
     }
 
@@ -1141,7 +1069,7 @@ fn terminate_child_tree(
     }
     #[cfg(not(target_os = "macos"))]
     if let Some(pid) = pid {
-        kill_process_tree(pid);
+        kill_pty_descendants(pid);
     }
 
     // Direct kill remains as a backstop when tree kill is unavailable/racy.
@@ -1155,7 +1083,10 @@ fn terminate_child_tree(
         if let Some(tty) = macos_tty.as_deref() {
             signal_macos_tty(tty, "-KILL");
         }
-        kill_process_tree(pid);
+        // portable-pty's Unix kill may itself reap the child.
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = ownmesh_exec::signal_child_process_group(pid, true);
+        }
     }
     if let Err(kill_err) = kill_result {
         #[cfg(target_os = "macos")]
@@ -1369,14 +1300,8 @@ fn spawn_live_portable(cmd: &PtyCommand, size: PtySize) -> Result<LiveHost, Stri
         builder.env(k, v);
     }
 
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| format!("reader: {e}"))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| format!("writer: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (reader, writer) = live_pty_io(pair.master.as_ref(), &stop)?;
 
     let child = pair
         .slave
@@ -1394,52 +1319,42 @@ fn spawn_live_portable(cmd: &PtyCommand, size: PtySize) -> Result<LiveHost, Stri
         rows: size.rows,
     };
 
-    let output = Arc::new(Mutex::new(ByteRing::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let output_reader = Arc::clone(&output);
-    let stop_reader = Arc::clone(&stop);
-
-    let reader_handle = std::thread::Builder::new()
-        .name("ownmesh-pty-reader".into())
-        .spawn(move || {
-            let mut buf = [0u8; 4096];
-            while !stop_reader.load(Ordering::Relaxed) {
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        if let Ok(mut ring) = output_reader.lock() {
-                            ring.exited = true;
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        if let Ok(mut ring) = output_reader.lock() {
-                            ring.push(&buf[..n]);
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => {
-                        if let Ok(mut ring) = output_reader.lock() {
-                            ring.exited = true;
-                        }
-                        break;
-                    }
-                }
-            }
-        })
-        .map_err(|e| format!("spawn reader thread: {e}"))?;
-
-    Ok(LiveHost {
+    let host = LiveHost {
         handle,
         writer: Mutex::new(Some(writer)),
-        master: Mutex::new(pair.master),
+        master: Mutex::new(Some(pair.master)),
         child: Mutex::new(child),
-        output,
+        output: Arc::new(Mutex::new(ByteRing::new())),
         stop,
-        reader: Some(reader_handle),
-    })
+    };
+    spawn_ring_reader(
+        reader,
+        Arc::clone(&host.output),
+        Arc::clone(&host.stop),
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    Ok(host)
+}
+
+fn live_pty_io(
+    master: &dyn MasterPty,
+    stop: &Arc<AtomicBool>,
+) -> Result<(HostReader, PtyWriter), String> {
+    #[cfg(unix)]
+    {
+        let (reader, writer) = unix_io::pty(master, stop)
+            .map_err(|error| format!("configure nonblocking PTY: {error}"))?;
+        Ok((Box::new(reader), writer))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stop;
+        let reader = master
+            .try_clone_reader()
+            .map_err(|e| format!("reader: {e}"))?;
+        let writer = master.take_writer().map_err(|e| format!("writer: {e}"))?;
+        Ok((reader, writer))
+    }
 }
 
 fn spawn_pipe_fallback(

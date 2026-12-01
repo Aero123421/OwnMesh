@@ -32,7 +32,14 @@ description = "Base64url-encoded WebAuthn owner ID used only by control-plane te
 condition = "AND"
 regexTarget = "secret"
 regexes = ['''^d2ViYXV0aG5fb3duZXJfaWQ$''']
-paths = ['''^packages/control-plane/src/owner-auth\.test\.ts$''']
+paths = ['''^packages/control-plane/src/owner-auth.*\.test\.ts$''']
+
+[[rules.allowlists]]
+description = "Published IETF RFC 8291 Appendix A example auth secret in web-push vector test"
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^BTBZMqHH6r4Tts7J_aSIgg$''']
+paths = ['''^packages/control-plane/src/web-push\.test\.ts$''']
 
 [[rules.allowlists]]
 description = "Frozen MCP input-property SHA-256 digests are public schema fingerprints, not idempotency credentials"
@@ -40,3 +47,13 @@ condition = "AND"
 regexTarget = "secret"
 regexes = ['''^[0-9a-f]{64}$''']
 paths = ['''^release/mcp-catalog-baseline-v1\.json$''']
+
+[[rules]]
+id = "github-pat"
+
+[[rules.allowlists]]
+description = "Synthetic GitHub token shape asserted by the ownmesh-logs redaction test"
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^ghp_0123456789abcdefABCDEF0123456789abcd$''']
+paths = ['''^crates/ownmesh-logs/src/redact_tests\.rs$''']

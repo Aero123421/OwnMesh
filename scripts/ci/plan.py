@@ -52,6 +52,10 @@ ROOT_FULL_FILES = {
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
+    "clippy.toml",
+    "rustfmt.toml",
+    "deny.toml",
+    ".config/nextest.toml",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "package.json",
@@ -72,6 +76,9 @@ SECURITY_PREFIXES = (
     "crates/ownmesh-fs/",
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
+    "crates/ownmesh-client/",
+    "crates/ownmesh-notify/",
+    "crates/ownmesh-net/",
     "packages/control-plane/src/oauth.ts",
     "packages/control-plane/src/owner-auth.ts",
     "packages/control-plane/src/mcp.ts",
@@ -88,6 +95,7 @@ WINDOWS_SENSITIVE = (
     "crates/ownmesh-broker/",
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
+    "crates/ownmesh-notify/",
     "installers/",
     "packaging/",
 )
@@ -99,6 +107,7 @@ MACOS_SENSITIVE = (
     "crates/ownmesh-broker/",
     "crates/ownmesh-update/",
     "crates/ownmeshd/",
+    "crates/ownmesh-notify/",
     "installers/",
     "packaging/",
 )
@@ -164,7 +173,7 @@ def diff_range(base: str, head: str, event: str) -> str:
     under-reports on rewritten history (fail-open), so the event split is
     a security boundary.
     """
-    if event == "push":
+    if event in ("push", "merge_group"):
         return f"{base}..{head}"
     return f"{base}...{head}"
 
@@ -336,7 +345,7 @@ def main() -> int:
     try:
         if event == "workflow_dispatch":
             plan = with_label_metadata(full_plan("workflow_dispatch", labels), labels)
-        elif event in ("pull_request", "push"):
+        elif event in ("pull_request", "push", "merge_group"):
             if not base or base.startswith("0000000"):
                 plan = with_label_metadata(full_plan(f"{event} without base SHA", labels), labels)
             else:
