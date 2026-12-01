@@ -41,10 +41,10 @@ Settings, Passkeys), and `Tab` / `Shift+Tab` (or `]` / `[`) cycle through
 all of them. When the tab strip has room it also lists Diagnostics and
 Settings on the right.
 
-From 108 columns, list views show master (42 %) and detail (58 %) side by
-side. Between 80 and 107 columns there is one pane: `Enter` opens the
-detail, `Esc` goes back. Past 144 columns the content stays 144 columns
-wide and is centered.
+From 110 terminal columns (108-column body), list views show master (42 %)
+and detail (58 %) side by side. Between 80 and 109 columns there is one pane:
+`Enter` opens the detail, `Esc` goes back. Past 144 columns the content stays
+144 columns wide and is centered.
 
 ## Keys
 

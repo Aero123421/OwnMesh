@@ -150,3 +150,31 @@ fn inputs_are_framed_and_fit_their_width() {
         "{text:?}"
     );
 }
+
+#[test]
+fn narrow_inputs_keep_exact_frame_width_for_all_meta_sizes() {
+    let theme = Theme::new(UiEnv::default());
+    for width in 2..=15 {
+        let rows = layout(
+            &theme,
+            &[Block::Input(Line::raw("hello"), Some(Line::raw("18 / 18")))],
+            width,
+        );
+        let text: Vec<String> = rows.iter().map(|r| r.line.to_string()).collect();
+        assert_eq!(text.len(), 3, "width={width}");
+        for row in &text {
+            assert_eq!(display_width(row), width, "width={width}: {text:?}");
+        }
+        assert!(
+            text[1].starts_with('│') && text[1].ends_with('│'),
+            "width={width}: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn fit_appends_ellipsis_when_trailing_spans_are_cut() {
+    let line = Line::from(vec![Span::raw("12345"), Span::raw("67890")]);
+    let cut = fit(line, 5, "…");
+    assert_eq!(cut.to_string(), "1234…");
+}

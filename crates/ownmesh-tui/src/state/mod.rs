@@ -342,6 +342,12 @@ impl AppState {
         })
     }
 
+    /// The preset currently saved on disk (never unsaved Settings edits).
+    #[must_use]
+    pub fn saved_preset(&self) -> Option<AccessPreset> {
+        self.baseline().map(|b| b.preset)
+    }
+
     #[must_use]
     pub fn effective_preset(&self) -> Option<AccessPreset> {
         self.settings

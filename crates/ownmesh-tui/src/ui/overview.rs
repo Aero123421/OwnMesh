@@ -1,9 +1,11 @@
 //! Overview: a status hero, the readiness checklist, and quick actions;
-//! from 108 columns the side column adds counts and live context.
+//! from 110 terminal columns (108-column body) the side column adds counts
+//! and live context.
 
 use super::overview_side::side_blocks;
 use crate::i18n::{t, Msg};
 use crate::state::{AgentLink, AppState, OverviewAction};
+use crate::theme::ColorMode;
 use crate::widgets::{divider, layout, render_rows, window, Badge, Block, PaneLayout, Panel, Tone};
 use crate::width::{display_width, pad_to_width};
 use ratatui::layout::Rect;
@@ -23,7 +25,7 @@ pub(super) fn action_copy(action: OverviewAction) -> (Msg, Msg) {
 }
 
 /// The next step the user most likely needs; drawn in the accent color.
-pub(super) fn is_next_step(action: OverviewAction) -> bool {
+fn is_next_step(action: OverviewAction) -> bool {
     matches!(
         action,
         OverviewAction::Setup | OverviewAction::RepairAgent | OverviewAction::Approvals
@@ -126,6 +128,11 @@ fn status_blocks(state: &AppState) -> Vec<Block> {
                 .unwrap_or(0)
                 + 2;
             for (label, value, tone) in rows {
+                let status = if matches!(tone, Tone::Warn | Tone::Err) {
+                    Badge::new(t(lang, value), tone).span(theme)
+                } else {
+                    Span::styled(t(lang, value), tone.style(theme))
+                };
                 blocks.push(Block::Text(Line::from(vec![
                     Span::styled(tone.mark(theme), tone.style(theme)),
                     Span::raw(" "),
@@ -133,7 +140,7 @@ fn status_blocks(state: &AppState) -> Vec<Block> {
                         pad_to_width(t(lang, label), label_cols, theme.glyphs.ellipsis),
                         theme.subtle,
                     ),
-                    Badge::new(t(lang, value), tone).span(theme),
+                    status,
                 ])));
             }
             blocks.push(Block::Gap);
@@ -171,7 +178,14 @@ fn action_blocks(state: &AppState, rows: usize, inline: bool) -> Vec<Block> {
             theme.text
         };
         let hint = selected.then(|| Line::styled(theme.glyphs.enter, theme.accent));
-        let desc = Span::styled(t(lang, desc), theme.muted);
+        let desc_style = if !selected {
+            theme.muted
+        } else if theme.env.color == ColorMode::NoColor {
+            theme.text
+        } else {
+            theme.subtle
+        };
+        let desc = Span::styled(t(lang, desc), desc_style);
         let title = t(lang, title);
         if inline {
             let title = Span::styled(

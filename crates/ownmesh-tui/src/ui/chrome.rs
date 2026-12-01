@@ -66,7 +66,7 @@ pub(super) fn header(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
         let device = truncate(&device, DEVICE_COLS, glyphs.ellipsis);
         segments.push(Span::styled(device, theme.muted));
     }
-    if let Some(preset) = state.effective_preset() {
+    if let Some(preset) = state.saved_preset() {
         // Full Access never asks, so its chip carries the warning tone.
         let tone = if preset == AccessPreset::FullAccess {
             Tone::Warn
@@ -113,7 +113,10 @@ struct Tab {
 impl Tab {
     /// ` 1 label ` plus ` n` for a badge.
     fn width(&self, label_cols: usize) -> usize {
-        display_width(self.key) + label_cols + 3 + self.badge.as_ref().map_or(0, |b| b.len() + 1)
+        display_width(self.key)
+            + label_cols
+            + 3
+            + self.badge.as_ref().map_or(0, |b| display_width(b) + 1)
     }
 
     fn spans(&self, theme: &Theme, label: &str, quiet: bool) -> Vec<Span<'static>> {
@@ -128,15 +131,25 @@ impl Tab {
             (false, _) if quiet => (theme.muted, theme.muted),
             (false, _) => (theme.muted, theme.subtle),
         };
-        let mut spans = vec![
-            Span::styled(format!(" {}", self.key), key),
-            Span::styled(format!(" {label} "), text),
-        ];
+        let mut spans = vec![Span::styled(format!(" {}", self.key), key)];
         if let Some(badge) = &self.badge {
-            spans.push(Span::styled(
-                format!("{badge} "),
-                theme.warn.add_modifier(Modifier::BOLD),
-            ));
+            if self.active {
+                let badge_style = if theme.is_tonal() {
+                    pill.patch(theme.warn).add_modifier(Modifier::BOLD)
+                } else {
+                    pill
+                };
+                spans.push(Span::styled(format!(" {label}"), text));
+                spans.push(Span::styled(format!(" {badge} "), badge_style));
+            } else {
+                spans.push(Span::styled(format!(" {label} "), text));
+                spans.push(Span::styled(
+                    format!("{badge} "),
+                    theme.warn.add_modifier(Modifier::BOLD),
+                ));
+            }
+        } else {
+            spans.push(Span::styled(format!(" {label} "), text));
         }
         spans
     }
@@ -291,9 +304,8 @@ pub(super) fn wizard_hints(lang: Lang, step: WizardStep, up_down: &'static str) 
         ],
         WizardStep::Confirm => vec![("Enter", m(Msg::HintRun)), ("Esc", m(Msg::HintBack))],
         WizardStep::Preparing => vec![("Ctrl+C", m(Msg::HintQuit))],
-        WizardStep::Welcome | WizardStep::Done => {
-            vec![("Enter", m(Msg::HintNext)), ("Esc", m(Msg::HintClose))]
-        }
+        WizardStep::Welcome => vec![("Enter", m(Msg::HintNext)), ("Esc", m(Msg::HintClose))],
+        WizardStep::Done => vec![("Enter", m(Msg::HintClose)), ("Esc", m(Msg::HintClose))],
     }
 }
 

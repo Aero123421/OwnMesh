@@ -71,6 +71,40 @@ pub fn truncate(text: &str, max_cols: usize, ellipsis: &str) -> String {
     out
 }
 
+/// Keep the trailing columns of `text` up to `max_cols`, prefixing `ellipsis`
+/// when cut so the active typing end stays visible.
+#[must_use]
+pub fn truncate_tail(text: &str, max_cols: usize, ellipsis: &str) -> String {
+    if display_width(text) <= max_cols {
+        return rendered(text);
+    }
+    let ellipsis_cols = display_width(ellipsis);
+    if ellipsis_cols > max_cols {
+        return String::new();
+    }
+    let budget = max_cols - ellipsis_cols;
+    let mut cells = Vec::new();
+    for_each_cell(text, |symbol, width| {
+        cells.push((symbol.to_owned(), width));
+        true
+    });
+    let mut used = 0usize;
+    let mut keep = Vec::new();
+    for (symbol, width) in cells.into_iter().rev() {
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        keep.push(symbol);
+    }
+    keep.reverse();
+    let mut out = String::from(ellipsis);
+    for symbol in keep {
+        out.push_str(&symbol);
+    }
+    out
+}
+
 /// Truncate or right-pad with spaces to exactly `cols` columns.
 #[must_use]
 pub fn pad_to_width(text: &str, cols: usize, ellipsis: &str) -> String {

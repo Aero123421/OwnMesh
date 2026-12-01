@@ -2,13 +2,13 @@
 //! the waiting approval and the Agent runtime while connected, recovery
 //! guidance while the Agent is down. A dead Agent's endpoint never shows.
 
-use super::chrome::preset_name;
 use super::overview::{action_copy, selected_action};
 use crate::i18n::{t, Msg};
 use crate::model::{human_duration, utc_timestamp, ApprovalStatus};
-use crate::state::{AgentLink, AppState, FaultKind, OverviewAction};
+use crate::palette::{self, Command};
+use crate::state::{AgentLink, AppState, FaultKind, OverviewAction, View};
 use crate::theme::Theme;
-use crate::widgets::{keycaps, Badge, Block, Spinner, Tone};
+use crate::widgets::{key_hint, keycap, Badge, Block, Spinner, Tone};
 use crate::width::{display_width, pad_to_width, truncate};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -162,16 +162,14 @@ fn approval_preview(state: &AppState, width: usize) -> Vec<Block> {
         return Vec::new();
     };
     let more = pending.count();
-    // `2` always opens Approvals; Enter does only while it is selected.
-    let mut keys = vec!["2"];
+    // Pair the shortcut cap with the view name so it never reads as a count.
+    let shortcut = palette::shortcut(Command::Goto(View::Approvals)).unwrap_or("2");
+    let mut cue_spans = Vec::from(key_hint(theme, shortcut, t(lang, Msg::NavApprovals)));
     if selected_action(state) == Some(OverviewAction::Approvals) {
-        keys.push(theme.glyphs.enter);
+        cue_spans.push(Span::raw(" "));
+        cue_spans.push(keycap(theme, theme.glyphs.enter));
     }
-    let mut cue = keycaps(theme, &keys);
-    cue.spans.push(Span::styled(
-        format!(" {}", t(lang, Msg::HintOpen)),
-        theme.muted,
-    ));
+    let cue = Line::from(cue_spans);
     let none = || t(lang, Msg::ValueNone).to_owned();
     let labels = [Msg::FieldRequester, Msg::FieldReason, Msg::FieldExpires];
     let label_cols = labels
@@ -181,6 +179,11 @@ fn approval_preview(state: &AppState, width: usize) -> Vec<Block> {
         .unwrap_or(0);
     // One row: card chrome (3) and the label column (+2) come off the width.
     let reason_cols = width.saturating_sub(label_cols + 5);
+    let requester = if first.requester.is_empty() {
+        none()
+    } else {
+        first.requester.to_string()
+    };
     let reason = if first.reason.is_empty() {
         none()
     } else {
@@ -195,7 +198,7 @@ fn approval_preview(state: &AppState, width: usize) -> Vec<Block> {
             Line::styled(first.capability.to_string(), theme.title),
             Line::styled(first.id.to_string(), theme.muted),
         ),
-        field(Msg::FieldRequester, first.requester.to_string(), theme.text),
+        field(Msg::FieldRequester, requester, theme.text),
         field(Msg::FieldReason, reason, theme.subtle),
         field(
             Msg::FieldExpires,
@@ -216,9 +219,9 @@ fn approval_preview(state: &AppState, width: usize) -> Vec<Block> {
     blocks
 }
 
-/// The connected Agent: version, uptime, endpoint, and preset. `compact`
-/// drops the endpoint to leave room for a waiting approval.
-fn runtime(state: &AppState, compact: bool) -> Vec<Block> {
+/// The connected Agent: fields reported by `DaemonInfo` only (never unsaved
+/// Settings edits).
+fn runtime(state: &AppState) -> Vec<Block> {
     let theme = &state.theme;
     let lang = state.lang;
     let Some(info) = state.agent.current() else {
@@ -227,19 +230,13 @@ fn runtime(state: &AppState, compact: bool) -> Vec<Block> {
     let field = |label: Msg, value: String| {
         Block::Field(t(lang, label).to_owned(), Line::styled(value, theme.text))
     };
-    let preset = state.effective_preset().map_or(Msg::Unknown, preset_name);
-    let mut card = vec![
+    let card = vec![
         Block::Gap,
         field(Msg::FieldVersion, info.version.to_string()),
         field(Msg::FieldUptime, human_duration(info.uptime_secs)),
-    ];
-    if !compact {
-        card.push(field(Msg::FieldEndpoint, info.endpoint.to_string()));
-    }
-    card.extend([
-        field(Msg::SettingsPreset, t(lang, preset).to_owned()),
+        field(Msg::FieldEndpoint, info.endpoint.to_string()),
         Block::Gap,
-    ]);
+    ];
     let live = Badge::new(t(lang, Msg::AgentLive), Tone::Ok).span(theme);
     vec![
         Block::Section(t(lang, Msg::ReadyAgent).to_owned(), Some(Line::from(live))),
@@ -292,10 +289,8 @@ pub(super) fn side_blocks(state: &AppState, width: usize) -> Vec<Block> {
     blocks.push(Block::Gap);
     match state.agent_link() {
         AgentLink::Connected => {
-            let preview = approval_preview(state, width);
-            let compact = !preview.is_empty();
-            blocks.extend(preview);
-            blocks.extend(runtime(state, compact));
+            blocks.extend(approval_preview(state, width));
+            blocks.extend(runtime(state));
         }
         AgentLink::Checking => {
             let spin = Spinner {

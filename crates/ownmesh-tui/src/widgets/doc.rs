@@ -255,7 +255,7 @@ fn section(theme: &Theme, title: &str, meta: Option<&Line<'static>>, width: usiz
         ));
     }
     Row {
-        hint: meta.cloned(),
+        hint: meta.map(|m| fit(m.clone(), width, theme.glyphs.ellipsis)),
         ..Row::plain(Line::from(spans))
     }
 }
@@ -312,16 +312,20 @@ fn input(
             theme.frame,
         ))
     };
-    let meta_cols = meta.map_or(0, |m| line_width(m) + 1);
+    let shown_meta = meta.filter(|m| line_width(m) + 2 <= inner);
+    let meta_cols = shown_meta.map_or(0, |m| line_width(m) + 1);
     let room = inner.saturating_sub(meta_cols + 2);
     let text = fit(line.clone(), room, theme.glyphs.ellipsis);
-    let gap = inner.saturating_sub(line_width(&text) + meta_cols + 1);
-    let mut field = vec![Span::raw(" ")];
-    field.extend(text.spans);
-    field.push(Span::raw(" ".repeat(gap)));
-    if let Some(meta) = meta.filter(|_| meta_cols <= inner) {
-        field.extend(flatten(meta.clone()));
+    let mut field = Vec::new();
+    if inner > 0 {
+        let gap = inner.saturating_sub(line_width(&text) + meta_cols + 1);
         field.push(Span::raw(" "));
+        field.extend(text.spans);
+        field.push(Span::raw(" ".repeat(gap)));
+        if let Some(meta) = shown_meta {
+            field.extend(flatten(meta.clone()));
+            field.push(Span::raw(" "));
+        }
     }
     // The sunken fill stays inside the frame; spans with a fill keep it.
     let mut spans = vec![Span::styled(theme.glyphs.vline, theme.frame)];
@@ -365,19 +369,40 @@ fn meter(
 /// into every span, so the result survives being split into spans.
 #[must_use]
 pub fn fit(line: Line<'static>, width: usize, ellipsis: &str) -> Line<'static> {
+    let total = line_width(&line);
+    if total <= width {
+        let spans: Vec<_> = line
+            .spans
+            .into_iter()
+            .map(|span| Span::styled(span.content, line.style.patch(span.style)))
+            .collect();
+        return Line::from(spans);
+    }
+    let ellipsis_cols = display_width(ellipsis);
+    if ellipsis_cols > width {
+        return Line::default();
+    }
+    let budget = width - ellipsis_cols;
     let mut used = 0;
-    let mut spans = Vec::with_capacity(line.spans.len());
+    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+    let mut tail_style = line.style;
     for span in line.spans {
         let style = line.style.patch(span.style);
+        tail_style = style;
         let span_width = display_width(&span.content);
-        if used + span_width <= width {
+        if used + span_width <= budget {
             used += span_width;
             spans.push(Span::styled(span.content, style));
             continue;
         }
-        let cut = truncate(&span.content, width.saturating_sub(used), ellipsis);
-        spans.push(Span::styled(cut, style));
+        let cut = truncate(&span.content, budget.saturating_sub(used), "");
+        if !cut.is_empty() {
+            spans.push(Span::styled(cut, style));
+        }
         break;
+    }
+    if !ellipsis.is_empty() {
+        spans.push(Span::styled(ellipsis.to_owned(), tail_style));
     }
     Line::from(spans)
 }

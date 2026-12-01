@@ -8,7 +8,7 @@ use crate::model::{
 };
 use crate::sanitize::SafeText;
 use crate::theme::Theme;
-use crate::widgets::{Badge, Block, Tone};
+use crate::widgets::{keycap, Badge, Block, Tone};
 use crate::width::{display_width, pad_to_width};
 use ratatui::text::{Line, Span};
 
@@ -17,6 +17,7 @@ pub(super) struct Ctx<'a> {
     pub lang: Lang,
     pub theme: &'a Theme,
     pub local_device: Option<&'a str>,
+    pub can_decide: bool,
 }
 
 impl Ctx<'_> {
@@ -73,15 +74,34 @@ const APPROVAL_STATES: [Msg; 4] = [
     Msg::StatusExpired,
 ];
 
-fn approval_badge(ctx: &Ctx<'_>, row: &ApprovalRow) -> Span<'static> {
-    let (label, tone) = match row.status {
+fn approval_state(ctx: &Ctx<'_>, row: &ApprovalRow) -> (&'static str, Tone) {
+    match row.status {
         ApprovalStatus::Pending => (t(ctx.lang, Msg::StatusPending), Tone::Warn),
         ApprovalStatus::Approved => (t(ctx.lang, Msg::StatusApproved), Tone::Ok),
         ApprovalStatus::Denied => (t(ctx.lang, Msg::StatusDenied), Tone::Err),
         ApprovalStatus::Expired => (t(ctx.lang, Msg::StatusExpired), Tone::Muted),
-        ApprovalStatus::Other => (row.state.as_str(), Tone::Muted),
+        ApprovalStatus::Other => ("", Tone::Muted),
+    }
+}
+
+fn approval_badge(ctx: &Ctx<'_>, row: &ApprovalRow) -> Span<'static> {
+    let (label, tone) = approval_state(ctx, row);
+    let label = if label.is_empty() {
+        row.state.as_str()
+    } else {
+        label
     };
     ctx.badge(label, &APPROVAL_STATES, tone)
+}
+
+fn approval_detail_badge(ctx: &Ctx<'_>, row: &ApprovalRow) -> Span<'static> {
+    let (label, tone) = approval_state(ctx, row);
+    let label = if label.is_empty() {
+        row.state.as_str()
+    } else {
+        label
+    };
+    Badge::new(label, tone).span(ctx.theme)
 }
 
 impl RowView for ApprovalRow {
@@ -94,20 +114,30 @@ impl RowView for ApprovalRow {
     }
 
     fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
-        // `a` / `d` only act on a pending request with a usable exact id.
-        let actions = if self.status == ApprovalStatus::Pending && self.exact_id.is_some() {
-            let approve = format!("a {}", t(ctx.lang, Msg::HintApprove));
-            let deny = format!("d {}", t(ctx.lang, Msg::HintDeny));
+        // `a` / `d` only act on a fresh pending request with a usable exact id.
+        let actions = if ctx.can_decide
+            && self.status == ApprovalStatus::Pending
+            && self.exact_id.is_some()
+        {
+            let gap = if ctx.theme.is_tonal() { "" } else { " " };
             Line::from(vec![
-                Badge::new(&approve, Tone::Ok).span(ctx.theme),
+                keycap(ctx.theme, "a"),
+                Span::styled(
+                    format!("{gap}{}", t(ctx.lang, Msg::HintApprove)),
+                    ctx.theme.ok,
+                ),
                 Span::raw("  "),
-                Badge::new(&deny, Tone::Err).span(ctx.theme),
+                keycap(ctx.theme, "d"),
+                Span::styled(
+                    format!("{gap}{}", t(ctx.lang, Msg::HintDeny)),
+                    ctx.theme.err,
+                ),
             ])
         } else {
             Line::default()
         };
         let mut blocks = vec![
-            Block::Split(Line::from(approval_badge(ctx, self)), actions),
+            Block::Split(Line::from(approval_detail_badge(ctx, self)), actions),
             Block::Gap,
             Block::Text(Line::styled(self.capability.to_string(), ctx.theme.title)),
             Block::Gap,

@@ -83,7 +83,7 @@ impl Widget for StatusBar<'_> {
             .filter(|aside| complete && used + line_width(aside) + 2 * GAP.len() <= line_room);
         if let Some(aside) = aside {
             let cols = u16::try_from(line_width(&aside)).unwrap_or(0);
-            let x = right.saturating_sub(cols + 2);
+            let x = right.saturating_sub(cols).saturating_sub(2);
             buf.set_line(x, area.y, &aside, cols);
         }
     }

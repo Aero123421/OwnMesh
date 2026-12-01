@@ -88,14 +88,26 @@ fn the_enter_cue_appears_only_while_review_approvals_is_selected() {
 fn approve_and_deny_pills_show_only_for_actionable_requests() {
     let mut state = populated(Lang::EnUs, UiEnv::default());
     state.view = View::Approvals;
-    let pill = format!("a {}", t(Lang::EnUs, Msg::HintApprove));
     let detail = |state: &AppState| region(&render(state, 120, 40), 50..120, 3..12);
-    assert!(detail(&state).contains(&pill), "{}", detail(&state));
+    let approve = t(Lang::EnUs, Msg::HintApprove);
+    assert!(detail(&state).contains(approve), "{}", detail(&state));
     state.approvals.move_cursor(1);
     assert!(
-        !detail(&state).contains(&pill),
+        !detail(&state).contains(approve),
         "decided requests offer no action"
     );
+    state.approvals.move_cursor(-1);
+    kill_agent(&mut state, FaultKind::AgentOffline, "socket gone");
+    state
+        .approvals
+        .slot
+        .fail_now(Fault::bare(FaultKind::AgentOffline));
+    assert!(
+        !detail(&state).contains(approve),
+        "stale offline requests offer no action"
+    );
+    let mut state = populated(Lang::EnUs, UiEnv::default());
+    state.view = View::Approvals;
     let mut unsafe_id = approval("apr_09", ApprovalStatus::Pending, "r");
     unsafe_id.exact_id = None;
     state.approvals.slot.begin(ReqId(60));
@@ -103,9 +115,73 @@ fn approve_and_deny_pills_show_only_for_actionable_requests() {
         .approvals
         .resolve(ReqId(60), Ok((vec![unsafe_id], ())));
     assert!(
-        !detail(&state).contains(&pill),
+        !detail(&state).contains(approve),
         "an unusable id offers no action"
     );
+}
+
+#[test]
+fn unsaved_settings_preset_never_overrides_header_or_overview() {
+    let mut state = populated(Lang::EnUs, UiEnv::default());
+    // Saved preset is Developer; unsaved Settings choice is Full Access.
+    state.settings.preset = Some(ownmesh_policy::AccessPreset::FullAccess);
+    let text = screen(&render(&state, 120, 40));
+    assert!(
+        text.contains(t(Lang::EnUs, Msg::PresetDeveloper))
+            && !text.contains(t(Lang::EnUs, Msg::PresetFullAccess)),
+        "unsaved preset leaked onto header/overview\n{text}"
+    );
+}
+
+#[test]
+fn wizard_done_shows_close_hint_and_backdrop_clears_highlights() {
+    use crate::state::{SetupOutcome, WizardState};
+    use crate::theme::ColorMode;
+    use ratatui::style::Modifier;
+
+    let mut state = populated(
+        Lang::EnUs,
+        UiEnv {
+            color: ColorMode::NoColor,
+            ..UiEnv::default()
+        },
+    );
+    state.overlay = Some(Overlay::Wizard(WizardState::finished(
+        Lang::EnUs,
+        SetupOutcome::Complete,
+    )));
+    let buf = render(&state, 120, 40);
+    let text = screen(&buf);
+    assert!(
+        text.contains(t(Lang::EnUs, Msg::HintClose))
+            && !text.contains(t(Lang::EnUs, Msg::HintNext)),
+        "{text}"
+    );
+    // Top row is behind the modal backdrop: must not stay reversed/bold.
+    for x in 0..120 {
+        let m = buf[(x, 0)].modifier;
+        assert!(
+            !m.contains(Modifier::REVERSED) && !m.contains(Modifier::BOLD),
+            "backdrop left highlight at col {x}: {m:?}"
+        );
+    }
+}
+
+#[test]
+fn long_palette_query_keeps_cursor_visible() {
+    let mut state = populated(Lang::EnUs, UiEnv::default());
+    state.overlay = Some(Overlay::Palette(PaletteState {
+        query: "a".repeat(60) + "XYZ",
+        cursor: 0,
+    }));
+    let buf = render(&state, 120, 40);
+    let cursor_bg = Theme::new(UiEnv::default()).cursor.bg;
+    let has_cursor = buf
+        .content()
+        .iter()
+        .any(|cell| cell.bg == cursor_bg.unwrap());
+    assert!(has_cursor, "palette cursor dropped on long query");
+    assert!(screen(&buf).contains("XYZ"), "typed tail hidden");
 }
 
 #[test]

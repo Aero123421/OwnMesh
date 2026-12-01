@@ -92,11 +92,17 @@ pub fn scrollbar(buf: &mut Buffer, theme: &Theme, track: Rect, total: usize, sho
     }
     let thumb = (shown.len() * height).div_ceil(total).clamp(1, height);
     let top = (shown.start.min(hidden) * (height - thumb) + hidden / 2) / hidden;
+    let mut clear = theme
+        .surface
+        .remove_modifier(ratatui::style::Modifier::REVERSED | ratatui::style::Modifier::BOLD);
+    if !theme.is_tonal() {
+        clear = clear.bg(ratatui::style::Color::Reset);
+    }
     for (index, y) in (track.y..track.bottom()).enumerate() {
         let (glyph, style) = if (top..top + thumb).contains(&index) {
-            (theme.glyphs.thumb, theme.subtle)
+            (theme.glyphs.thumb, clear.patch(theme.subtle))
         } else {
-            (theme.glyphs.vline, theme.rule)
+            (theme.glyphs.vline, clear.patch(theme.rule))
         };
         buf.set_string(track.x, y, glyph, style);
     }

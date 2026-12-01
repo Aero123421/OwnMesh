@@ -6,7 +6,7 @@ use crate::palette::{self, Command};
 use crate::sanitize::SafeText;
 use crate::state::{AppState, ConfirmDecision, CustodyState, Decision, Overlay, PaletteState};
 use crate::widgets::{keycap, window, Block, Modal, Tone};
-use crate::width::truncate;
+use crate::width::truncate_tail;
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
@@ -55,7 +55,7 @@ fn help(state: &AppState) -> Modal<'_> {
         (
             Msg::PaletteNav,
             vec![
-                (vec!["1-0"], Msg::HelpJump),
+                (vec!["1-9, 0"], Msg::HelpJump),
                 (vec!["Tab", "Shift+Tab"], Msg::HelpCycle),
                 (move_keys, Msg::HelpMove),
                 (vec!["Enter", "l"], Msg::HelpOpen),
@@ -139,8 +139,9 @@ fn palette_modal<'a>(state: &'a AppState, input: &PaletteState, rows: usize) -> 
         field.push(Span::styled(" ", theme.cursor));
         field.push(Span::styled(t(lang, Msg::PaletteSearch), theme.muted));
     } else {
+        // Reserve room inside the 64-col framed input for `> `, cursor, and `18 / 18`.
         field.push(Span::styled(
-            truncate(shown.as_str(), 56, theme.glyphs.ellipsis),
+            truncate_tail(shown.as_str(), 40, theme.glyphs.ellipsis),
             theme.text,
         ));
         field.push(Span::styled(" ", theme.cursor));
@@ -280,13 +281,17 @@ fn custody_modal<'a>(state: &'a AppState, custody: &CustodyState) -> Modal<'a> {
     } else {
         Block::Text(Line::styled(t(lang, keys), theme.accent))
     });
+    let mut modal_keys = vec![("Esc", t(lang, Msg::HintCancel))];
+    if custody.prompt.can_repair() && custody.repairing.is_none() {
+        modal_keys.insert(0, ("Enter", t(lang, Msg::HintConfirm)));
+    }
     Modal {
         theme,
         title: t(lang, Msg::CustodyTitle),
         meta: None,
         width: 80,
         body,
-        keys: Vec::new(),
+        keys: modal_keys,
     }
 }
 

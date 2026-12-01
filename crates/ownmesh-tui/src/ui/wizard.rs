@@ -7,14 +7,15 @@ use crate::sanitize::SafeText;
 use crate::state::wizard::PRESET_CHOICES;
 use crate::state::{AgentLink, AppState, SetupOutcome, WizardState, WizardStep};
 use crate::widgets::{Block, Modal, Spinner, Tone};
-use crate::width::truncate;
+use crate::width::truncate_tail;
 use ownmesh_policy::AccessPreset;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use std::cmp::Ordering;
 
-/// Columns of the URL shown in the server field.
-const URL_COLS: usize = 60;
+/// Columns of the URL shown in the server field (leaves room for cursor inside
+/// the framed input).
+const URL_COLS: usize = 56;
 
 fn preset_desc(preset: AccessPreset) -> Msg {
     match preset {
@@ -153,7 +154,7 @@ fn step_blocks(state: &AppState, wizard: &WizardState) -> Vec<Block> {
         ],
         WizardStep::Server => {
             let shown = SafeText::new(&wizard.url);
-            let input = truncate(shown.as_str(), URL_COLS, theme.glyphs.ellipsis);
+            let input = truncate_tail(shown.as_str(), URL_COLS, theme.glyphs.ellipsis);
             vec![
                 heading(Msg::WizardServer),
                 Block::Gap,

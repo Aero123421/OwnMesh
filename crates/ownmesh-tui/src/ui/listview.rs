@@ -50,6 +50,8 @@ fn ctx(state: &AppState) -> Ctx<'_> {
             .snapshot()
             .and_then(|s| s.device_id.as_ref())
             .map(crate::sanitize::SafeText::as_str),
+        can_decide: state.agent_link() == crate::state::AgentLink::Connected
+            && !state.approvals.slot.is_stale(),
     }
 }
 

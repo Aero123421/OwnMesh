@@ -195,7 +195,7 @@ const TRUE_COLOR: Palette = Palette {
         Color::Rgb(25, 45, 36),
         Color::Rgb(48, 40, 22),
         Color::Rgb(52, 28, 33),
-        Color::Rgb(36, 39, 49),
+        Color::Rgb(48, 52, 65),
         Color::Rgb(52, 37, 28),
     ],
 };
@@ -335,7 +335,9 @@ impl Theme {
             },
             selection_bar: fg(if high { Color::Black } else { accent }),
             keycap: fg(text).add_modifier(bold),
-            backdrop: fg(Color::DarkGray),
+            backdrop: fg(Color::DarkGray)
+                .bg(Color::Reset)
+                .remove_modifier(Modifier::REVERSED | bold),
             cursor: Style::default().add_modifier(Modifier::REVERSED),
             chips: Chips {
                 ok: fg(ok).add_modifier(bold),
@@ -372,7 +374,9 @@ impl Theme {
             selection: plain.add_modifier(Modifier::REVERSED | bold),
             selection_bar: plain.add_modifier(bold),
             keycap: plain.add_modifier(bold),
-            backdrop: plain.add_modifier(dim),
+            backdrop: plain
+                .add_modifier(dim)
+                .remove_modifier(Modifier::REVERSED | bold),
             cursor: plain.add_modifier(Modifier::REVERSED),
             chips: Chips {
                 ok: plain.add_modifier(bold),
@@ -456,6 +460,9 @@ mod tests {
             ];
             for (index, layer) in layers.iter().enumerate() {
                 assert!(!layers[index + 1..].contains(layer), "{layer:?}");
+            }
+            for tint in p.tints {
+                assert_ne!(tint, p.highlight, "chip tint must stand off selection");
             }
         }
     }

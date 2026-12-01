@@ -13,8 +13,10 @@ use ratatui::widgets::{Clear, Widget};
 /// Rows a modal adds around its body: border, title, gap, hairline, keys,
 /// border. Without keys the hairline and keys give way to one gap.
 const CHROME_ROWS: u16 = 6;
-/// Columns from the frame's outer edge to the content: border plus gutter.
-const INSET: u16 = 3;
+/// Columns from the frame's outer edge to the content: border, breathing room,
+/// bar gutter. Leaving one space inside `│` keeps selection and note bars clear
+/// of the dialog border.
+const INSET: u16 = 4;
 
 /// A dialog: a hairline frame, a bold title (with right-aligned meta, or an
 /// `esc` cap when Esc closes it), a body of [`Block`]s, and a key-hint footer
@@ -35,7 +37,11 @@ impl Modal<'_> {
     pub fn render(self, screen: Rect, buf: &mut Buffer) -> Rect {
         let theme = self.theme;
         buf.set_style(screen, theme.backdrop);
-        let width = self.width.min(screen.width.saturating_sub(4)).max(20);
+        let width = self
+            .width
+            .min(screen.width.saturating_sub(4))
+            .max(20)
+            .min(screen.width);
         let content = usize::from(width.saturating_sub(INSET * 2));
         let mut rows = layout(theme, &self.body, content);
         let chrome = if self.keys.is_empty() {
@@ -55,8 +61,8 @@ impl Modal<'_> {
         buf.set_style(area, theme.elevated.patch(theme.text));
         frame(theme, area, buf);
         self.title_row(area, buf);
-        let band = Rect::new(area.x + 1, area.y + 3, area.width - 2, body_rows);
-        render_rows(buf, band, INSET - 1, &rows, theme);
+        let band = Rect::new(area.x + 2, area.y + 3, area.width - 4, body_rows);
+        render_rows(buf, band, INSET - 2, &rows, theme);
         if !self.keys.is_empty() {
             let inner = area.width - INSET * 2;
             let rule = theme.glyphs.rule.repeat(usize::from(inner));
