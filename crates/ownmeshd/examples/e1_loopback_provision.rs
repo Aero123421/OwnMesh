@@ -5,7 +5,8 @@
 
 use ownmesh_identity::{
     delete_device_credential, load_device_credential_for, load_or_create_device_key,
-    store_device_credential, PreferredSecretStore, SecretPurpose, SecretStore, SecretString,
+    store_device_credential, store_human_refresh_token, PreferredSecretStore, SecretPurpose,
+    SecretStore, SecretString,
 };
 use std::path::PathBuf;
 
@@ -31,12 +32,21 @@ fn main() -> Result<(), String> {
             println!("{}", key.public_identity().public_key_hex);
             Ok(())
         }
+        "provision-human" => {
+            let refresh_token =
+                SecretString::new(required_env("OWNMESH_E1_TEST_HUMAN_REFRESH_TOKEN")?);
+            store_human_refresh_token(&store, &refresh_token)
+                .map_err(|error| format!("store isolated human refresh token: {error}"))?;
+            println!("stored");
+            Ok(())
+        }
         "cleanup" => {
             delete_device_credential(&store)
                 .map_err(|error| format!("delete isolated device credential: {error}"))?;
             store
                 .delete(SecretPurpose::DevicePrivateKey)
                 .map_err(|error| format!("delete isolated device key: {error}"))?;
+            let _ = store.delete(SecretPurpose::HumanRefreshToken);
             Ok(())
         }
         "verify" => {

@@ -476,8 +476,9 @@ def main() -> int:
                                      service=f"dev.ownmesh.loopback-test.e9.destination.{marker}", password=password)
         artifact_dir_raw = os.environ.get("OWNMESH_E2E_ARTIFACT_DIR")
         artifact_dir = Path(artifact_dir_raw).resolve() if artifact_dir_raw else None
-        if artifact_dir and not (artifact_dir / "ownmeshd").is_file():
-            raise RuntimeError(f"release artifact directory lacks ownmeshd: {artifact_dir}")
+        daemon_name = "ownmeshd.exe" if os.name == "nt" else "ownmeshd"
+        if artifact_dir and not (artifact_dir / daemon_name).is_file():
+            raise RuntimeError(f"release artifact directory lacks {daemon_name}: {artifact_dir}")
         if artifact_dir:
             source_env["PATH"] = str(artifact_dir) + os.pathsep + source_env.get("PATH", "")
             destination_env["PATH"] = str(artifact_dir) + os.pathsep + destination_env.get("PATH", "")
@@ -524,7 +525,7 @@ def main() -> int:
                 cwd=CONTROL_PLANE, env=source_env, stdout=log, stderr=subprocess.STDOUT,
             )
             log.close(); wait_for_health(issuer, wrangler_process)
-            binary = artifact_dir / "ownmeshd" if artifact_dir else ROOT / "target" / "debug" / ("ownmeshd.exe" if os.name == "nt" else "ownmeshd")
+            binary = artifact_dir / daemon_name if artifact_dir else ROOT / "target" / "debug" / daemon_name
             source_log, destination_log = temp / "source.log", temp / "destination.log"
             source_process = start_daemon(binary, source_env, source_log); destination_process = start_daemon(binary, destination_env, destination_log)
             wait_agent(source_process, source_log, source_root / "state"); wait_agent(destination_process, destination_log, destination_root / "state")

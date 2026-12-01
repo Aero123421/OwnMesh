@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/**/*.ts", "../../scripts/tests/fixtures/workerd-core.ts"]
+}

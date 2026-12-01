@@ -74,10 +74,12 @@ Manual `@coderabbitai` calls are no longer required (kept as a fallback):
 | `typescript` | TS/schema changes | test/typecheck/lint/dry-run, typecheck once |
 | `platform-windows` / `platform-macos` | Rust changes | `cargo check` compat + affected native link/run |
 | `security-fast` | always (fast subset) | changed-range gitleaks + affected boundary tests |
-| `release-policy` | workflow/release changes | checker + mutation + installer, each once |
+| `release-policy` | workflow/release/integration changes | checker + mutation + installer + compatibility/bundle/probe suites |
+| `workerd-smoke` | daemon / control-plane / remote CLI / schema changes | fast PR real-binary `ownmesh` + `ownmeshd` × local `workerd` smoke |
 | `required` / `security-required` | always | fixed aggregators; required checks for branch ruleset (`required` also aggregates `coderabbit-gate` + `do-not-merge` block; no new contexts) |
+| nightly `nightly-native` | schedule/manual | deep Windows/macOS native crate suites (exec/IPC/session/broker/update/PTY) |
 | nightly `scale` | schedule/manual | production boundaries (25k spool, 4.5k pagination, etc.) |
-| nightly `e2e-loopback` | schedule/manual | real binaries × local workerd |
+| nightly `e2e-loopback` | schedule/manual | full E1/E2/E3/E9 + containment (lockdown + wipe exit 78) real binaries × local workerd |
 | weekly `security` deep | schedule/manual | audits, full-history scan, strict SBOM, full adversarial |
 | `release-eligibility` | tag | exact-SHA evidence verification (no CI re-run) |
 
@@ -99,6 +101,7 @@ same entrypoint. Do not duplicate suite commands directly in YAML.
 | `security-fast` | local `run.py security-fast`; CI wraps the same scan in the pinned gitleaks action for upload/summary | `suites.toml [security-fast]` |
 | `security-boundary` | `python3 scripts/ci/run.py security-boundary` | `suites.toml [security-boundary]` |
 | `release-policy` | `python3 scripts/ci/run.py release-policy` | `suites.toml [release-policy]` |
+| `workerd-smoke` | `python3 scripts/ci/run.py workerd-smoke` | `suites.toml [workerd-smoke]` |
 | `tui-i18n` | `python3 scripts/ci/run.py tui-i18n` | `suites.toml [tui-i18n]` |
 | `scale-filesystem` | `python3 scripts/ci/run.py scale --suite filesystem` (nightly/weekly) | `suites.toml [scale-filesystem]` |
 
@@ -122,12 +125,12 @@ cache ROI (`scripts/ci/duration_report.py`) and fix the design.
 - Nightly/weekly failures are not a PR merge gate, but blocking signals
   that require triage, with an owner and a triage Issue; “PR passed so
   ignore” is forbidden. Triage is required before any retry or quarantine.
-- Owners (per `.github/CODEOWNERS`): `scale.yml` and `e2e-loopback.yml`
-  are owned by `@Aero123421`. Each workflow has a `triage` job (`if: failure()`,
-  no secrets) that publishes `owner` / `due` / `issue_title` outputs and a
-  step-summary triage template (owner, 1-business-day due, Issue title/body
-  template, run URL). Create the Issue from that template; do not rely on
-  automatic issue writes.
+- Owners (per `.github/CODEOWNERS`): `scale.yml`, `e2e-loopback.yml`, and
+  `nightly-native.yml` are owned by `@Aero123421`. Each workflow has a `triage`
+  job (`if: failure()`, no secrets) that publishes `owner` / `due` /
+  `issue_title` outputs and a step-summary triage template (owner,
+  1-business-day due, Issue title/body template, run URL). Create the Issue
+  from that template; do not rely on automatic issue writes.
 - Temporary flaky quarantine is prohibited by default. If unavoidable: Issue
   number, owner, expiry, nightly execution required; never applies to
   security/release gates.

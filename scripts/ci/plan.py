@@ -125,8 +125,31 @@ MACOS_SENSITIVE = (
 )
 
 # TypeScript / schema ownership.
-TS_PREFIXES = ("packages/",)
+TS_PREFIXES = ("packages/", "scripts/tests/fixtures/workerd-core.ts")
 SCHEMA_PREFIXES = ("spec-bundle/schemas/", "packages/ownmesh-schema/")
+
+# Paths affecting cross-layer CLI / daemon / control-plane MCP protocol behavior
+# that run the fast PR workerd loopback smoke (heavy E1/E2/E9 stays nightly).
+WORKERD_SMOKE_PREFIXES = (
+    "crates/ownmeshd/",
+    "packages/control-plane/src/",
+    "packages/ownmesh-schema/",
+    "spec-bundle/",
+    "scripts/tests/fixtures/workerd-core.ts",
+    "scripts/tests/test_pr_workerd_smoke.py",
+    "crates/ownmesh/src/auth/",
+    "crates/ownmesh/src/commands/exec.rs",
+    "crates/ownmesh/src/commands/mcp_client.rs",
+    "crates/ownmesh/src/commands/mcp_v2_codec.rs",
+    "crates/ownmesh/src/commands/session_cmd.rs",
+    "crates/ownmesh/src/commands/transfer.rs",
+    "crates/ownmesh/src/commands/cp_cmd.rs",
+    "crates/ownmesh/src/commands/admin_flow.rs",
+    "crates/ownmesh/src/commands/grants_cmd.rs",
+    "crates/ownmesh/src/commands/lockdown.rs",
+    "crates/ownmesh/src/commands/policy_cmd.rs",
+    "crates/ownmesh/src/commands/approval.rs",
+)
 
 # Release trust graph ownership (CODEOWNERS / review automation / PR contract
 # changes alter who gates releases, so they set release_policy=true).
@@ -135,18 +158,30 @@ RELEASE_PREFIXES = (
     ".github/CODEOWNERS",
     ".github/pull_request_template.md",
     ".coderabbit.yaml",
+    "CONTRIBUTING.md",
     "scripts/check_release_quality.py",
+    "scripts/probe_machine_endpoints.py",
     "scripts/tests/run_release_quality_tests.py",
     "scripts/tests/test_installers.py",
+    "scripts/tests/test_client_compatibility.py",
+    "scripts/tests/test_integration_bundles.py",
+    "scripts/tests/test_probe_classification.py",
     "scripts/render_distribution.py",
     "scripts/generate_release_evidence.py",
     "scripts/generate_sbom.py",
     "scripts/verify_sbom.py",
+    "integrations/",
     "installers/",
     "packaging/",
     "release/",
+    "crates/ownmesh-update/src/trust.rs",
     "docs/adr/0001-release-signing-sbom-provenance.md",
     "docs/adr/0022-",
+    "docs/ci-test-tiers.md",
+    "docs/client-compatibility.md",
+    "docs/DOD_1.0.md",
+    "docs/RELEASE_NOTES_",
+    "docs/deploy-cloudflare.md",
     "docs/release-keys/",
 )
 
@@ -230,6 +265,7 @@ def path_gates(path: str) -> set[str]:
             ("security_boundary", SECURITY_PREFIXES),
             ("release_policy", RELEASE_PREFIXES),
             ("installers", INSTALLER_PREFIXES),
+            ("workerd_smoke", WORKERD_SMOKE_PREFIXES),
             ("workflows", (".github/",)),
         )
         if path.startswith(prefixes)
@@ -280,6 +316,7 @@ def plan_for_file_set(files: list[str], labels: set[str] | None = None) -> dict:
         "security_boundary": "security_boundary" in selected,
         "release_policy": "release_policy" in selected,
         "installers": "installers" in selected,
+        "workerd_smoke": "workerd_smoke" in selected,
         "workflows": "workflows" in selected,
         "reason": "docs-only" if docs_only else "path-filtered",
     }, labels)
@@ -301,6 +338,7 @@ def full_plan(reason: str, labels: set[str] | None = None) -> dict:
         "security_boundary": True,
         "release_policy": True,
         "installers": True,
+        "workerd_smoke": True,
         "workflows": True,
         "reason": reason,
     }

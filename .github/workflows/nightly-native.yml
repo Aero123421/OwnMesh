@@ -1,0 +1,109 @@
+name: Native Cross-OS Tests (nightly)
+
+# Deep native Windows and macOS test suites that are too heavy for every PR
+# (PR CI keeps fast compile compatibility + live service/IPC/FS/update smoke).
+# Failures here are blocking signals that require triage with an owner;
+# "PR passed so ignore" is forbidden (see docs/ci-test-tiers.md).
+
+on:
+  schedule:
+    - cron: "11 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-native-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  native-windows:
+    name: Windows native crate tests (nightly)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.92 toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.92.0"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: nightly-native-windows
+
+      - name: Windows native security, exec, IPC, session, broker, and TUI PTY tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ownmesh-exec --lib
+          cargo test --locked -p ownmesh-exec --test prepared_executable_windows
+          cargo test --locked -p ownmesh-ipc --test security_spoofing
+          cargo test --locked -p ownmesh-identity --all-targets
+          cargo test --locked -p ownmesh-persist --all-targets
+          cargo test --locked -p ownmesh-session --test persist_permissions
+          cargo test --locked -p ownmesh-session-host --all-targets -- --test-threads=1
+          cargo test --locked -p ownmesh-broker-client --all-targets
+          cargo test --locked -p ownmesh-logs --all-targets
+          cargo test --locked -p ownmesh-tui --test pty_smoke
+
+  native-macos:
+    name: macOS native crate tests (nightly)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.92 toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.92.0"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: nightly-native-macos
+
+      - name: macOS native security, exec, session, update, broker, and TUI PTY tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ownmesh-exec --test prepared_executable_security
+          cargo test --locked -p ownmesh-session-host --all-targets -- --test-threads=1
+          cargo test --locked -p ownmesh-logs --all-targets
+          cargo test --locked -p ownmesh-update --all-targets
+          cargo test --locked -p ownmesh-broker-client --test v2_unix_transport
+          cargo test --locked -p ownmesh-tui --test pty_smoke
+
+  triage:
+    name: Nightly native failure triage (blocking signal)
+    needs: [native-windows, native-macos]
+    if: failure()
+    runs-on: ubuntu-latest
+    outputs:
+      owner: ${{ steps.triage.outputs.owner }}
+      due: ${{ steps.triage.outputs.due }}
+      issue_title: ${{ steps.triage.outputs.issue_title }}
+    steps:
+      - id: triage
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'owner=@Aero123421' >> "$GITHUB_OUTPUT"
+          echo 'due=triage within 1 business day' >> "$GITHUB_OUTPUT"
+          echo 'issue_title=[nightly-native] Windows/macOS failure needs triage' >> "$GITHUB_OUTPUT"
+          {
+            echo "## Nightly native cross-OS failure triage (blocking, owner required)"
+            echo ""
+            echo "- Owner: @Aero123421 (per .github/CODEOWNERS; docs/ci-test-tiers.md nightly/weekly ownership)"
+            echo "- Due: triage within 1 business day; file an Issue before any retry or quarantine"
+            echo "- Issue template: title \`[nightly-native] <date> <os> failure\`, body links this run URL"
+            echo "- Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } >> "$GITHUB_STEP_SUMMARY"

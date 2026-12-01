@@ -381,8 +381,10 @@ def main() -> int:
     require_text(coderabbit_cfg, "request_changes_workflow: false", "coderabbit advisory request-changes (CI gate is the blocker)")
     # Heavy tiers stay nightly/weekly/release-only, never PR gates.
     e2e_wf = read(".github/workflows/e2e-loopback.yml")
+    nightly_native_wf = read(".github/workflows/nightly-native.yml")
     require("pull_request" not in scale_wf, "scale must not run on PRs (nightly/weekly only)")
     require("pull_request" not in e2e_wf, "e2e must not run on PRs (nightly/release only)")
+    require("pull_request" not in nightly_native_wf, "nightly-native must not run on PRs (nightly only)")
     tiers_doc = read("docs/ci-test-tiers.md")
     require_text(tiers_doc, "review-ready", "tiers doc label table")
     require_text(tiers_doc, "do-not-merge", "tiers doc do-not-merge")
@@ -408,6 +410,7 @@ def main() -> int:
         "security-fast",
         "security-boundary",
         "release-policy",
+        "workerd-smoke",
         "tui-i18n",
         "scale-filesystem",
     ):

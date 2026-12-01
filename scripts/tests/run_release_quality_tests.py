@@ -4,8 +4,10 @@
 Responsibility split (no glob rediscovery):
 - `python scripts/tests/test_installers.py` runs installer integration once.
 - `python scripts/check_release_quality.py` runs the live checker once.
-- This runner runs ONLY the checker unit/mutation tests
-  (`test_mutations.py`, `test_action_pins.py`, `test_release_evidence.py`).
+- This runner runs ONLY the explicit policy/contract/mutation unit suites
+  (`test_mutations`, `test_action_pins`, `test_release_evidence`,
+  `test_client_compatibility`, `test_integration_bundles`,
+  `test_probe_classification`).
 
 Invoked from CI (release-policy job) and locally via:
 
@@ -26,7 +28,14 @@ def main() -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     # Explicit module list: never glob-discover installer/E2E tests here.
-    for module in ("test_mutations", "test_action_pins", "test_release_evidence"):
+    for module in (
+        "test_mutations",
+        "test_action_pins",
+        "test_release_evidence",
+        "test_client_compatibility",
+        "test_integration_bundles",
+        "test_probe_classification",
+    ):
         try:
             suite.addTests(loader.loadTestsFromName(module))
         except Exception as exc:  # fail-closed
