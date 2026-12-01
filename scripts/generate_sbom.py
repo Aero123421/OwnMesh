@@ -161,7 +161,7 @@ def main() -> None:
     node = pnpm_inventory(
         projects[0],
         yaml.safe_load((ROOT / "pnpm-lock.yaml").read_text(encoding="utf-8")),
-        set(modules["skipped"]),
+        set(modules.get("skipped") or ()),
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
