@@ -94,11 +94,24 @@ impl RowView for ApprovalRow {
     }
 
     fn detail(&self, ctx: &Ctx<'_>) -> Vec<Block> {
+        // `a` / `d` only act on a pending request with a usable exact id.
+        let actions = if self.status == ApprovalStatus::Pending && self.exact_id.is_some() {
+            let approve = format!("a {}", t(ctx.lang, Msg::HintApprove));
+            let deny = format!("d {}", t(ctx.lang, Msg::HintDeny));
+            Line::from(vec![
+                Badge::new(&approve, Tone::Ok).span(ctx.theme),
+                Span::raw("  "),
+                Badge::new(&deny, Tone::Err).span(ctx.theme),
+            ])
+        } else {
+            Line::default()
+        };
         let mut blocks = vec![
-            Block::Text(Line::from(approval_badge(ctx, self))),
+            Block::Split(Line::from(approval_badge(ctx, self)), actions),
+            Block::Gap,
+            Block::Text(Line::styled(self.capability.to_string(), ctx.theme.title)),
             Block::Gap,
             ctx.field(Msg::FieldId, self.id.as_str()),
-            ctx.field(Msg::FieldCapability, self.capability.as_str()),
             ctx.field(Msg::FieldState, self.state.as_str()),
             ctx.field(Msg::FieldReason, &ctx.opt(Some(&self.reason))),
             ctx.field(Msg::FieldRequester, &ctx.opt(Some(&self.requester))),

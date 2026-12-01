@@ -58,24 +58,24 @@ fn rows(state: &AppState) -> Vec<Block> {
     let mut blocks: Vec<Block> = editable
         .into_iter()
         .enumerate()
-        .map(|(index, (label, value))| Block::Choice {
-            line: Line::from(vec![
-                Span::styled(
-                    pad_to_width(t(lang, label), label_cols, theme.glyphs.ellipsis),
-                    theme.subtle,
-                ),
-                Span::styled(value, theme.text),
-            ]),
-            selected: index == state.settings.cursor,
-            hint: None,
+        .map(|(index, (label, value))| {
+            let selected = index == state.settings.cursor;
+            Block::Choice {
+                line: Line::from(vec![
+                    Span::styled(
+                        pad_to_width(t(lang, label), label_cols, theme.glyphs.ellipsis),
+                        theme.subtle,
+                    ),
+                    Span::styled(value, theme.text),
+                ]),
+                selected,
+                hint: selected.then(|| Line::styled(theme.glyphs.enter, theme.accent)),
+            }
         })
         .collect();
     blocks.extend([
         Block::Gap,
-        Block::Rule,
-        Block::Gap,
-        Block::Text(Line::styled(t(lang, Msg::SettingsFromEnv), theme.muted)),
-        Block::Gap,
+        Block::Section(t(lang, Msg::SettingsFromEnv).to_owned(), None),
     ]);
     let glyphs = if theme.env.ascii {
         Msg::GlyphsAscii
@@ -126,15 +126,17 @@ fn explanation(state: &AppState) -> Vec<Block> {
     match SettingsRow::ALL.get(state.settings.cursor) {
         Some(SettingsRow::Language) => {
             for candidate in Lang::ALL {
-                let style = if candidate == lang {
-                    theme.accent.add_modifier(Modifier::BOLD)
+                let (mark, mark_style, style) = if candidate == lang {
+                    let strong = theme.accent.add_modifier(Modifier::BOLD);
+                    (theme.glyphs.online, theme.accent, strong)
                 } else {
-                    theme.subtle
+                    (theme.glyphs.offline, theme.muted, theme.subtle)
                 };
-                blocks.push(Block::Text(Line::styled(
-                    format!("{} ({})", candidate.native_name(), candidate.bcp47()),
-                    style,
-                )));
+                blocks.push(Block::Text(Line::from(vec![
+                    Span::styled(mark, mark_style),
+                    Span::styled(format!(" {}", candidate.native_name()), style),
+                    Span::styled(format!("  {}", candidate.bcp47()), theme.muted),
+                ])));
             }
             blocks.push(Block::Gap);
         }
@@ -208,7 +210,10 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, state: &AppState, area: Rect)
         }
         PaneLayout::One(rect) => {
             let mut blocks = rows(state);
-            blocks.extend([Block::Gap, Block::Rule, Block::Gap]);
+            blocks.extend([
+                Block::Gap,
+                Block::Section(t(state.lang, Msg::FieldDetail).to_owned(), None),
+            ]);
             blocks.extend(explanation(state));
             panel(frame, state, rect, Msg::NavSettings, &blocks);
         }

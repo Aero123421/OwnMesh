@@ -107,10 +107,12 @@ pub struct Theme {
     pub glyphs: &'static Glyphs,
     /// Whole-screen fill (tonal modes only).
     pub canvas: Style,
-    /// Panels and the header/footer bars.
+    /// Panels.
     pub surface: Style,
-    /// Modals, tiles, chips, and the selected row.
+    /// Modals, cards, and tiles.
     pub elevated: Style,
+    /// Sunken wells: technical detail and text inputs.
+    pub well: Style,
     pub text: Style,
     pub subtle: Style,
     pub muted: Style,
@@ -121,28 +123,43 @@ pub struct Theme {
     pub err: Style,
     /// Hairlines and dividers.
     pub rule: Style,
+    /// Dialog borders: crisper than a hairline, quieter than text.
+    pub frame: Style,
     /// Patch for the selected row; span colors survive in tonal modes.
     pub selection: Style,
     /// The bar marking the selected row, drawn over `selection`.
     pub selection_bar: Style,
-    pub key: Style,
+    /// A key drawn as a raised cap.
+    pub keycap: Style,
     /// Patch that dims everything behind a modal.
     pub backdrop: Style,
     /// Text-input cursor cell.
     pub cursor: Style,
-    /// Text-input field.
-    pub field: Style,
+    /// Status chips: tone text on a matching tint.
+    pub chips: Chips,
     /// Text drawn on a solid tone pill.
     on_tone: Style,
 }
 
-/// Raw palette for one color mode.
+/// Chip styles per tone (tinted in tonal modes, bold tone text otherwise).
+#[derive(Debug, Clone, Copy)]
+pub struct Chips {
+    pub ok: Style,
+    pub warn: Style,
+    pub err: Style,
+    pub muted: Style,
+    pub accent: Style,
+}
+
+/// Raw palette for one tonal color mode.
 struct Palette {
     canvas: Color,
     surface: Color,
     elevated: Color,
-    rule: Color,
     highlight: Color,
+    keycap: Color,
+    rule: Color,
+    frame: Color,
     text: Color,
     subtle: Color,
     muted: Color,
@@ -152,40 +169,56 @@ struct Palette {
     err: Color,
     shade: Color,
     faint: Color,
+    /// Chip backgrounds: ok, warn, err, muted, accent.
+    tints: [Color; 5],
 }
 
+/// Warm-neutral carbon with a peach accent and cool semantic tones.
 const TRUE_COLOR: Palette = Palette {
-    canvas: Color::Rgb(14, 16, 21),
-    surface: Color::Rgb(21, 24, 33),
-    elevated: Color::Rgb(29, 34, 48),
-    rule: Color::Rgb(40, 46, 63),
-    highlight: Color::Rgb(39, 46, 66),
-    text: Color::Rgb(230, 234, 242),
-    subtle: Color::Rgb(160, 168, 189),
-    muted: Color::Rgb(104, 112, 134),
-    accent: Color::Rgb(122, 162, 247),
-    ok: Color::Rgb(158, 206, 106),
-    warn: Color::Rgb(224, 175, 104),
-    err: Color::Rgb(247, 118, 142),
-    shade: Color::Rgb(9, 10, 14),
-    faint: Color::Rgb(58, 64, 82),
+    canvas: Color::Rgb(11, 12, 15),
+    surface: Color::Rgb(18, 19, 24),
+    elevated: Color::Rgb(26, 28, 35),
+    highlight: Color::Rgb(36, 39, 49),
+    keycap: Color::Rgb(46, 49, 61),
+    rule: Color::Rgb(42, 45, 56),
+    frame: Color::Rgb(66, 70, 84),
+    text: Color::Rgb(239, 239, 241),
+    subtle: Color::Rgb(155, 161, 176),
+    muted: Color::Rgb(100, 106, 120),
+    accent: Color::Rgb(250, 178, 131),
+    ok: Color::Rgb(127, 216, 164),
+    warn: Color::Rgb(232, 194, 122),
+    err: Color::Rgb(236, 122, 132),
+    shade: Color::Rgb(6, 7, 9),
+    faint: Color::Rgb(52, 56, 66),
+    tints: [
+        Color::Rgb(25, 45, 36),
+        Color::Rgb(48, 40, 22),
+        Color::Rgb(52, 28, 33),
+        Color::Rgb(36, 39, 49),
+        Color::Rgb(52, 37, 28),
+    ],
 };
 
+/// The 256-color cube has no dark warm tints, so chips sit on neutral grey.
 const ANSI_256: Palette = Palette {
-    canvas: Color::Indexed(233),
-    surface: Color::Indexed(234),
-    elevated: Color::Indexed(235),
-    rule: Color::Indexed(238),
-    highlight: Color::Indexed(237),
-    text: Color::Indexed(254),
+    canvas: Color::Indexed(232),
+    surface: Color::Indexed(233),
+    elevated: Color::Indexed(234),
+    highlight: Color::Indexed(235),
+    keycap: Color::Indexed(236),
+    rule: Color::Indexed(237),
+    frame: Color::Indexed(240),
+    text: Color::Indexed(255),
     subtle: Color::Indexed(248),
     muted: Color::Indexed(243),
-    accent: Color::Indexed(111),
-    ok: Color::Indexed(150),
-    warn: Color::Indexed(179),
-    err: Color::Indexed(204),
-    shade: Color::Indexed(232),
-    faint: Color::Indexed(239),
+    accent: Color::Indexed(216),
+    ok: Color::Indexed(115),
+    warn: Color::Indexed(222),
+    err: Color::Indexed(210),
+    shade: Color::Indexed(16),
+    faint: Color::Indexed(238),
+    tints: [Color::Indexed(236); 5],
 };
 
 impl Theme {
@@ -224,29 +257,38 @@ impl Theme {
 
     fn tonal(env: UiEnv, glyphs: &'static Glyphs, p: &Palette) -> Self {
         let fg = |color| Style::default().fg(color);
+        let bold = Modifier::BOLD;
+        let chip = |tone, tint| fg(tone).bg(tint).add_modifier(bold);
         Self {
             env,
             glyphs,
             canvas: Style::default().bg(p.canvas).fg(p.text),
             surface: Style::default().bg(p.surface),
             elevated: Style::default().bg(p.elevated),
+            well: Style::default().bg(p.canvas),
             text: fg(p.text),
             subtle: fg(p.subtle),
             muted: fg(p.muted),
-            title: fg(p.text).add_modifier(Modifier::BOLD),
+            title: fg(p.text).add_modifier(bold),
             accent: fg(p.accent),
             ok: fg(p.ok),
             warn: fg(p.warn),
             err: fg(p.err),
             rule: fg(p.rule),
-            selection: Style::default()
-                .bg(p.highlight)
-                .add_modifier(Modifier::BOLD),
+            frame: fg(p.frame),
+            // The tint and the bar mark the row; text keeps its own weight.
+            selection: Style::default().bg(p.highlight),
             selection_bar: fg(p.accent),
-            key: fg(p.text).add_modifier(Modifier::BOLD),
+            keycap: fg(p.text).bg(p.keycap).add_modifier(bold),
             backdrop: Style::default().fg(p.faint).bg(p.shade),
             cursor: Style::default().bg(p.accent).fg(p.canvas),
-            field: Style::default().bg(p.surface),
+            chips: Chips {
+                ok: chip(p.ok, p.tints[0]),
+                warn: chip(p.warn, p.tints[1]),
+                err: chip(p.err, p.tints[2]),
+                muted: chip(p.subtle, p.tints[3]),
+                accent: chip(p.accent, p.tints[4]),
+            },
             on_tone: fg(p.canvas),
         }
     }
@@ -265,12 +307,14 @@ impl Theme {
             [Color::Green, Color::Yellow, Color::Red]
         };
         let strong = if high { bold } else { Modifier::empty() };
+        let rule = fg(if high { Color::Gray } else { Color::DarkGray });
         Self {
             env,
             glyphs,
             canvas: Style::default(),
             surface: Style::default(),
             elevated: Style::default(),
+            well: Style::default(),
             text: fg(text),
             subtle: fg(subtle),
             muted: fg(muted),
@@ -279,7 +323,8 @@ impl Theme {
             ok: fg(ok).add_modifier(strong),
             warn: fg(warn).add_modifier(strong),
             err: fg(err).add_modifier(bold),
-            rule: fg(if high { Color::Gray } else { Color::DarkGray }),
+            rule,
+            frame: rule,
             selection: if high {
                 Style::default()
                     .fg(Color::Black)
@@ -289,10 +334,16 @@ impl Theme {
                 fg(accent).add_modifier(bold)
             },
             selection_bar: fg(if high { Color::Black } else { accent }),
-            key: fg(text).add_modifier(bold),
+            keycap: fg(text).add_modifier(bold),
             backdrop: fg(Color::DarkGray),
             cursor: Style::default().add_modifier(Modifier::REVERSED),
-            field: Style::default().add_modifier(Modifier::UNDERLINED),
+            chips: Chips {
+                ok: fg(ok).add_modifier(bold),
+                warn: fg(warn).add_modifier(bold),
+                err: fg(err).add_modifier(bold),
+                muted: fg(muted).add_modifier(bold),
+                accent: fg(accent).add_modifier(bold),
+            },
             on_tone: Style::default(),
         }
     }
@@ -300,27 +351,36 @@ impl Theme {
     fn attributes_only(env: UiEnv, glyphs: &'static Glyphs) -> Self {
         let plain = Style::default();
         let bold = Modifier::BOLD;
+        let dim = Modifier::DIM;
         Self {
             env,
             glyphs,
             canvas: plain,
             surface: plain,
             elevated: plain,
+            well: plain,
             text: plain,
             subtle: plain,
-            muted: plain.add_modifier(Modifier::DIM),
+            muted: plain.add_modifier(dim),
             title: plain.add_modifier(bold),
             accent: plain.add_modifier(bold),
             ok: plain,
             warn: plain.add_modifier(bold),
             err: plain.add_modifier(bold | Modifier::UNDERLINED),
-            rule: plain.add_modifier(Modifier::DIM),
+            rule: plain.add_modifier(dim),
+            frame: plain.add_modifier(dim),
             selection: plain.add_modifier(Modifier::REVERSED | bold),
             selection_bar: plain.add_modifier(bold),
-            key: plain.add_modifier(bold),
-            backdrop: plain.add_modifier(Modifier::DIM),
+            keycap: plain.add_modifier(bold),
+            backdrop: plain.add_modifier(dim),
             cursor: plain.add_modifier(Modifier::REVERSED),
-            field: plain.add_modifier(Modifier::UNDERLINED),
+            chips: Chips {
+                ok: plain.add_modifier(bold),
+                warn: plain.add_modifier(bold),
+                err: plain.add_modifier(bold | Modifier::UNDERLINED),
+                muted: plain.add_modifier(bold | dim),
+                accent: plain.add_modifier(bold),
+            },
             on_tone: plain,
         }
     }
@@ -383,6 +443,24 @@ mod tests {
     }
 
     #[test]
+    fn tonal_layers_never_share_a_color() {
+        for p in [&TRUE_COLOR, &ANSI_256] {
+            let layers = [
+                p.canvas,
+                p.surface,
+                p.elevated,
+                p.highlight,
+                p.keycap,
+                p.rule,
+                p.frame,
+            ];
+            for (index, layer) in layers.iter().enumerate() {
+                assert!(!layers[index + 1..].contains(layer), "{layer:?}");
+            }
+        }
+    }
+
+    #[test]
     fn no_color_theme_sets_no_colors() {
         let theme = Theme::new(UiEnv {
             color: ColorMode::NoColor,
@@ -403,10 +481,16 @@ mod tests {
             theme.rule,
             theme.selection,
             theme.selection_bar,
-            theme.key,
             theme.backdrop,
             theme.cursor,
-            theme.field,
+            theme.well,
+            theme.frame,
+            theme.keycap,
+            theme.chips.ok,
+            theme.chips.warn,
+            theme.chips.err,
+            theme.chips.muted,
+            theme.chips.accent,
             theme.solid(theme.warn),
         ] {
             assert_eq!(style.fg, None);

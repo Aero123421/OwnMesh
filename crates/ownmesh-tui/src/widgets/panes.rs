@@ -7,6 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
+use std::ops::Range;
 
 /// Width from which master and detail are shown side by side.
 pub const TWO_PANE_MIN_COLS: u16 = 108;
@@ -78,6 +79,26 @@ pub fn divider(buf: &mut Buffer, theme: &Theme, master: Rect, detail: Rect) {
     let x = master.right() + (detail.x - master.right()) / 2;
     for y in master.y..master.bottom() {
         buf.set_string(x, y, theme.glyphs.vline, theme.rule);
+    }
+}
+
+/// One-column scrollbar in `track` for `total` rows of which `shown` are
+/// visible. Draws nothing when every row fits.
+pub fn scrollbar(buf: &mut Buffer, theme: &Theme, track: Rect, total: usize, shown: Range<usize>) {
+    let height = usize::from(track.height);
+    let hidden = total.saturating_sub(shown.len());
+    if track.width == 0 || height == 0 || hidden == 0 {
+        return;
+    }
+    let thumb = (shown.len() * height).div_ceil(total).clamp(1, height);
+    let top = (shown.start.min(hidden) * (height - thumb) + hidden / 2) / hidden;
+    for (index, y) in (track.y..track.bottom()).enumerate() {
+        let (glyph, style) = if (top..top + thumb).contains(&index) {
+            (theme.glyphs.thumb, theme.subtle)
+        } else {
+            (theme.glyphs.vline, theme.rule)
+        };
+        buf.set_string(track.x, y, glyph, style);
     }
 }
 
@@ -170,6 +191,31 @@ mod tests {
     fn centered_never_exceeds_the_screen() {
         let screen = Rect::new(0, 0, 40, 10);
         assert_eq!(centered(screen, 100, 100), screen);
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_the_window_and_hides_when_all_fit() {
+        let theme = Theme::new(crate::theme::UiEnv::default());
+        let column = |shown: Range<usize>| {
+            let track = Rect::new(0, 0, 1, 10);
+            let mut buf = Buffer::empty(track);
+            scrollbar(&mut buf, &theme, track, 40, shown);
+            (0..10)
+                .map(|y| buf[(0, y)].symbol().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let thumb = theme.glyphs.thumb;
+        let top = column(0..10);
+        assert_eq!(top[0], thumb);
+        assert_ne!(top[9], thumb);
+        let bottom = column(30..40);
+        assert_eq!(bottom[9], thumb);
+        assert_ne!(bottom[0], thumb);
+        assert_eq!(top.iter().filter(|s| *s == thumb).count(), 3);
+        let track = Rect::new(0, 0, 1, 10);
+        let mut buf = Buffer::empty(track);
+        scrollbar(&mut buf, &theme, track, 5, 0..5);
+        assert!((0..10).all(|y| buf[(0, y)].symbol() == " "));
     }
 
     #[test]

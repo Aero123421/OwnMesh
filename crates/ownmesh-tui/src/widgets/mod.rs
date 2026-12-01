@@ -12,11 +12,11 @@ mod panes;
 pub use bars::{KeyHintBar, StatusBar};
 pub use doc::{layout, render_rows, window, Block};
 pub use modal::Modal;
-pub use panes::{centered, column, divider, PaneLayout, Panel};
+pub use panes::{centered, column, divider, scrollbar, PaneLayout, Panel};
 
 use crate::theme::Theme;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 
 /// Semantic tone shared by badges, marks, headlines, and notices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,17 @@ impl Tone {
             Self::Warn => theme.warn,
             Self::Err => theme.err,
             Self::Muted => theme.muted,
+        }
+    }
+
+    /// Chip style: tone text on a matching tint.
+    #[must_use]
+    pub fn chip(self, theme: &Theme) -> Style {
+        match self {
+            Self::Ok => theme.chips.ok,
+            Self::Warn => theme.chips.warn,
+            Self::Err => theme.chips.err,
+            Self::Muted => theme.chips.muted,
         }
     }
 
@@ -66,15 +77,51 @@ impl<'a> Badge<'a> {
 
     #[must_use]
     pub fn span(self, theme: &Theme) -> Span<'static> {
-        let style = self.tone.style(theme).add_modifier(Modifier::BOLD);
         if theme.env.ascii {
+            let style = self.tone.style(theme).add_modifier(Modifier::BOLD);
             Span::styled(format!("[{}]", self.label), style)
         } else if theme.is_tonal() {
-            Span::styled(format!(" {} ", self.label), style.patch(theme.elevated))
+            Span::styled(format!(" {} ", self.label), self.tone.chip(theme))
         } else {
-            Span::styled(self.label.to_owned(), style)
+            Span::styled(self.label.to_owned(), self.tone.chip(theme))
         }
     }
+}
+
+/// One key cap: a raised pill in tonal modes, bold text otherwise.
+#[must_use]
+pub fn keycap(theme: &Theme, key: &str) -> Span<'static> {
+    if theme.is_tonal() {
+        Span::styled(format!(" {key} "), theme.keycap)
+    } else {
+        Span::styled(key.to_owned(), theme.keycap)
+    }
+}
+
+/// Key caps for keys that do the same thing.
+#[must_use]
+pub fn keycaps(theme: &Theme, keys: &[&str]) -> Line<'static> {
+    let gap = if theme.is_tonal() { " " } else { "  " };
+    let mut spans = Vec::with_capacity(keys.len() * 2);
+    for (index, key) in keys.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(gap));
+        }
+        spans.push(keycap(theme, key));
+    }
+    Line::from(spans)
+}
+
+/// A key cap and its muted label. The cap's own padding separates them in
+/// tonal modes, so the text always reads `key label`.
+#[must_use]
+pub fn key_hint(theme: &Theme, key: &str, label: &str) -> [Span<'static>; 2] {
+    let label = if theme.is_tonal() {
+        label.to_owned()
+    } else {
+        format!(" {label}")
+    };
+    [keycap(theme, key), Span::styled(label, theme.muted)]
 }
 
 /// Loading indicator; static under reduced motion.
@@ -124,11 +171,31 @@ mod tests {
         });
         assert_eq!(Badge::new("OK", Tone::Ok).span(&ascii).content, "[OK]");
         let tonal = Theme::new(UiEnv::default());
-        assert_eq!(Badge::new("OK", Tone::Ok).span(&tonal).content, " OK ");
+        let chip = Badge::new("OK", Tone::Ok).span(&tonal);
+        assert_eq!(chip.content, " OK ");
+        assert_ne!(
+            chip.style.bg, tonal.elevated.bg,
+            "chips carry their own tint"
+        );
         let flat = Theme::new(UiEnv {
             color: ColorMode::Ansi16,
             ..UiEnv::default()
         });
         assert_eq!(Badge::new("OK", Tone::Ok).span(&flat).content, "OK");
+    }
+
+    #[test]
+    fn key_hints_read_key_space_label_in_every_mode() {
+        for color in crate::theme::ColorMode::ALL {
+            let theme = Theme::new(UiEnv {
+                color,
+                ..UiEnv::default()
+            });
+            let text: String = key_hint(&theme, "q", "quit")
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(text.trim_start() == "q quit", "{color:?}: {text:?}");
+        }
     }
 }

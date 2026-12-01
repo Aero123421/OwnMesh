@@ -9,6 +9,7 @@ mod chrome;
 mod listview;
 mod overlays;
 mod overview;
+mod overview_side;
 mod rows;
 mod settings;
 mod wizard;
@@ -107,6 +108,8 @@ fn draw_too_small(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), rect);
 }
 
+#[cfg(test)]
+mod craft_tests;
 #[cfg(test)]
 mod design_tests;
 #[cfg(test)]

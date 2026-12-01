@@ -34,6 +34,15 @@ pub fn display_width(text: &str) -> usize {
     total
 }
 
+/// Terminal columns occupied by a styled line, measured like [`display_width`].
+#[must_use]
+pub fn line_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| display_width(&span.content))
+        .sum()
+}
+
 /// Cut `text` to at most `max_cols` columns, ending with `ellipsis` when cut.
 ///
 /// A wide grapheme that would straddle the limit is dropped rather than split,

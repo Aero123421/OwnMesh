@@ -26,6 +26,13 @@ pub struct Glyphs {
     pub spinner: &'static [&'static str],
     pub still: &'static str,
     pub up_down: &'static str,
+    /// Dialog and input frame corners: top-left, top-right, bottom-left,
+    /// bottom-right. Edges reuse `rule` and `vline`.
+    pub corners: [&'static str; 4],
+    /// Scrollbar thumb; the track reuses `vline`.
+    pub thumb: &'static str,
+    /// "Enter runs this" cue on the selected row.
+    pub enter: &'static str,
 }
 
 impl Glyphs {
@@ -47,6 +54,9 @@ impl Glyphs {
         spinner: &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
         still: "…",
         up_down: "↑↓",
+        corners: ["╭", "╮", "╰", "╯"],
+        thumb: "┃",
+        enter: "↵",
     };
     pub(super) const ASCII: Self = Self {
         bar: "|",
@@ -66,6 +76,9 @@ impl Glyphs {
         spinner: &["|", "/", "-", "\\"],
         still: "*",
         up_down: "j/k",
+        corners: ["+", "+", "+", "+"],
+        thumb: "#",
+        enter: ">",
     };
 
     /// Every symbol of the Unicode set. The exhaustive destructuring makes a
@@ -91,12 +104,51 @@ impl Glyphs {
             spinner,
             still,
             up_down,
+            corners,
+            thumb,
+            enter,
         } = Self::UNICODE;
         let mut out = vec![
             bar, rule, vline, fill, online, offline, done, attention, failed, pending, ellipsis,
-            separator, pointer, times, still, up_down,
+            separator, pointer, times, still, up_down, thumb, enter,
         ];
         out.extend_from_slice(spinner);
+        out.extend_from_slice(&corners);
+        out
+    }
+
+    /// Every symbol of the ASCII set (same exhaustive destructuring).
+    #[cfg(test)]
+    #[must_use]
+    pub fn ascii_symbols() -> Vec<&'static str> {
+        let Self {
+            bar,
+            rule,
+            vline,
+            fill,
+            online,
+            offline,
+            done,
+            attention,
+            failed,
+            pending,
+            ellipsis,
+            separator,
+            pointer,
+            times,
+            spinner,
+            still,
+            up_down,
+            corners,
+            thumb,
+            enter,
+        } = Self::ASCII;
+        let mut out = vec![
+            bar, rule, vline, fill, online, offline, done, attention, failed, pending, ellipsis,
+            separator, pointer, times, still, up_down, thumb, enter,
+        ];
+        out.extend_from_slice(spinner);
+        out.extend_from_slice(&corners);
         out
     }
 }
@@ -108,7 +160,7 @@ pub fn ascii_fold(ch: char) -> Option<char> {
     Some(match ch {
         '…' | '·' | '•' | '░' | '▒' => '.',
         '—' | '–' | '─' | '━' | '┄' | '╌' => '-',
-        '→' | '›' | '»' | '▸' | '▶' => '>',
+        '→' | '›' | '»' | '▸' | '▶' | '↵' => '>',
         '←' | '‹' | '«' | '◂' | '◀' => '<',
         '↑' => '^',
         '↓' => 'v',
@@ -131,10 +183,9 @@ mod tests {
 
     #[test]
     fn ascii_glyphs_are_ascii_and_every_unicode_glyph_folds() {
-        let ascii = &Glyphs::ASCII;
-        assert!([ascii.bar, ascii.fill, ascii.failed]
-            .iter()
-            .all(|g| g.is_ascii()));
+        for glyph in Glyphs::ascii_symbols() {
+            assert!(glyph.is_ascii(), "{glyph:?} is not ASCII");
+        }
         for glyph in Glyphs::unicode_symbols() {
             for ch in glyph.chars().filter(|c| !c.is_ascii()) {
                 assert!(ascii_fold(ch).is_some(), "{ch:?} has no ASCII fold");
