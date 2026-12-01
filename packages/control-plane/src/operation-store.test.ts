@@ -14,7 +14,7 @@ import {
 } from "./operation-store.ts";
 import { MemoryStore } from "./store.ts";
 import { internalDoHeaders } from "./util.ts";
-import { OperationRoom } from "./device-room.ts";
+import { applyMcpOperationResult, OperationRoom } from "./device-room.ts";
 
 const OP_SECRET = "test-session-secret-for-op-room-00000000";
 
@@ -140,6 +140,31 @@ test("DeviceOperationLog prune mirrors retention semantics", async () => {
   );
 });
 
+test("retention resumes after the first page across wakes, including both index families", async () => {
+  const storage = new InMemoryDeviceOpStorage();
+  const tenant = "ten_ops";
+  const log = new DeviceOperationLog(storage, 100);
+  for (let index = 0; index < 32; index += 1) {
+    await log.put(makeOp(`op_a_${String(index).padStart(2, "0")}`));
+  }
+  const expired = makeOp("op_z");
+  await log.put({ ...expired, status: "completed", updated_at: "2000-01-01T00:00:00.000Z" });
+  const danglingIdem = "dxidem:v1:ten_ops\0prin_ops\0dev_ops\0zz";
+  const danglingCorr = "dxcorr:v1:ten_ops:zz";
+  await storage.put(danglingIdem, "missing");
+  await storage.put(danglingCorr, "missing");
+  const first = await log.prune(tenant, Date.now(), 32);
+  assert.deepEqual(first, { deleted: 0, compacted: 0, indexesReaped: 0, needsFollowup: true });
+
+  const woken = new DeviceOperationLog(storage, 100);
+  const second = await woken.prune(tenant, Date.now(), 32);
+  assert.equal(second.compacted, 1);
+  assert.equal(second.indexesReaped, 2);
+  assert.equal(await storage.get(danglingIdem), undefined);
+  assert.equal(await storage.get(danglingCorr), undefined);
+  assert.equal((await woken.get(expired.operation_id, tenant))?.status, "tombstone");
+});
+
 test("HybridOperationStore falls back to D1 for pre-cutover rows", async () => {
   const base = new MemoryStore();
   await base.ensureBootstrap();
@@ -168,7 +193,7 @@ test("HybridOperationStore falls back to D1 for pre-cutover rows", async () => {
       expected?: Record<string, unknown>,
     ) => roomLog.update(id, "ten_ops", patch, from, expected),
   };
-  const hybrid = new HybridOperationStore(primary, d1);
+  const hybrid = new HybridOperationStore(primary, d1, "ten_ops", Date.now() + 60_000);
   // Pre-cutover row visible through the hybrid.
   assert.equal((await hybrid.get("op_legacy_1"))?.status, "pending");
   // Claim with a D1-owned key converges without a room write.
@@ -193,7 +218,7 @@ test("resolver routes by mode, bindings, and cutover cursor", async () => {
 
   const noBindings = createOperationStoreResolver({ OWNMESH_OPERATION_STORE: "device_do" }, base);
   assert.equal(noBindings.mode, "device_do");
-  // No OPERATION_ROOM/SESSION_SECRET -> safe D1 fallback.
+  // A tenant with no cutover still uses D1.
   assert.equal((await noBindings.forTenant("ten_ops", "prin_ops")).auditCovered, false);
 
   const fakeRoom = { idFromName: () => ({}), get: () => ({ fetch: async () => new Response("{}") }) };
@@ -207,8 +232,9 @@ test("resolver routes by mode, bindings, and cutover cursor", async () => {
   const before = await resolver.forTenant("ten_ops", "prin_ops");
   assert.equal(before.ops.backend, "d1");
   assert.equal(before.auditCovered, false);
-  // Cutover cursor routes to the room (fresh tenant avoids the 60s isolate cache).
+  // A completed cutover takes effect immediately.
   await base.setOperationStoreCutover("ten_cut", new Date().toISOString());
+  await assert.rejects(noBindings.forTenant("ten_cut", "prin_ops"), /operation_room_unavailable/);
   const after = await resolver.forTenant("ten_cut", "prin_ops");
   assert.equal(after.ops.backend, "operation-room");
   assert.equal(after.auditCovered, true);
@@ -219,7 +245,56 @@ test("resolver routes by mode, bindings, and cutover cursor", async () => {
   assert.equal(escaped.auditCovered, false);
 });
 
+test("a cancellation fence ignores stale running and approval replies but accepts a terminal result", async () => {
+  const store = new MemoryStore();
+  const op = { ...makeOp("op_cancelling"), status: "cancel_requested", workspace_id: null };
+  const ops = new D1OperationStore(store);
+  await ops.put(op);
+  const apply = (payload: Record<string, unknown>) => applyMcpOperationResult(ops, store, {
+    operationId: op.operation_id, correlationId: op.correlation_id, deviceId: op.device_id, payload,
+  });
+  for (const payload of [{ status: "running" }, { status: "failed", error: { code: "OWNMESH_E_APPROVAL_REQUIRED" } }]) {
+    assert.deepEqual(await apply(payload), { ok: false, error: "cas_conflict" });
+    assert.equal((await ops.get(op.operation_id))?.status, "cancel_requested");
+  }
+  assert.equal((await apply({ status: "cancelled" })).ok, true);
+  assert.equal((await ops.get(op.operation_id))?.status, "cancelled");
+});
+
+test("cutover read errors and operation-room failures do not select D1", async () => {
+  const base = new MemoryStore();
+  const pending = makeOp("op_post_cutover");
+  await base.putMcpOperation(pending);
+  const marker = "2000-01-01T00:00:00.000Z";
+  let roomDown = true;
+  const env = {
+    OWNMESH_OPERATION_STORE: "device_do",
+    SESSION_SECRET: OP_SECRET,
+    OPERATION_ROOM: {
+      idFromName: () => ({}),
+      get: () => ({ fetch: async () => roomDown ? new Response("unavailable", { status: 503 }) : new Response("{}") }),
+    },
+  };
+  const resolver = createOperationStoreResolver(env, base);
+  assert.equal((await resolver.forTenant(pending.tenant_id, pending.principal_id)).ops.backend, "d1");
+  await base.setOperationStoreCutover(pending.tenant_id, marker);
+  const { ops } = await resolver.forTenant(pending.tenant_id, pending.principal_id);
+  await assert.rejects(ops.get(pending.operation_id), /operation_room_503/);
+  await assert.rejects(ops.transition(pending.operation_id, { status: "completed" }), /operation_room_503/);
+  roomDown = false;
+  assert.equal(await ops.get(pending.operation_id), null, "post-cutover D1 rows are outside the fallback");
+  assert.equal(await ops.transition(pending.operation_id, { status: "completed" }), null);
+  assert.equal((await base.getMcpOperation(pending.operation_id))?.status, "pending");
+  const transfer = { ...makeOp("op_transfer_post_cutover"), tool: "__transfer_preflight_source" };
+  await base.putMcpOperation(transfer);
+  assert.equal((await ops.get(transfer.operation_id))?.status, "pending");
+  assert.equal((await ops.transition(transfer.operation_id, { status: "failed" }))?.status, "failed");
+  base.getOperationStoreCutover = async () => { throw new Error("cutover unavailable"); };
+  await assert.rejects(resolver.forTenant(pending.tenant_id, pending.principal_id), /operation_store_cutover_unavailable/);
+});
+
 function fakeDoState() {
+  let alarm: number | null = null;
   const rows = new Map<string, unknown>();
   return {
     rows,
@@ -229,10 +304,12 @@ function fakeDoState() {
         rows.set(key, value);
       },
       delete: async (key: string) => rows.delete(key),
-      list: async (opts: { prefix: string; limit?: number }) => {
+      getAlarm: async () => alarm,
+      setAlarm: async (next: number) => { alarm = next; },
+      list: async (opts: { prefix: string; limit?: number; startAfter?: string }) => {
         const out = new Map<string, unknown>();
         for (const key of [...rows.keys()].sort()) {
-          if (key.startsWith(opts.prefix)) {
+          if (key.startsWith(opts.prefix) && (opts.startAfter === undefined || key > opts.startAfter)) {
             out.set(key, rows.get(key));
             if (out.size >= (opts.limit ?? 128)) break;
           }
@@ -275,6 +352,24 @@ async function opRoomCall(
   );
   return { status: res.status, json: (await res.json()) as Record<string, unknown> };
 }
+
+test("OperationRoom rearms retention when the page is young or the storage read fails", async () => {
+  const state = fakeDoState();
+  const env = { SESSION_SECRET: OP_SECRET };
+  const room = new OperationRoom(state as unknown as DurableObjectState, env);
+  const committed = await opRoomCall(room, "ten_ops", "put", { op: makeOp("op_young") });
+  assert.equal(committed.status, 200);
+  assert.ok(await state.storage.getAlarm());
+  const wake = new OperationRoom(state as unknown as DurableObjectState, env);
+  let scheduled = 0;
+  const setAlarm = state.storage.setAlarm;
+  state.storage.setAlarm = async (next) => { scheduled += 1; await setAlarm(next); };
+  await wake.alarm();
+  assert.equal(scheduled, 1);
+  state.storage.list = async () => { throw new Error("transient read failure"); };
+  await wake.alarm();
+  assert.equal(scheduled, 2);
+});
 
 test("OperationRoom endpoint round-trips claims with tenant-bound auth", async () => {
   const state = fakeDoState();
@@ -363,6 +458,8 @@ test("Hybrid over a real OperationRoom covers claim, poll, and terminal flows", 
       "prin_ops",
     ),
     d1,
+    "ten_ops",
+    Date.now() + 60_000,
   );
 
   // Claim a new key: D1 has no owner, the room creates it.

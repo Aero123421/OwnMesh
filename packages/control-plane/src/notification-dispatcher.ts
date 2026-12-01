@@ -122,7 +122,7 @@ export async function dispatchToTarget(
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= startedAt) return "expired";
   // Pre-dispatch guard (re-resolves custom hosts; pinned hosts are static).
   const resolver = deps.resolver ?? cloudflareDohResolver(fetcher);
-  const guard = () => guardWebhookUrl(target.record.adapter, target.url, resolver);
+  const guard = () => guardWebhookUrl(target.record.adapter, target.url, resolver, notice.approval_url);
   const verdict = await guard();
   if (!verdict.ok) return "rejected";
   let request;

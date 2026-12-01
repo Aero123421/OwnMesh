@@ -281,7 +281,14 @@ export class MemoryOwnerStore implements OwnerAuthStore {
   async putChallenge(challenge: OwnerAuthChallenge): Promise<boolean> {
     const now = Date.now();
     for (const [id, item] of this.challenges) if (item.expires_at <= now) this.challenges.delete(id);
-    if (this.challenges.has(challenge.id) || this.challenges.size >= MAX_OWNER_CHALLENGES) return false;
+    if (this.challenges.has(challenge.id)) return false;
+    const sameKind = [...this.challenges.values()].filter((item) => item.kind === challenge.kind);
+    if (sameKind.length >= MAX_OWNER_CHALLENGES) {
+      if (challenge.kind !== "authenticate") return false;
+      for (const oldest of sameKind.slice(0, sameKind.length - MAX_OWNER_CHALLENGES + 1)) {
+        this.challenges.delete(oldest.id);
+      }
+    }
     this.challenges.set(challenge.id, { ...challenge });
     return true;
   }
@@ -378,9 +385,19 @@ export class MemoryOwnerStore implements OwnerAuthStore {
       code.principal_id !== passkey.principal_id ||
       session.principal_id !== passkey.principal_id ||
       session.credential_id !== passkey.credential_id ||
-      !this.#canAdd(passkey)
+      this.passkeys.has(passkey.credential_id) ||
+      this.sessions.has(session.id) ||
+      this.principals.get(passkey.principal_id)?.webauthn_user_id !== passkey.webauthn_user_id
     ) {
       return null;
+    }
+    const owned = this.#passkeysOf(passkey.principal_id);
+    if (owned.length >= MAX_OWNER_PASSKEYS) {
+      const oldest = owned.sort((a, b) =>
+        (a.last_used_at ?? a.created_at).localeCompare(b.last_used_at ?? b.created_at) ||
+        a.created_at.localeCompare(b.created_at) || a.credential_id.localeCompare(b.credential_id)
+      )[0];
+      if (oldest) this.passkeys.delete(oldest.credential_id);
     }
     code.used = true;
     this.#store(passkey);

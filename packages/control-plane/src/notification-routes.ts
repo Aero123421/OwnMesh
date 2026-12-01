@@ -68,11 +68,12 @@ async function createTarget(
   secret: string,
   principalId: string,
   body: Record<string, unknown>,
+  issuer: string,
   deps: NotificationRouteDeps,
 ): Promise<Response> {
   if (!isWebhookAdapter(body.adapter)) return passkeyError("invalid_adapter", 400);
   const adapter = body.adapter;
-  const verdict = await guardWebhookUrl(adapter, body.url, deps.resolver ?? cloudflareDohResolver());
+  const verdict = await guardWebhookUrl(adapter, body.url, deps.resolver ?? cloudflareDohResolver(), issuer);
   if (!verdict.ok) return json({ error: "webhook_url_rejected", reason: verdict.reason }, { status: 400, noStore: true });
   const resolved = resolveSecret(adapter, body.secret);
   if (!resolved) return passkeyError("invalid_secret", 400);
@@ -141,7 +142,7 @@ export async function handleNotificationTargets(
   const id = typeof body.id === "string" ? body.id : "";
   switch (path) {
     case "/settings/webhooks":
-      return createTarget(store, secret, principalId, body, deps);
+      return createTarget(store, secret, principalId, body, issuer, deps);
     case "/settings/webhooks/delete":
       return (await store.notifications.delete(principalId, id)) ? json({ ok: true }, { noStore: true }) : passkeyError("not_found", 404);
     case "/settings/webhooks/enable":

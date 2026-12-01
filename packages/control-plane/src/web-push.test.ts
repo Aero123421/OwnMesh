@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { CookieJar, ISSUER, OWNER_CODE, SoftAuthenticator, ceremony, ownerEnv, postJson, sqliteStore, type Fetch } from "./__tests__/owner-harness.ts";
 import { DeviceRoomHarness } from "./device-room.ts";
 import worker, { __setTestStore } from "./index.ts";
@@ -274,11 +275,28 @@ test("the manifest and service worker open only /approve and never offer an appr
   assert.equal(app.display, "standalone");
   assert.equal(app.start_url, "/approve");
   const sw = await worker.fetch(new Request(`${ISSUER}/sw.js`), await ownerEnv(), ctx);
-  assert.equal(sw.headers.get("content-security-policy"), "default-src 'none'; img-src 'self'");
+  assert.equal(sw.headers.get("content-security-policy"), "default-src 'none'; img-src 'self'; connect-src 'self'");
   const script = await sw.text();
   assert.match(script, /showNotification/);
   assert.doesNotMatch(script, /actions\s*:/, "NOTIF-INV-2: no approve button on the banner");
   assert.match(script, /target\.pathname !== "\/approve"/);
+  const listeners = new Map<string, (event: unknown) => void>();
+  runInNewContext(script, {
+    self: {
+      navigator: { language: "ja-JP" }, location: { origin: ISSUER },
+      addEventListener: (name: string, handler: (event: unknown) => void) => listeners.set(name, handler),
+    },
+    URL, Response, fetch: async () => { throw new TypeError("offline"); },
+  });
+  let response: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: { method: "GET", mode: "navigate", url: `${ISSUER}/approve?operation_id=op_x` },
+    respondWith: (pending: Promise<Response>) => { response = pending; },
+  });
+  const offline = await response;
+  assert.equal(offline?.status, 503);
+  assert.equal(offline?.headers.get("cache-control"), "no-store");
+  assert.match(await offline!.text(), /<html lang="ja">.*<a href="">再試行<\/a>/);
 });
 
 test("1-tap approval: session preview, fail-closed POST, inline passkey, then the decision", async () => {

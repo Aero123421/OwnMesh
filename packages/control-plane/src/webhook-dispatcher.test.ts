@@ -93,6 +93,9 @@ test("SSRF: static URL checks reject non-HTTPS, ports, userinfo, IP literals, an
     assert.equal(!verdict.ok && verdict.reason, reason, url);
   }
   assert.equal(checkWebhookUrl("generic", "https://hooks.example.com:443/ok").ok, true);
+  assert.deepEqual(checkWebhookUrl("generic", "https://OWNMESH.example.:443/approve", "https://ownmesh.example"), {
+    ok: false, reason: "issuer_host_forbidden",
+  });
 });
 
 test("SSRF: vendor adapters are pinned to their HTTPS host and path", () => {
@@ -116,12 +119,12 @@ test("SSRF: private, CGNAT, metadata, ULA, link-local, and IPv4-mapped addresses
     "127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "255.255.255.255",
     "::", "::1", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1",
     "::ffff:8.8.8.8", "0:0:0:0:0:ffff:a00:1", "64:ff9b::808:808", "2002:c000:0204::1", "2001:db8::1", "not-an-ip",
-    "100::1", "100::ffff:1", "::ffff:0:127.0.0.1", "::ffff:0:8.8.8.8", "fec0::1", "feff::1",
+    "192.88.99.2", "100:1::1", "4000::1", "3fff:abc::1", "2620:4f:8000::1", "100::1", "100::ffff:1", "::ffff:0:127.0.0.1", "::ffff:0:8.8.8.8", "fec0::1", "feff::1",
     "1:2:3:4:5:6:7:1.2.3.4", "2606:4700:4700:0:0:0:0:1.1.1.1",
   ]) {
     assert.equal(isForbiddenIp(ip), true, ip);
   }
-  for (const ip of ["8.8.8.8", "1.1.1.1", "93.184.216.34", "100.128.0.1", "2606:4700:4700::1111", "2a00:1450:4001::200e", "100:1::1", "2606:4700:4700:0:0:0:101:101"]) {
+  for (const ip of ["8.8.8.8", "1.1.1.1", "93.184.216.34", "100.128.0.1", "2606:4700:4700::1111", "2a00:1450:4001::200e", "2606:4700:4700:0:0:0:101:101"]) {
     assert.equal(isForbiddenIp(ip), false, ip);
   }
 });

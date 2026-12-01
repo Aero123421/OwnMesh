@@ -239,13 +239,13 @@ export class SqlOwnerStore implements OwnerAuthStore {
 
   async putChallenge(challenge: OwnerAuthChallenge): Promise<boolean> {
     const now = nowIso();
-    await this.#sql(`DELETE FROM owner_auth_challenges WHERE expires_at <= ?`, now).run();
-    const result = await this.#sql(
+    const sweep = this.#sql(`DELETE FROM owner_auth_challenges WHERE expires_at <= ?`, now);
+    const insert = this.#sql(
       `INSERT INTO owner_auth_challenges
        (id, kind, challenge, webauthn_user_id, return_to, principal_id, session_id, label,
         recovery_code_id, expires_at, created_at)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE (SELECT COUNT(*) FROM owner_auth_challenges) < ${MAX_OWNER_CHALLENGES}
+       WHERE (SELECT COUNT(*) FROM owner_auth_challenges WHERE kind = ?) < ${MAX_OWNER_CHALLENGES}
          AND NOT EXISTS (SELECT 1 FROM owner_auth_challenges WHERE id = ?)`,
       challenge.id,
       challenge.kind,
@@ -258,9 +258,22 @@ export class SqlOwnerStore implements OwnerAuthStore {
       challenge.recovery_code_id ?? null,
       nowIso(challenge.expires_at),
       challenge.created_at,
+      challenge.kind,
       challenge.id,
-    ).run();
-    return changes(result) === 1;
+    );
+    const statements = [sweep];
+    if (challenge.kind === "authenticate") {
+      statements.push(this.#sql(
+        `DELETE FROM owner_auth_challenges
+         WHERE id IN (
+           SELECT id FROM owner_auth_challenges WHERE kind = 'authenticate'
+           ORDER BY rowid DESC LIMIT -1 OFFSET ${MAX_OWNER_CHALLENGES - 1}
+         ) AND NOT EXISTS (SELECT 1 FROM owner_auth_challenges WHERE id = ?)`,
+        challenge.id,
+      ));
+    }
+    const results = await this.#batch([...statements, insert]);
+    return changes(results.at(-1)) === 1;
   }
 
   async takeChallenge(id: string, kind: OwnerChallengeKind): Promise<OwnerAuthChallenge | null> {
@@ -383,17 +396,25 @@ export class SqlOwnerStore implements OwnerAuthStore {
       this.#sql(
         `UPDATE owner_recovery_codes SET used_at = ?, consumed_by = ?
          WHERE id = ? AND principal_id = ? AND used_at IS NULL AND revoked_at IS NULL
-           AND (SELECT COUNT(*) FROM owner_passkeys WHERE principal_id = ?) < ${MAX_OWNER_PASSKEYS}
            AND (SELECT webauthn_user_id FROM principals WHERE id = ?) = ?
-           AND NOT EXISTS (SELECT 1 FROM owner_passkeys WHERE credential_id = ?)`,
+           AND NOT EXISTS (SELECT 1 FROM owner_passkeys WHERE credential_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM owner_sessions WHERE id = ?)`,
         session.created_at,
         ceremonyId,
         codeId,
         principalId,
         principalId,
-        principalId,
         passkey.webauthn_user_id,
         passkey.credential_id,
+        session.id,
+      ),
+      this.#sql(
+        `DELETE FROM owner_passkeys WHERE credential_id = (
+           SELECT credential_id FROM owner_passkeys WHERE principal_id = ?
+           ORDER BY COALESCE(last_used_at, created_at), created_at, credential_id LIMIT 1
+         ) AND (SELECT COUNT(*) FROM owner_passkeys WHERE principal_id = ?) >= ${MAX_OWNER_PASSKEYS}
+           AND ${RECOVERY_CONSUMED}`,
+        principalId, principalId, codeId, ceremonyId,
       ),
       this.#insertPasskey(passkey, RECOVERY_CONSUMED, codeId, ceremonyId),
       this.#sql(
@@ -470,11 +491,11 @@ export class SqlOwnerStore implements OwnerAuthStore {
   async sweep(nowMs: number): Promise<void> {
     const now = nowIso(nowMs);
     await this.#sql(`DELETE FROM owner_auth_challenges WHERE expires_at <= ?`, now).run();
-    await this.#sql(
-      `DELETE FROM owner_sessions WHERE revoked_at IS NOT NULL OR expires_at <= ?
-         OR session_epoch <> (SELECT session_epoch FROM principals WHERE id = owner_sessions.principal_id)`,
-      now,
-    ).run();
+    await this.#batch([
+      this.#sql(`DELETE FROM owner_sessions WHERE expires_at <= ?`, now),
+      this.#sql(`DELETE FROM owner_sessions WHERE revoked_at IS NOT NULL
+         OR session_epoch <> (SELECT session_epoch FROM principals WHERE id = owner_sessions.principal_id)`),
+    ]);
     await this.#sql(
       `DELETE FROM owner_push_subscriptions WHERE consecutive_failures >= ${PUSH_FAILURE_LIMIT}`,
     ).run();

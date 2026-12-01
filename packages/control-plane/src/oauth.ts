@@ -10,6 +10,7 @@
  *   flexibility (Issue #197)
  */
 
+import { validScope } from "./oauth-scopes.ts";
 import type { ControlPlaneStore } from "./store.ts";
 import { classifyD1Error, isRetryableStorageError, storageUnavailableReason } from "./d1-errors.ts";
 import { retryAfterSecondsForReset, utcResetIso, type BudgetState } from "./quota-guard.ts";
@@ -20,11 +21,9 @@ import { chatGptOAuthClientId, chatGptOAuthPair } from "./owner-auth.ts";
 import {
   ACCESS_TOKEN_TTL_MS,
   DEFAULT_TENANT,
-  encodeDevicePublicKey,
   generateUserCode,
   randomId,
   randomToken,
-  type DeviceRecord,
 } from "./store.ts";
 import {
   applyNoStore,
@@ -42,7 +41,6 @@ import {
   validPkceVerifier,
   sha256Hex,
   UnsupportedMediaTypeError,
-  verifyEd25519Hex,
   type JsonInit,
 } from "./util.ts";
 
@@ -87,9 +85,6 @@ export function captureAuthorizeRequestReceipt(request: Request): void {
   authorizeRequestReceipts.set(request, Date.now());
 }
 
-const SUPPORTED_SCOPES = new Set([ // ownmesh.admin: requestable, never advertised (opt-in, #365)
-  "ownmesh.read", "ownmesh.write", "ownmesh.exec", "ownmesh.session", "ownmesh.device", "ownmesh.admin", "offline_access",
-]);
 const DEFAULT_SCOPE = "ownmesh.read";
 /** One consent row per requested scope, described from the locale's catalog. */
 function scopeList(locale: AuthLocale, scope: string) {
@@ -97,11 +92,6 @@ function scopeList(locale: AuthLocale, scope: string) {
   return html`<ul class="scope-list">${scope.split(/\s+/).filter(Boolean).map((value) =>
     html`<li><strong>${value}</strong><span>${Object.hasOwn(copy, value) ? copy[value] : copy.unknown}</span></li>`)}</ul>`;
 }
-function validScope(scope: string): boolean {
-  const values = scope.split(/\s+/).filter(Boolean);
-  return values.length > 0 && values.every((s) => SUPPORTED_SCOPES.has(s));
-}
-
 export function oauthMetadata(
   issuer: string,
   opts: { allowDynamicRegistration?: boolean } = {},
@@ -793,7 +783,7 @@ async function handleAuthorizeWithStore(
   const redirect = url.searchParams.get("redirect_uri");
   const state = url.searchParams.get("state") || "";
   const clientId = url.searchParams.get("client_id") || "";
-  const scope = url.searchParams.get("scope") || DEFAULT_SCOPE;
+  const scope = validScope(url.searchParams.get("scope") || DEFAULT_SCOPE);
   const challenge = url.searchParams.get("code_challenge") || "";
   const method = url.searchParams.get("code_challenge_method") || "S256";
   const responseType = url.searchParams.get("response_type") || "code";
@@ -804,7 +794,7 @@ async function handleAuthorizeWithStore(
   if (responseType !== "code") {
     return json({ error: "unsupported_response_type" }, { status: 400 });
   }
-  if (!validScope(scope)) return json({ error: "invalid_scope" }, { status: 400 });
+  if (!scope) return json({ error: "invalid_scope" }, { status: 400 });
   if (method !== "S256" || !challenge) {
     return json(
       { error: "invalid_request", error_description: "PKCE S256 required" },
@@ -1310,12 +1300,12 @@ async function handleDeviceAuthorizationWithStore(
   if (parsedBody instanceof Response) return parsedBody;
   const body = parsedBody;
   const clientId = body.client_id || "";
-  const scope = body.scope || DEFAULT_SCOPE;
+  const scope = validScope(body.scope || DEFAULT_SCOPE);
   await store.ensureBootstrapSeeded();
   if (!clientId || !(await store.getClient(clientId))) {
     return json({ error: "unauthorized_client" }, { status: 401 });
   }
-  if (!validScope(scope)) return json({ error: "invalid_scope" }, { status: 400 });
+  if (!scope) return json({ error: "invalid_scope" }, { status: 400 });
   // Issue #195: optional RFC 8707 binding for device flow. A supplied resource
   // must equal the canonical `/mcp` URL; omission leaves the code unbound
   // (migration compat). A bound code propagates its audience to issued tokens.
@@ -1471,362 +1461,5 @@ ${scopeList(locale, dc.scope)}
   return json({ error: "method_not_allowed" }, { status: 405 });
 }
 
-// ---------------------------------------------------------------------------
-// Device registry + enrollment (server contract for cli-auth-09)
-// ---------------------------------------------------------------------------
-
-const DEVICE_METADATA_BODY_MAX_BYTES = 4 * 1024;
-const DEVICE_NAME_MAX_BYTES = 128;
-const DEVICE_LABEL_MAX_BYTES = 64;
-const DEVICE_LABELS_MAX = 16;
-const UNICODE_CONTROL = /\p{Cc}/u;
-
-function normalizeDeviceName(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim();
-  if (
-    normalized.length === 0 ||
-    UNICODE_CONTROL.test(normalized) ||
-    new TextEncoder().encode(normalized).byteLength > DEVICE_NAME_MAX_BYTES
-  ) {
-    return null;
-  }
-  return normalized;
-}
-
-/** Stable first-occurrence dedupe; labels remain non-authoritative metadata. */
-function normalizeDeviceLabels(value: unknown): string[] | null {
-  if (!Array.isArray(value) || value.length > DEVICE_LABELS_MAX) return null;
-  const labels: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of value) {
-    if (typeof raw !== "string") return null;
-    const label = raw.trim();
-    if (
-      label.length === 0 ||
-      UNICODE_CONTROL.test(label) ||
-      new TextEncoder().encode(label).byteLength > DEVICE_LABEL_MAX_BYTES
-    ) {
-      return null;
-    }
-    if (!seen.has(label)) {
-      seen.add(label);
-      labels.push(label);
-    }
-  }
-  return labels;
-}
-
-/**
- * Enrollment API contract (cli-auth-09 implements CLI side):
- *
- * POST /v1/devices/enroll
- *   Authorization: Bearer <human access token with ownmesh.device>
- *   Body: {
- *     name, hostname, os, arch, agent_version,
- *     protocol_version: "ownmesh.device/1.0",
- *     public_key: "<ed25519 hex>",
- *     labels?: string[]
- *   }
- *   201: {
- *     device_id: "dev_...",
- *     enrollment_token: "enr_...",  // short-lived; may equal access for 1.0.1
- *     expires_in: 300,
- *     challenge: {
- *       id: "ech_...",
- *       nonce: "...",
- *       message: "ownmesh-device-challenge:<nonce>:<device_id>",
- *       expires_at: ISO-8601
- *     },
- *     connect_path: "/agent/connect"
- *   }
- *
- * POST /v1/devices/enroll/proof
- *   Authorization: Bearer <human or enrollment token>
- *   Body: { device_id, challenge_id, signature: "<hex ed25519 sig over challenge.message>" }
- *   200: { ok: true, device: {...}, status: "active" }
- *
- * GET  /v1/devices
- * DELETE /v1/devices?id=dev_...   (revoke)
- * POST /v1/devices/revoke         Body: { id }
- *
- * Agent WebSocket:
- * GET /agent/connect?device_id=dev_...  Upgrade: websocket
- * Handshake (spec §21.2) over WS JSON envelopes (ownmesh.device/1.0).
- */
-export async function handleDevices(
-  req: Request,
-  store: ControlPlaneStore,
-  url: URL,
-  options?: {
-    /** Presence is a best-effort live DeviceRoom observation, not enrollment state. */
-    presenceForDevice?: (device: DeviceRecord) => Promise<"online" | "offline" | "unknown">;
-  },
-): Promise<Response> {
-  const token = bearer(req);
-  if (!token) return json({ error: "unauthorized" }, { status: 401 });
-  const rec = await store.getAccess(token);
-  if (!rec) return json({ error: "invalid_token" }, { status: 401 });
-  if (!requireScope(rec.scope, "ownmesh.device")) {
-    return json({ error: "insufficient_scope" }, { status: 403 });
-  }
-
-  const metadataPath = /^\/v1\/devices\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname);
-  if (metadataPath && req.method === "PATCH") {
-    let body: unknown;
-    try {
-      body = await readRequestJsonLimited<unknown>(req, DEVICE_METADATA_BODY_MAX_BYTES);
-    } catch (error) {
-      if (error instanceof BodyTooLargeError) {
-        return json({ error: "request_too_large" }, { status: 413 });
-      }
-      return json({ error: "invalid_request", field: "body" }, { status: 400 });
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return json({ error: "invalid_request", field: "body" }, { status: 400 });
-    }
-    const object = body as Record<string, unknown>;
-    const keys = Object.keys(object);
-    if (
-      keys.length === 0 ||
-      keys.some((key) => key !== "name" && key !== "labels")
-    ) {
-      return json({ error: "invalid_request", field: "body" }, { status: 400 });
-    }
-
-    const patch: { name?: string; labels?: string[] } = {};
-    if (Object.prototype.hasOwnProperty.call(object, "name")) {
-      const name = normalizeDeviceName(object.name);
-      if (name === null) {
-        return json({ error: "invalid_request", field: "name" }, { status: 400 });
-      }
-      patch.name = name;
-    }
-    if (Object.prototype.hasOwnProperty.call(object, "labels")) {
-      const labels = normalizeDeviceLabels(object.labels);
-      if (labels === null) {
-        return json({ error: "invalid_request", field: "labels" }, { status: 400 });
-      }
-      patch.labels = labels;
-    }
-
-    const deviceId = metadataPath[1]!;
-    const device = await store.updateDeviceMetadata(deviceId, rec.principal, patch);
-    if (!device) return json({ error: "not_found" }, { status: 404 });
-    await store.appendAudit({
-      id: randomId("aud_"),
-      tenant_id: rec.tenant_id,
-      principal_id: rec.principal,
-      device_id: deviceId,
-      kind: "device.metadata_updated",
-      summary: "device display metadata updated",
-      created_at: nowIso(),
-      meta: {
-        fields: Object.keys(patch).sort(),
-        ...(patch.labels ? { label_count: patch.labels.length } : {}),
-      },
-    });
-    return json({ ok: true, device });
-  }
-
-  if (url.pathname === "/v1/devices/enroll" && req.method === "POST") {
-    if (!requireScope(rec.scope, "ownmesh.device")) {
-      return json({ error: "insufficient_scope" }, { status: 403 });
-    }
-    const body = (await req.json()) as {
-      name?: string;
-      hostname?: string;
-      os?: string;
-      arch?: string;
-      agent_version?: string;
-      protocol_version?: string;
-      public_key?: string;
-      labels?: unknown;
-    };
-    if (!body.public_key || !/^[0-9a-fA-F]{64}$/.test(body.public_key)) {
-      return json({ error: "invalid_request", field: "public_key" }, { status: 400 });
-    }
-    const deviceId = randomId("dev_");
-    const created = nowIso();
-    const name = normalizeDeviceName(body.name ?? body.hostname ?? deviceId);
-    if (name === null) {
-      return json({ error: "invalid_request", field: "name" }, { status: 400 });
-    }
-    const labels = body.labels === undefined ? [] : normalizeDeviceLabels(body.labels);
-    if (labels === null) {
-      return json({ error: "invalid_request", field: "labels" }, { status: 400 });
-    }
-    const device: DeviceRecord = {
-      id: deviceId,
-      tenant_id: rec.tenant_id,
-      principal_id: rec.principal,
-      name,
-      labels,
-      hostname: body.hostname || body.name || "unknown",
-      os: body.os || "unknown",
-      arch: body.arch || "unknown",
-      agent_version: body.agent_version || "0",
-      protocol_version: body.protocol_version || "ownmesh.device/1.0",
-      public_key: body.public_key,
-      revoked: false,
-      created_at: created,
-      status: "pending",
-    };
-    // Persist with metadata envelope for SQL store compatibility.
-    const toStore: DeviceRecord = {
-      ...device,
-      public_key: encodeDevicePublicKey(body.public_key, device),
-    };
-    await store.putDevice(toStore);
-    await store.bindDeviceTokenFamily(deviceId, rec.refresh_family); // #374: this CLI credential lives on the device
-    // Every daemon creates a device-local `ws_default`. Register its id under
-    // this exact device at enrollment time so pre-ready and legacy Agents do
-    // not inherit another device's same-named custody row. The root never
-    // leaves the Agent, and the reservation stays pending until a generation
-    // is observed.
-    await store.putWorkspace({
-      workspace_id: "ws_default",
-      tenant_id: rec.tenant_id,
-      device_id: deviceId,
-      owner_principal_id: rec.principal,
-      version: 1,
-      active: false,
-      created_at: created,
-      updated_at: created,
-    });
-    const nonce = randomToken("n_").slice(0, 24);
-    const challengeId = randomId("ech_");
-    const message = `ownmesh-device-challenge:${nonce}:${deviceId}`;
-    const expiresAt = nowIso(Date.now() + 5 * 60 * 1000);
-    await store.putEnrollmentChallenge({
-      id: challengeId,
-      device_id: deviceId,
-      nonce,
-      message,
-      expires_at: expiresAt,
-      consumed: false,
-    });
-    await store.appendAudit({
-      id: randomId("aud_"),
-      tenant_id: rec.tenant_id,
-      principal_id: rec.principal,
-      device_id: deviceId,
-      kind: "device.enroll_started",
-      summary: `enroll ${device.name}`,
-      created_at: created,
-    });
-    const enr = await store.issueTokens(
-      rec.client_id,
-      rec.principal,
-      "ownmesh.device",
-      undefined,
-      5 * 60 * 1000,
-    );
-    return json(
-      {
-        device_id: deviceId,
-        enrollment_token: enr.access_token,
-        expires_in: 300,
-        challenge: {
-          id: challengeId,
-          nonce,
-          message,
-          expires_at: expiresAt,
-        },
-        connect_path: "/agent/connect",
-        device,
-      },
-      { status: 201 },
-    );
-  }
-
-  if (url.pathname === "/v1/devices/enroll/proof" && req.method === "POST") {
-    const body = (await req.json()) as {
-      device_id?: string;
-      challenge_id?: string;
-      signature?: string;
-    };
-    if (!body.device_id || !body.challenge_id || !body.signature) {
-      return json({ error: "invalid_request" }, { status: 400 });
-    }
-    const device = await store.getDevice(body.device_id);
-    if (!device || device.principal_id !== rec.principal || device.tenant_id !== rec.tenant_id) {
-      return json({ error: "not_found" }, { status: 404 });
-    }
-    if (device.revoked) return json({ error: "device_revoked" }, { status: 403 });
-    const ch = await store.getEnrollmentChallenge(body.challenge_id);
-    if (!ch || ch.device_id !== body.device_id) {
-      return json({ error: "invalid_challenge" }, { status: 400 });
-    }
-    if (device.status !== "pending") return json({ error: "invalid_device_state" }, { status: 409 });
-    if (!(await verifyEd25519Hex(device.public_key, ch.message, body.signature))) {
-      return json({ error: "invalid_proof" }, { status: 400 });
-    }
-    const credential = await store.activateDeviceAndIssueCredential(body.device_id, body.challenge_id);
-    if (!credential) return json({ error: "challenge_consumed_or_expired" }, { status: 400 });
-    const activeDevice = await store.getDevice(body.device_id);
-    if (!activeDevice) return json({ error: "not_found" }, { status: 404 });
-    await store.appendAudit({
-      id: randomId("aud_"),
-      tenant_id: rec.tenant_id,
-      principal_id: rec.principal,
-      device_id: body.device_id,
-      kind: "device.enroll_proof",
-      summary: "enrollment proof accepted",
-      created_at: nowIso(),
-      meta: { challenge_id: body.challenge_id },
-    });
-    return json({
-      ok: true,
-      status: "active",
-      device: activeDevice,
-      device_credential: credential.token,
-      credential_expires_at: nowIso(credential.expires_at),
-      connect_path: "/agent/connect",
-    });
-  }
-
-  if (
-    (url.pathname === "/v1/devices/revoke" && req.method === "POST") ||
-    (url.pathname === "/v1/devices" && req.method === "DELETE")
-  ) {
-    let id = url.searchParams.get("id") || "";
-    if (req.method === "POST") {
-      const body = (await req.json().catch(() => ({}))) as { id?: string };
-      id = body.id || id;
-    }
-    if (!id) return json({ error: "invalid_request" }, { status: 400 });
-    const ok = await store.revokeDevice(id, rec.principal);
-    await store.appendAudit({
-      id: randomId("aud_"),
-      tenant_id: rec.tenant_id,
-      principal_id: rec.principal,
-      device_id: id,
-      kind: "device.revoke",
-      summary: ok ? "device revoked" : "device revoke failed",
-      created_at: nowIso(),
-    });
-    return json({ ok });
-  }
-
-  if (url.pathname === "/v1/devices" && req.method === "GET") {
-    const devices = await store.listDevices(rec.principal);
-    const withPresence = options?.presenceForDevice
-      ? await Promise.all(devices.map(async (device) => ({
-        ...device,
-        connection_status: await options.presenceForDevice!(device).catch(() => "unknown" as const),
-      })))
-      : devices;
-    return json({ devices: withPresence });
-  }
-
-  // The legacy direct-create endpoint bypassed key proof and is intentionally
-  // retired. Callers must use /enroll followed by /enroll/proof.
-  if (url.pathname === "/v1/devices" && req.method === "POST") {
-    return json({ error: "proof_required", enroll: "/v1/devices/enroll" }, { status: 410 });
-  }
-
-  return json({ error: "not_found", path: url.pathname }, { status: 404 });
-}
-
+export { handleDevices } from "./device-routes.ts";
 export { requireScope, bearer };

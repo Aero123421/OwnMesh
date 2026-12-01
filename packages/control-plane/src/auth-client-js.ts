@@ -228,10 +228,16 @@ export const AUTH_CLIENT_JS = String.raw`(() => {
     });
   }
 
+  if (data.approvalApp === true && "serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => undefined);
+  }
+
   const pushKey = typeof data.vapidPublicKey === "string" ? data.vapidPublicKey : "";
   for (const button of document.querySelectorAll("button[data-push]")) {
     button.addEventListener("click", async () => {
-      if (!("serviceWorker" in navigator) || !("PushManager" in window) || !pushKey) {
+      const disabling = button.dataset.push === "disable";
+      if (!("serviceWorker" in navigator) || !("PushManager" in window) || !pushKey ||
+          (!disabling && !("Notification" in window))) {
         say(S.pushUnsupported);
         return;
       }
@@ -240,7 +246,7 @@ export const AUTH_CLIENT_JS = String.raw`(() => {
         const registration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
         await navigator.serviceWorker.ready;
         const existing = await registration.pushManager.getSubscription();
-        if (button.dataset.push === "disable") {
+        if (disabling) {
           if (existing) {
             await postJson("/settings/push/unsubscribe", { endpoint: existing.endpoint });
             await existing.unsubscribe();

@@ -10,6 +10,9 @@ Standard deploy creates **only**:
 | D1 | `DB` | tenants, principals, OAuth clients/tokens, devices, grants, audit metadata |
 | Durable Object | `DEVICE_ROOM` | per-device WebSocket room (hibernation) |
 | Durable Object | `TRANSFER_ROOM` | transient encrypted transfer coordination |
+| Durable Object | `OPERATION_ROOM` | tenant operation log when enabled |
+| Durable Object | `LOCKDOWN_COORDINATOR` | deployment lockdown and credential revocation coordination |
+| Durable Object | `AUDIT_LEDGER` | hash-chained incident events |
 
 **Not** created (fail-closed): R2 buckets, Cloudflare TURN, relay queues.
 
@@ -42,7 +45,7 @@ The guided command opens Cloudflare sign-in when needed, creates or reuses the
 single D1 database named `ownmesh`, applies migrations, deploys the Worker and
 Durable Objects, and provisions secrets without writing a plaintext secret
 file. It finishes by printing the owner sign-in URL, the one-time owner code,
-and the ChatGPT MCP URL.
+and the canonical v2 MCP URL at `/mcp`. Use that URL as the OAuth resource.
 Re-running it is idempotent: existing owner/signing secrets are not rotated.
 
 For CI or an already-provisioned account, `pnpm run deploy` only applies
@@ -64,8 +67,8 @@ pnpm run deploy:guided --domain mesh.example.com
 - `OAUTH_ISSUER` is pinned to `https://<host>` and uploaded as a secret, so it
   survives later plain `wrangler deploy` runs. Passkeys are bound to this
   hostname (WebAuthn RP ID), so choose it before you register the owner
-  passkey: changing it later means registering passkeys again.
-- Point devices at the same hostname: `ownmesh up --domain mesh.example.com`.
+  passkey. Changing it later requires new passkeys.
+- Set up each device with `ownmesh setup --control-plane-url https://mesh.example.com --quickstart`.
 
 ### Local dev
 
@@ -86,7 +89,7 @@ curl http://127.0.0.1:8787/health
 | `OWNMESH_DEV_AUTH_BYPASS` | optional, default `false` | Local/test-only escape hatch for `login_hint`. Never enable against production data. |
 | `ALLOW_DYNAMIC_CLIENT_REGISTRATION` | optional, default `true` | Enables one-URL ChatGPT setup. Exact ChatGPT public callbacks register statelessly; all other DCR requires a tenant `ownmesh.device` token. Set `false` to require manual client provisioning. |
 | `OWNMESH_ALLOWED_ORIGINS` | optional | Comma-separated additional exact origins accepted by device WebSockets. The issuer origin is accepted automatically. |
-| `MCP_OPS_MAX_PER_TENANT` | optional, default `20000` | Per-tenant cap on durable `mcp_operations` rows (live ops + unexpired keyed idempotency tombstones). Invalid values fail closed to `20000`. At 60% utilization, MCP tool responses include `mcp_ops_quota_pressure` and `ownmesh_system_diagnose` reports `control_plane.mcp_ops_quota`. Exhaustion remains fail-closed (`OWNMESH_E_MCP_OP_QUOTA`). |
+| `MCP_OPS_MAX_PER_TENANT` | optional, default `20000` | Per-tenant cap on durable `mcp_operations` rows (live ops + unexpired keyed idempotency tombstones). Invalid values fail closed to `20000`. At 60% utilization, MCP tool responses include `mcp_ops_quota_pressure` and `ownmesh_inspect` with `mode: "diagnose"` reports `control_plane.mcp_ops_quota`. Exhaustion remains fail-closed (`OWNMESH_E_MCP_OP_QUOTA`). |
 | `AUDIT_RETENTION_DAYS` | optional, default `30` | Audit metadata retention in days. Values above 365 are clamped; invalid values use 30. Cleanup is amortized in indexed batches. |
 | `AUDIT_MAX_PER_TENANT` | optional, default `50000` | Hard admission cap for retained audit rows per tenant. Values above 1,000,000 are clamped; invalid values use 50,000. At the cap, the audit append fails closed instead of growing D1 indefinitely. |
 | `MCP_MAX_TIMEOUT_MS` | optional, default `300000` | Synchronous `timeout_ms` clamp for `command_run` / `command_shell`. Invalid values fail closed to `300000`. Hard ceiling is `3600000` (1 hour). Detached commands (`detach: true`) ignore this clamp and use a 24-hour correlation TTL instead of the five-minute dispatch expiry. |
@@ -227,13 +230,12 @@ tenant operation room so operation rows leave the D1 budget:
    `wrangler d1 execute DB --command "INSERT INTO operation_store_cutover
    (tenant_id, cutover_at) VALUES ('<tenant>', '<iso>') ON CONFLICT(tenant_id)
    DO UPDATE SET cutover_at = excluded.cutover_at"`.
-   Pre-cutover rows stay readable via hybrid fallback; in-flight operations
-   converge on retry. Roll back with `cutover_at = 'd1'`. Note: the Worker
-   caches cutover cursors for up to 60s per isolate, so a rollback (or
-   cutover) propagates within about a minute; rows written to the room in
-   that window keep their room receipts as the trail.
+   After cutover, successful room misses can fall back to pre-cutover D1
+   rows. Transfers and local metadata receipts keep D1 authority. A failed
+   authority lookup rejects the request. To restore D1 authority, set
+   `cutover_at = 'd1'`. OperationRoom rows stay in the room.
 5. Watch `/health/ready` (`auth_write_ready`, `budget_mode`,
-   `budget_reset_at`) and the MCP `OWNMESH_QUOTA_*` errors. `auth_only`
+   `budget_reset_at`, `lockdown_active`) and the MCP `OWNMESH_QUOTA_*` errors. `auth_only`
    means D1 writes are exhausted: MCP fails fast and OAuth answers 503
    `temporarily_unavailable` + `Retry-After` until the UTC-midnight reset.
    Force a mode manually with `"OWNMESH_DEGRADED_MODE":
@@ -260,7 +262,7 @@ or file/command results.
 | Endpoint | Purpose |
 |---|---|
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (includes `device_authorization_endpoint`) |
-| `GET /.well-known/oauth-protected-resource` | RFC 9728 protected resource metadata (origin resource) |
+| `GET /.well-known/oauth-protected-resource` | RFC 9728 metadata for the canonical `/mcp` resource |
 | `GET /.well-known/oauth-protected-resource/mcp` | RFC 9728 metadata for the `/mcp` resource identifier |
 | `POST /oauth/register` | Dynamic Client Registration; exact ChatGPT public callbacks are stateless, all other clients require tenant authentication; `redirect_uri` match (HTTPS exact; loopback port-flexible) |
 | `GET\|POST /oauth/authorize` | Authenticated principal + explicit consent + auth code + PKCE S256 + RFC 8707 `resource` (must be canonical `/mcp`) |
@@ -268,12 +270,12 @@ or file/command results.
 | `POST /oauth/revoke` | Token revoke |
 | `POST /oauth/device_authorization` | RFC 8628 device code issue |
 | `GET\|POST /oauth/device` | User verification / approve page |
-| `POST /v1/devices/enroll` | Device enrollment + challenge (CLI: `cli-auth-09`) |
+| `POST /v1/devices/enroll` | Device enrollment and challenge |
 | `POST /v1/devices/enroll/proof` | Challenge signature proof |
 | `GET /v1/devices` | List devices |
 | `POST /v1/devices/revoke` or `DELETE /v1/devices?id=` | Revoke device |
 | `GET /agent/connect?device_id=&role=agent\|client` | WebSocket → `DeviceRoom` DO |
-| `POST /mcp` | Streamable HTTP MCP |
+| `POST /mcp` | Streamable HTTP and the compact v2 tool catalog. The `/mcp/v2` alias shares the same OAuth resource. |
 | `GET\|POST /approve` | Optional recovery/admin approval (human browser auth + one-time CSRF). Binds exact action hash, original `expires_at`, and approver principal into a device-routed `approval.decision` frame. Not required for normal ChatGPT use when device policy allows. |
 
 ### Enrollment response shape (for CLI)
@@ -295,17 +297,15 @@ or file/command results.
 
 Proof body: `{ "device_id", "challenge_id", "signature": "<64-byte ed25519 hex>" }`. The server verifies Ed25519 over the exact challenge message, atomically activates the pending device, and returns a `device_credential`. The CLI stores that credential in its secret store. Send it as `Authorization: Bearer ...` plus an allowed exact `Origin` on `/agent/connect`; pending/revoked devices and wrong roles are rejected.
 
-> Existing pre-credential device records cannot be given a recoverable plaintext credential by a migration. Re-enroll those agents once after applying `0003_control_plane_p0.sql`; the old record may then be revoked.
+## Connect ChatGPT
 
-## ChatGPT Personal Plugin / MCP
+1. In ChatGPT, create a custom MCP app with the canonical `https://<worker>/mcp` URL and choose OAuth. Leave the advanced client fields empty.
+2. Sign in with your owner passkey, then review the requested scopes.
+3. Set up a device with `ownmesh setup --control-plane-url https://<worker> --quickstart`. On a headless machine add `--device-login --non-interactive --force`.
+4. Open `/approve` to review requests that device policy sends for human approval.
 
-1. Deploy control plane and note `https://<worker>/mcp`
-2. In ChatGPT, create a custom MCP app with that `/mcp` URL and choose OAuth. Leave the advanced client fields empty.
-3. Click Create. ChatGPT discovers/registers OAuth and opens OwnMesh sign-in automatically.
-4. Sign in with the owner passkey and approve scopes: `ownmesh.read ownmesh.write ownmesh.exec ownmesh.session ownmesh.device offline_access`
-5. Enroll a device with `ownmesh device enroll` / `ownmesh login` against your issuer URL (CLI ticket **cli-auth-09**)
-
-**Policy note:** ChatGPT tool calls are **not** the authorization boundary. The local `ownmeshd` policy engine is final.
+The local `ownmeshd` policy engine is the final authority on the device.
+See the [incident response runbook](./runbooks/incident-response.md) for lockdown, containment, and audit export.
 
 ## Machine endpoints must not require a browser signature
 

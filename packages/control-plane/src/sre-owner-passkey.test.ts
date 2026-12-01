@@ -45,8 +45,15 @@ async function setup() {
     },
   };
   const deviceRoom = namespaceOf(roomFor);
-  const ledger = new AuditLedgerDO(kvState(), { SESSION_SECRET });
-  const auditNs = namespaceOf(() => ledger);
+  const ledgers = new Map<string, AuditLedgerDO>();
+  const auditNs = namespaceOf((scope) => {
+    let ledger = ledgers.get(scope);
+    if (!ledger) {
+      ledger = new AuditLedgerDO(kvState(), { SESSION_SECRET, DB: adapter });
+      ledgers.set(scope, ledger);
+    }
+    return ledger;
+  });
   const coordinatorState = kvState();
   const coordinator = new LockdownCoordinatorDO(coordinatorState, { SESSION_SECRET, DEVICE_ROOM: deviceRoom, AUDIT_LEDGER: auditNs, DB: coordinatorDb });
   let coordinatorDown = false;
@@ -131,6 +138,9 @@ test("owner fresh passkey governs containment and lockdown; a pre-trigger sessio
     const staleLift = await post(f.fetcher, jar, "/v2/admin/lockdown/lift", {});
     assert.equal(staleLift.status, 403);
     assert.equal(((await staleLift.json()) as { error: string }).error, "session_predates_lockdown");
+    const readiness = await f.fetcher(new Request(`${ISSUER}/health/ready`));
+    assert.equal(readiness.status, 503);
+    assert.equal((await readiness.json() as { lockdown_active: boolean }).lockdown_active, true);
     const staleContain = await post(f.fetcher, jar, "/v1/devices/dev_live_000001/contain", { mode: "wipe" });
     assert.equal(((await staleContain.json()) as { error: string }).error, "session_predates_lockdown");
 
@@ -146,7 +156,12 @@ test("owner fresh passkey governs containment and lockdown; a pre-trigger sessio
     const exported = await get(f.fetcher, freshJar, "/v2/admin/audit/export");
     assert.equal(exported.status, 200);
     const verdict = await verifyAuditExport(SESSION_SECRET, await exported.text());
-    assert.deepEqual(verdict.ok && verdict.entries.map((e) => e.kind), ["device.contained", "lockdown.triggered"]);
+    assert.deepEqual(verdict.ok && verdict.entries.map((e) => e.kind), ["device.contained"]);
+    const deployment = await get(f.fetcher, freshJar, "/v2/admin/audit/export?scope=deployment");
+    assert.equal(deployment.status, 200);
+    const sealed = await verifyAuditExport(SESSION_SECRET, await deployment.text());
+    assert.deepEqual(sealed.ok && sealed.entries.map((e) => e.kind), ["lockdown.triggered"]);
+    assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM audit_ledger_checkpoints").get()?.n, 2);
     const pending = await post(f.fetcher, freshJar, "/v2/admin/lockdown/lift", {});
     assert.equal(pending.status, 409, "lift waits for the pre-trigger revocation");
     f.setCoordinatorD1Down(false);

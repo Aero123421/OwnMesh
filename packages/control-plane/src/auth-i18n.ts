@@ -13,6 +13,10 @@ export const AUTH_LOCALES: readonly AuthLocale[] = ["en-US", "ja-JP", "zh-Hans",
  */
 export const en = {
   common: {
+    requestFailed: "Request could not be completed",
+    requestRecovery: "Open approvals or passkey settings to continue.",
+    approvalLink: "Approvals",
+    passkeysLink: "Passkey settings",
     skipToContent: "Skip to main content",
     footerDefault: "No central telemetry",
     closeTab: "You can close this tab",
@@ -125,6 +129,9 @@ export const en = {
     copyClientId: "Copy client ID",
   },
   approve: {
+    detailsLink: "View details",
+    confirmDenyAll: "Deny every pending operation?",
+    confirmDenial: "Confirm denial",
     eyebrow: "Local policy escalation",
     listTitle: "Pending approvals — OwnMesh",
     listHeading: "Review pending operations",
@@ -250,7 +257,7 @@ export const en = {
     codeLabel: "Recovery code",
     labelLabel: "Name for the new passkey",
     submit: "Recover access",
-    note: "A recovery code works once. After you sign in, create new codes in passkey settings.",
+    note: "A recovery code works once. After you sign in, create new codes in passkey settings. At the passkey limit, recovery replaces the least recently used passkey.",
   },
   unavailable: {
     title: "OwnMesh temporarily unavailable",
@@ -325,9 +332,12 @@ export function authLocale(request: Request): AuthLocale {
       if (locale) return locale;
     }
   }
-  for (const item of (request.headers.get("accept-language") || "").split(",")) {
-    const locale = localeFromTag(item.split(";", 1)[0] || "");
-    if (locale) return locale;
-  }
+  const preferred = (request.headers.get("accept-language") || "").split(",").map((item) => {
+    const [tag = "", ...parameters] = item.split(";");
+    const quality = parameters.map((param) => param.trim()).find((param) => /^q=/i.test(param));
+    const weight = quality === undefined ? 1 : Number(quality.slice(2));
+    return { locale: localeFromTag(tag), weight };
+  }).filter(({ weight }) => weight > 0 && weight <= 1).sort((a, b) => b.weight - a.weight);
+  for (const { locale } of preferred) if (locale) return locale;
   return "en-US";
 }

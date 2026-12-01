@@ -24,6 +24,7 @@ import {
   readRequestTextLimited,
   sha256Hex,
   verifyInternalContext,
+  type InternalContextClaims,
   type InternalContextOp,
 } from "./util.ts";
 
@@ -125,16 +126,23 @@ async function contain(room: RoomSreHost, request: Request, deviceId: string): P
   }
   let persisted = true;
   try {
+    const previous = await room.state.storage.get<Tombstone>(ROOM_TOMBSTONE_KEY);
+    if (previous && previous.sig !== tombstone.sig &&
+        (previous.tenant_id !== tombstone.tenant_id ||
+          (previous.mode === "wipe" && tombstone.mode === "revoke") ||
+          (previous.mode === tombstone.mode && previous.contained_at_ms > tombstone.contained_at_ms))) {
+      return json({ error: "containment_superseded" }, { status: 409 });
+    }
     await room.state.storage.put(ROOM_TOMBSTONE_KEY, tombstone);
   } catch {
     persisted = false; // D1 holds the authoritative tombstone; still terminate now.
   }
-  await room.authLease.revoke();
   const mode: ContainmentMode = tombstone.mode;
   const frame = controlFrame(mode === "wipe" ? "control.wipe" : "control.revoke", deviceId, {
     mode, tombstone, ...(typeof reason === "string" && reason ? { reason: reason.slice(0, 256) } : {}),
   });
-  const closed = terminate(room, CLOSE_CONTAINED, "device contained", frame);
+  const closed = await revokeAndTerminate(room, CLOSE_CONTAINED, "device contained", frame);
+  if (closed === null) return json({ error: "storage_unavailable" }, { status: 503 });
   return json({ ok: true, sockets_closed: closed, tombstone_persisted: persisted });
 }
 
@@ -143,9 +151,9 @@ async function lockdown(room: RoomSreHost, request: Request, deviceId: string): 
   if (!parsed.ok) return parsed.response;
   const epoch = parsed.body.epoch;
   if (!Number.isSafeInteger(epoch) || (epoch as number) < 1) return json({ error: "invalid_epoch" }, { status: 400 });
-  await room.authLease.revoke();
   const frame = controlFrame("control.lockdown", deviceId, { epoch });
-  const closed = terminate(room, CLOSE_LOCKDOWN, "lockdown", frame);
+  const closed = await revokeAndTerminate(room, CLOSE_LOCKDOWN, "lockdown", frame);
+  if (closed === null) return json({ error: "storage_unavailable" }, { status: 503 });
   return json({ ok: true, sockets_closed: closed, epoch });
 }
 
@@ -154,14 +162,31 @@ export async function routeRoomSre(room: RoomSreHost, request: Request, url: URL
   const path = url.pathname;
   if (request.method === "POST" && path.endsWith("/contain")) return contain(room, request, deviceId);
   if (request.method === "POST" && path.endsWith("/lockdown")) return lockdown(room, request, deviceId);
-  if (path.endsWith("/ws")) {
-    let tombstone: Tombstone | undefined;
-    try {
-      tombstone = await room.state.storage.get<Tombstone>(ROOM_TOMBSTONE_KEY);
-    } catch {
-      return json({ error: "storage_unavailable" }, { status: 503 });
-    }
-    if (tombstone) return json({ error: "device_contained", tombstone }, { status: 410, noStore: true });
-  }
   return null;
+}
+
+async function revokeAndTerminate(room: RoomSreHost, code: number, reason: string, frame: string): Promise<number | null> {
+  try {
+    await room.authLease.revoke();
+  } catch {
+    terminate(room, code, reason, frame);
+    return null;
+  }
+  return terminate(room, code, reason, frame);
+}
+
+export async function containedWebSocketResponse(
+  storage: DurableObjectStorage,
+  claims: InternalContextClaims,
+): Promise<Response | null> {
+  try {
+    const tombstone = await storage.get<Tombstone>(ROOM_TOMBSTONE_KEY);
+    if (!tombstone) return null;
+    if (claims.role !== "agent" || claims.tenant_id !== tombstone.tenant_id) {
+      return json({ error: "device_not_active" }, { status: 403, noStore: true });
+    }
+    return json({ error: "device_contained", tombstone }, { status: 410, noStore: true });
+  } catch {
+    return json({ error: "storage_unavailable" }, { status: 503 });
+  }
 }

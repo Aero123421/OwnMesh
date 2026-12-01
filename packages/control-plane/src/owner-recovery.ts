@@ -9,7 +9,6 @@ import {
   ownerSessionCookie,
   type OwnerAuthEnv,
 } from "./owner-session.ts";
-import { MAX_OWNER_PASSKEYS } from "./owner-store.ts";
 import {
   challengeResponse,
   clearPasskeyChallenge,
@@ -90,7 +89,6 @@ async function recoverOptions(request: Request, store: ControlPlaneStore, env: O
   const userId = userHandle ? base64UrlToBytes(userHandle) : null;
   if (!code || code.principal_id !== OWNER_ID || !userHandle || !userId) return passkeyError("recovery_code_invalid", 401);
   const passkeys = await store.owner.listPasskeys(OWNER_ID);
-  if (passkeys.length >= MAX_OWNER_PASSKEYS) return passkeyError("passkey_limit", 409);
   const options = await ownerRegistrationOptions(env, issuer, new Uint8Array(userId), passkeys);
   const challenge = newChallenge("recover_register", options.challenge, "/settings/passkeys", {
     webauthn_user_id: userHandle,

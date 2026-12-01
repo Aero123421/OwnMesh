@@ -163,7 +163,8 @@ if (!(await postflight(issuer))) process.exit(1);
 
 process.stdout.write(`\nLiveness check:    ${issuer}/health\n`);
 process.stdout.write(`Readiness check:   ${issuer}/health/ready\n`);
-process.stdout.write(`ChatGPT MCP URL:   ${issuer}/mcp\n`);
+process.stdout.write(`MCP v2 URL:        ${issuer}/mcp\n`);
+process.stdout.write(`Approval inbox:   ${issuer}/approve\n`);
 // The issuer is the one value the next step needs, so hand it over ready to
 // paste rather than sending the operator back to the README to assemble it.
 process.stdout.write("\nNext, connect a machine to this control plane:\n\n");
@@ -262,6 +263,8 @@ async function postflight(origin) {
       process.stderr.write(
         `Readiness: ${origin}/health/ready answered ${ready.status} (${body?.status ?? "no body"}).\n` +
           (failing.length ? `Missing schema: ${failing.join(", ")} - run \`pnpm run db:migrations:apply\`.\n` : "") +
+          (body?.lockdown_active === true ? "The control plane is locked down. Check /v2/admin/lockdown.\n" : "") +
+          (body?.lockdown_status === "unavailable" ? "The lockdown coordinator is unavailable.\n" : "") +
           (body?.session_secret_bound === false ? "SESSION_SECRET is not bound.\n" : "") +
           (body?.browser_auth_bound === false ? "No browser auth: run `pnpm run owner:init`.\n" : ""),
       );

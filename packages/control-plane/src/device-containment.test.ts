@@ -10,13 +10,12 @@ import test from "node:test";
 import worker, { __setTestStore } from "./index.ts";
 import { DeviceRoom } from "./device-room.ts";
 import { verifyTombstone, wipeAckMessage, type Tombstone } from "./tombstone.ts";
-import { sqliteStore } from "./__tests__/owner-harness.ts";
+import { CookieJar, ISSUER, OWNER_CODE, SoftAuthenticator, ceremony, ownerEnv, sqliteStore } from "./__tests__/owner-harness.ts";
 import { attachment, installWebSocketGlobals, mockSocket, mockState, ROOM_SECRET } from "./__tests__/room-harness.ts";
 import { ed25519Key, namespaceOf } from "./__tests__/sre-harness.ts";
 import type { SqlDatabase, SqlStore } from "./store.ts";
-import { sha256Hex } from "./util.ts";
+import { internalDoHeaders, sha256Hex } from "./util.ts";
 
-const ISSUER = "https://cp.test";
 const ctx = { waitUntil: () => undefined } as unknown as ExecutionContext;
 
 async function fixture() {
@@ -31,12 +30,21 @@ async function fixture() {
   const state = mockState(sockets);
   const room = new DeviceRoom(state, { DB: adapter as unknown as D1Database, SESSION_SECRET: ROOM_SECRET, OAUTH_ISSUER: ISSUER });
   await room.ready;
-  const env = {
-    DB: adapter, SESSION_SECRET: ROOM_SECRET, OAUTH_ISSUER: ISSUER,
+  const auditEvents: Array<{ kind: string; scope: string }> = [];
+  const auditLedger = namespaceOf((scope) => ({
+    fetch: async (request: Request) => {
+      const { kind } = await request.json() as { kind: string };
+      auditEvents.push({ kind, scope });
+      return new Response(null, { status: 204 });
+    },
+  }));
+  const env = await ownerEnv({
+    AUDIT_LEDGER: auditLedger, DB: adapter, SESSION_SECRET: ROOM_SECRET, OAUTH_ISSUER: ISSUER,
     DEVICE_ROOM: namespaceOf(() => room),
-  } as Record<string, unknown>;
+  });
+  const fetcher = (request: Request) => worker.fetch(request, env, ctx);
   __setTestStore(store);
-  return { store, db, adapter, cli, admin, key, room, state, env };
+  return { store, db, adapter, cli, admin, key, room, state, env, fetcher, auditEvents };
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -63,6 +71,20 @@ function contain(f: Fixture, deviceId: string, body: unknown, env = f.env, token
   }), env as never, ctx);
 }
 
+async function ownerContain(f: Fixture, deviceId: string, body: unknown): Promise<Response> {
+  const authenticator = await SoftAuthenticator.create(ISSUER, new URL(ISSUER).hostname);
+  const jar = new CookieJar();
+  const registered = await ceremony(f.fetcher, jar, authenticator, "/auth/passkey/register", "register", { owner_code: OWNER_CODE });
+  assert.equal(registered.status, 200, await registered.clone().text());
+  const stepped = await ceremony(f.fetcher, jar, authenticator, "/auth/passkey/manage/step-up", "authenticate");
+  assert.equal(stepped.status, 200, await stepped.clone().text());
+  return f.fetcher(new Request(`${ISSUER}/v1/devices/${deviceId}/contain`, {
+    method: "POST",
+    headers: { origin: ISSUER, cookie: jar.header(), "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }));
+}
+
 function wsConnect(f: Fixture, deviceId: string, agentToken: string): Promise<Response> {
   return worker.fetch(new Request(`${ISSUER}/v1/devices/${deviceId}/ws`, {
     headers: { upgrade: "websocket", authorization: `Bearer ${agentToken}`, origin: ISSUER },
@@ -82,7 +104,8 @@ test("POST /v1/devices/:id/contain (wipe) revokes atomically, wipes the live age
     assert.equal((await contain(f, deviceId, { mode: "wipe" }, f.env, f.cli.access_token)).status, 403, "ownmesh.admin is required");
     assert.equal((await contain(f, deviceId, { mode: "nuke" })).status, 400);
 
-    const res = await contain(f, deviceId, { mode: "wipe", reason: "laptop stolen at airport" });
+    assert.equal((await contain(f, deviceId, { mode: "wipe" })).status, 403, "admin bearer cannot wipe");
+    const res = await ownerContain(f, deviceId, { mode: "wipe", reason: "laptop stolen at airport" });
     assert.equal(res.status, 200);
     const body = (await res.json()) as { tombstone: Tombstone; revoked: Record<string, number>; room: { delivered: boolean; sockets_closed: number } };
     assert.equal(await verifyTombstone(ROOM_SECRET, body.tombstone), true);
@@ -110,16 +133,21 @@ test("POST /v1/devices/:id/contain (wipe) revokes atomically, wipes the live age
     const reconnect = await wsConnect(f, deviceId, agentToken);
     assert.equal(reconnect.status, 410);
     assert.deepEqual(((await reconnect.json()) as { tombstone: Tombstone }).tombstone, body.tombstone);
-    // The room answers 410 from its own storage too (no D1 needed).
-    const roomWs = await f.room.fetch(new Request(`https://device-room/ws?device_id=${deviceId}`, { headers: { upgrade: "websocket" } }));
-    assert.equal(roomWs.status, 410);
+    // The room only discloses a stored tombstone to an authenticated agent context.
+    const roomUrl = `https://device-room/ws?device_id=${deviceId}`;
+    const unsigned = await f.room.fetch(new Request(roomUrl, { headers: { upgrade: "websocket" } }));
+    assert.equal(unsigned.status, 401);
+    for (const [role, expected] of [["agent", 410], ["client", 403]] as const) {
+      const headers = await internalDoHeaders(ROOM_SECRET, {
+        op: "ws", device_id: deviceId, tenant_id: "ten_default", principal_id: "prin_dev", role, method: "GET", path: "/ws",
+      }, { upgrade: "websocket" });
+      const roomWs = await f.room.fetch(new Request(`${roomUrl}&role=${role}`, { headers }));
+      assert.equal(roomWs.status, expected);
+      assert.equal(Object.hasOwn(await roomWs.json(), "tombstone"), role === "agent");
+    }
 
-    // Retry is idempotent and reuses the tombstone.
-    const again = await contain(f, deviceId, { mode: "revoke" });
-    const againBody = (await again.json()) as { already_contained: boolean; tombstone: Tombstone };
-    assert.equal(again.status, 200);
-    assert.equal(againBody.already_contained, true);
-    assert.equal(againBody.tombstone.sig, body.tombstone.sig);
+    const retry = await contain(f, deviceId, { mode: "revoke" });
+    assert.equal(retry.status, 403, "a revoke retry cannot deliver an existing wipe via an admin bearer");
 
     // Signed wipe acknowledgment.
     const ack = async (signature: string, ackedAt: number) => worker.fetch(new Request(`${ISSUER}/v1/devices/${deviceId}/wipe-ack`, {
@@ -130,9 +158,13 @@ test("POST /v1/devices/:id/contain (wipe) revokes atomically, wipes the live age
     const forged = await (await ed25519Key()).sign(wipeAckMessage(deviceId, body.tombstone.sig, ackedAt));
     assert.equal((await ack(forged, ackedAt)).status, 401);
     const signed = await f.key.sign(wipeAckMessage(deviceId, body.tombstone.sig, ackedAt));
-    const acked = await ack(signed, ackedAt);
-    assert.equal(acked.status, 200);
-    assert.equal(((await acked.json()) as { already_acked: boolean }).already_acked, false);
+    const attempts = await Promise.all([ack(signed, ackedAt), ack(signed, ackedAt)]);
+    assert.deepEqual(attempts.map((response) => response.status), [200, 200]);
+    const results = await Promise.all(attempts.map((response) => response.json() as Promise<{ already_acked: boolean }>));
+    assert.deepEqual(results.map((result) => result.already_acked).sort(), [false, true]);
+    assert.deepEqual(f.auditEvents.filter(({ kind }) => kind === "device.wipe_acked"), [
+      { kind: "device.wipe_acked", scope: "tenant:ten_default" },
+    ]);
     const row = f.db.prepare(`SELECT wipe_acked_at_ms FROM device_containment WHERE device_id = ?`).get(deviceId) as { wipe_acked_at_ms: number };
     assert.equal(row.wipe_acked_at_ms, ackedAt);
     assert.equal(((await (await ack(signed, ackedAt)).json()) as { already_acked: boolean }).already_acked, true);
@@ -164,7 +196,7 @@ test("containment batch is all-or-nothing, and an unreachable room is reported f
     assert.equal((await f.store.getDevice(deviceId))!.revoked, true, "D1 containment committed");
 
     // Escalating revoke → wipe re-signs the tombstone; the retry reaches the room.
-    const escalated = await contain(f, deviceId, { mode: "wipe" });
+    const escalated = await ownerContain(f, deviceId, { mode: "wipe" });
     assert.equal(escalated.status, 200);
     assert.equal(((await escalated.json()) as { tombstone: Tombstone }).tombstone.mode, "wipe");
   } finally {
@@ -177,7 +209,7 @@ test("a contained device's tombstone is disclosed only to that device's own agen
   try {
     const { deviceId, agentToken } = await enroll(f, "contained-host");
     const other = await enroll(f, "bystander-host");
-    const contained = await contain(f, deviceId, { mode: "wipe" });
+    const contained = await ownerContain(f, deviceId, { mode: "wipe" });
     assert.equal(contained.status, 200);
     const { tombstone } = (await contained.json()) as { tombstone: Tombstone };
 

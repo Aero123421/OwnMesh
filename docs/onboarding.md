@@ -1,7 +1,6 @@
 # OwnMesh onboarding
 
-This document covers the supported v1.2.16 first-run, ChatGPT connection, and
-user-level service flow. The machine-checked command contract is
+This guide covers first run, ChatGPT connection, and the user-level service in OwnMesh v2.0.x. The machine-checked command contract is
 [`release/SUPPORTED_SURFACES.json`](../release/SUPPORTED_SURFACES.json).
 
 ## Install
@@ -28,8 +27,7 @@ verify it against `SHA256SUMS`/`SHA256SUMS.minisig` before execution.
 
 `<worker>` below is the URL printed by the guided deploy in
 [Deploy the user-owned control plane](#deploy-the-user-owned-control-plane).
-Run that section first — every command here needs its URL, and the guided
-deploy prints the exact `ownmesh setup` line to paste.
+Deploy the control plane first. The guided deploy prints the `ownmesh setup` command with your URL.
 
 On a desktop or an interactive SSH terminal, the shortest path is the TUI:
 
@@ -138,8 +136,7 @@ See [`deploy-cloudflare.md`](./deploy-cloudflare.md) for account prerequisites.
 
 ## Connect ChatGPT
 
-1. Add the printed `https://<worker>/mcp` URL as a custom MCP connector in
-   ChatGPT and select OAuth.
+1. In ChatGPT, add the printed `https://<worker>/mcp` URL as a custom MCP app and select OAuth. The URL serves the v2 tool catalog.
 2. ChatGPT dynamically registers its public client and starts authorization
    code + PKCE.
 3. OwnMesh shows the owner consent page. Sign in with the registered passkey.
@@ -337,7 +334,7 @@ mixed-version installation.
 
 ## Distribution scope
 
-v1.2.16 supports signed portable archives and the verified shell/PowerShell
+OwnMesh v2.0.x supports signed portable archives and the verified shell/PowerShell
 one-line installers. Windows MSI/NSIS, native/universal macOS packages,
 Authenticode, and Apple notarization are outside this release's distribution
 contract.

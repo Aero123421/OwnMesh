@@ -1,17 +1,17 @@
 /**
  * Tamper-evident audit ledger (#375).
  *
- * `AuditLedgerDO` is the single global, append-only chain for security events
- * (containment, wipe acks, lockdown, break-glass). Each entry has a monotonic
+ * Each `AuditLedgerDO` stores one append-only chain: tenant device events or
+ * deployment lockdown events. Each entry has a monotonic
  * `seq` and `entry_hash = SHA-256(prev_hash || "\n" || canonical_entry)`, so a
  * modified, reordered, or deleted middle entry breaks the chain. Truncating
  * the tail cannot be seen by chain-walking alone; the HMAC-sealed manifest
  * pins `entry_count`, `last_seq`, `head_hash`, and the exact NDJSON digest.
  *
  * Exports are NDJSON (`{"type":"entry",...}` lines, then one
- * `{"type":"manifest",...}` line). Each export records a checkpoint row in D1
- * (`audit_chain_checkpoints`, best effort) and, only when an `AUDIT_ARCHIVE`
- * bucket is bound, archives the NDJSON there. No bucket is required.
+ * `{"type":"manifest",...}` line). Default exports checkpoint in D1 on a
+ * best-effort basis and archive to R2 when `AUDIT_ARCHIVE` is bound.
+ * Caller-selected ranges are read-only.
  */
 import { constantTimeEqual, json, sha256Hex, stableStringify } from "./util.ts";
 
@@ -254,11 +254,11 @@ export class AuditLedgerDO {
     return { entries: out, genesis };
   }
 
-  private async checkpoint(manifest: SignedAuditManifest, ndjson: string): Promise<string | null> {
+  private async checkpoint(manifest: SignedAuditManifest, ndjson: string, scope: string | null): Promise<string | null> {
     if (manifest.last_seq === null) return null;
     let r2Key: string | null = null;
     if (this.env.AUDIT_ARCHIVE) {
-      r2Key = `audit/${String(manifest.last_seq).padStart(16, "0")}-${manifest.head_hash.slice(0, 16)}.ndjson`;
+      r2Key = `audit/${scope === null ? "" : encodeURIComponent(scope) + "/"}${String(manifest.last_seq).padStart(16, "0")}-${manifest.head_hash.slice(0, 16)}.ndjson`;
       try {
         await this.env.AUDIT_ARCHIVE.put(r2Key, ndjson, { httpMetadata: { contentType: "application/x-ndjson" } });
       } catch {
@@ -268,10 +268,21 @@ export class AuditLedgerDO {
     const db = this.env.DB as CheckpointDb | undefined;
     if (db) {
       try {
-        await db.prepare(
-          `INSERT OR REPLACE INTO audit_chain_checkpoints (seq, prev_hash, entry_hash, manifest_sig, entry_count, created_at_ms, r2_key)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(manifest.last_seq, manifest.genesis_prev_hash, manifest.head_hash, manifest.sig, manifest.entry_count, manifest.created_at_ms, r2Key).run();
+        const values = [
+          manifest.last_seq, manifest.genesis_prev_hash, manifest.head_hash, manifest.sig,
+          manifest.entry_count, manifest.created_at_ms, r2Key,
+        ];
+        if (scope === null) {
+          await db.prepare(
+            `INSERT OR REPLACE INTO audit_chain_checkpoints (seq, prev_hash, entry_hash, manifest_sig, entry_count, created_at_ms, r2_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          ).bind(...values).run();
+        } else {
+          await db.prepare(
+            `INSERT OR REPLACE INTO audit_ledger_checkpoints (scope, seq, prev_hash, entry_hash, manifest_sig, entry_count, created_at_ms, r2_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).bind(scope, ...values).run();
+        }
       } catch {
         /* D1 down: the DO chain stays authoritative; the next export checkpoints again. */
       }
@@ -293,7 +304,7 @@ export class AuditLedgerDO {
       const from = fromRaw && /^[0-9]{1,15}$/.test(fromRaw) ? Number(fromRaw) : undefined;
       const { entries, genesis } = await this.entries(from);
       const { ndjson, manifest } = await renderAuditExport(this.env.SESSION_SECRET, entries, genesis);
-      const r2Key = await this.checkpoint(manifest, ndjson);
+      const r2Key = fromRaw === null ? await this.checkpoint(manifest, ndjson, url.searchParams.get("scope")) : null;
       return new Response(ndjson, {
         headers: {
           "content-type": "application/x-ndjson",
@@ -307,14 +318,19 @@ export class AuditLedgerDO {
   }
 }
 
+export function auditLedgerScope(tenantId?: string): string {
+  return tenantId === undefined ? "deployment" : `tenant:${tenantId}`;
+}
+
 /** Best-effort append from the Worker or another DO; never throws. */
 export async function appendAuditLedger(
   env: { AUDIT_LEDGER?: DurableObjectNamespace },
   input: Omit<AuditLedgerInput, "ts_ms">,
+  tenantId?: string,
 ): Promise<boolean> {
   if (!env.AUDIT_LEDGER) return false;
   try {
-    const stub = env.AUDIT_LEDGER.get(env.AUDIT_LEDGER.idFromName("global"));
+    const stub = env.AUDIT_LEDGER.get(env.AUDIT_LEDGER.idFromName(auditLedgerScope(tenantId)));
     const res = await stub.fetch(new Request("https://audit-ledger/append", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
     }));

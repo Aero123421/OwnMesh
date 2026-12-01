@@ -12,6 +12,7 @@
  */
 import { hasManagePresence, ownerSessionFromRequest, sameOriginBrowserPost, type OwnerAuthEnv } from "./owner-session.ts";
 import type { ControlPlaneStore } from "./store.ts";
+import { canonicalMcpResource } from "./oauth.ts";
 import { bearer, json, requireScope } from "./util.ts";
 
 export type AdminActor =
@@ -43,6 +44,10 @@ export async function sessionPostdates(store: ControlPlaneStore, sessionId: stri
   return Number.isFinite(createdMs) && createdMs >= notBeforeMs;
 }
 
+export function adminAuthError(status: 401 | 403, body: Record<string, string>): Response {
+  return json(body, { status, noStore: true, headers: { "www-authenticate": "Bearer" } });
+}
+
 export async function authenticateAdmin(
   request: Request,
   store: ControlPlaneStore,
@@ -52,31 +57,30 @@ export async function authenticateAdmin(
 ): Promise<AdminActor | Response> {
   const token = bearer(request);
   if (token) {
-    if (opts.notBeforeMs !== undefined) return json({ error: "lockdown_active", next_action: "sign_in_with_passkey" }, { status: 403, noStore: true });
-    if (opts.ownerOnly) return json({ error: "owner_fresh_passkey_required" }, { status: 403, noStore: true });
+    if (opts.notBeforeMs !== undefined) return adminAuthError(403, { error: "lockdown_active", next_action: "sign_in_with_passkey" });
+    if (opts.ownerOnly) return adminAuthError(403, { error: "owner_fresh_passkey_required" });
     const access = await store.getAccess(token);
-    if (!access) return json({ error: "invalid_token" }, { status: 401, noStore: true });
+    if (!access || (access.resource != null && access.resource !== canonicalMcpResource(issuer))) {
+      return adminAuthError(401, { error: "invalid_token" });
+    }
     if (!requireScope(access.scope, "ownmesh.admin")) {
-      return json({ error: "insufficient_scope", required_scope: "ownmesh.admin" }, { status: 403, noStore: true });
+      return adminAuthError(403, { error: "insufficient_scope", required_scope: "ownmesh.admin" });
     }
     return { kind: "admin_token", principal_id: access.principal, tenant_id: access.tenant_id, fresh: false };
   }
   const session = await ownerSessionFromRequest(request, store, env, issuer);
-  if (!session) return json({ error: "unauthorized" }, { status: 401, noStore: true });
+  if (!session) return adminAuthError(401, { error: "unauthorized" });
   if (opts.notBeforeMs !== undefined) {
     if (!(await sessionPostdates(store, session.sessionId, opts.notBeforeMs))) {
-      return json({ error: "session_predates_lockdown", next_action: "sign_in_again_with_passkey" }, { status: 403, noStore: true });
+      return adminAuthError(403, { error: "session_predates_lockdown", next_action: "sign_in_again_with_passkey" });
     }
   }
   if (opts.mutating && !sameOriginBrowserPost(request, issuer)) {
-    return json({ error: "origin_not_allowed" }, { status: 403, noStore: true });
+    return adminAuthError(403, { error: "origin_not_allowed" });
   }
   const fresh = await hasManagePresence(request, env, issuer, session);
   if ((opts.requireFresh || opts.ownerOnly) && !fresh) {
-    return json(
-      { error: "fresh_passkey_required", next_action: "reauthenticate_with_passkey" },
-      { status: 403, noStore: true },
-    );
+    return adminAuthError(403, { error: "fresh_passkey_required", next_action: "reauthenticate_with_passkey" });
   }
   return {
     kind: "owner",

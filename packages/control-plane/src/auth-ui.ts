@@ -87,12 +87,13 @@ export function renderPage(spec: PageSpec): SafeHtml {
 <title>${spec.title}</title>
 <link rel="stylesheet" href="${assetPath("auth.css")}">
 <link rel="icon" type="image/svg+xml" href="${assetPath("wordmark.svg")}">
-${spec.pwa ? html`<link rel="manifest" href="/manifest.webmanifest">` : ""}
+${spec.pwa ? html`<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="${assetPath("apple.png")}">` : ""}
 </head>
 <body>
 <a class="skip" href="#main">${t.common.skipToContent}</a>
 <header class="site-header"><span class="brand"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path d="${WORDMARK_PATH}"/></svg>OwnMesh</span></header>
-<main id="main"><section class="card" aria-labelledby="page-title">
+<main id="main" tabindex="-1"><section class="card" aria-labelledby="page-title">
 ${spec.eyebrow ? html`<p class="eyebrow">${spec.eyebrow}</p>` : ""}
 <h1 id="page-title">${spec.heading}</h1>
 ${spec.intro ? html`<p class="intro">${spec.intro}</p>` : ""}
@@ -123,4 +124,34 @@ export function unavailablePage(request: Request): Response {
     { locale, title: t.title, heading: t.heading, intro: t.body, body: html`` },
     { status: 503, headers: { "retry-after": "60" } },
   );
+}
+
+/** Explicit HTML preference. Missing or wildcard-only Accept stays on the API contract. */
+export function wantsBrowserHtml(request: Request): boolean {
+  const types = (request.headers.get("accept") || "").toLowerCase().split(",");
+  const preferred = types.map((type) => {
+    const [media = "", ...params] = type.split(";").map((part) => part.trim());
+    const quality = params.find((param) => param.startsWith("q="));
+    return { media, weight: quality === undefined ? 1 : Number(quality.slice(2)) };
+  }).filter(({ media, weight }) => (media === "text/html" || media === "application/json") && weight > 0 && weight <= 1)
+    .sort((a, b) => b.weight - a.weight);
+  return preferred[0]?.media === "text/html";
+}
+
+export function presentBrowserError(request: Request, response: Response): Response {
+  if (response.status < 400 || !response.headers.get("content-type")?.startsWith("application/json")) return response;
+  if (!wantsBrowserHtml(request)) return response;
+  const locale = authLocale(request);
+  const t = authMessages(locale);
+  const failure = response.status === 503 ? t.unavailable : {
+    title: t.common.requestFailed, heading: t.common.requestFailed, body: t.common.requestRecovery,
+  };
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.append("vary", "Accept, Accept-Language");
+  return htmlPage({
+    locale, title: failure.title, heading: failure.heading, intro: failure.body, pwa: true,
+    body: html`<ul><li><a href="/approve">${t.common.approvalLink}</a></li>
+<li><a href="/settings/passkeys">${t.common.passkeysLink}</a></li></ul>`,
+  }, { status: response.status, headers });
 }

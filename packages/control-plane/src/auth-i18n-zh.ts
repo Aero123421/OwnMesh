@@ -2,6 +2,10 @@ import type { AuthMessages } from "./auth-i18n.ts";
 
 export const zh: AuthMessages = {
   common: {
+    requestFailed: "无法完成请求",
+    requestRecovery: "请打开审批列表或通行密钥设置以继续。",
+    approvalLink: "审批列表",
+    passkeysLink: "通行密钥设置",
     skipToContent: "跳到主要内容",
     footerDefault: "无集中遥测",
     closeTab: "可以关闭此标签页",
@@ -112,6 +116,9 @@ export const zh: AuthMessages = {
     copyClientId: "复制客户端 ID",
   },
   approve: {
+    detailsLink: "确定拒绝所有待处理操作吗？",
+    confirmDenyAll: "确认拒绝",
+    confirmDenial: "确认拒绝",
     eyebrow: "本地策略升级",
     listTitle: "待处理审批 — OwnMesh",
     listHeading: "检查待处理的操作",
@@ -232,7 +239,7 @@ export const zh: AuthMessages = {
     codeLabel: "恢复代码",
     labelLabel: "新通行密钥的名称",
     submit: "恢复访问",
-    note: "恢复代码只能使用一次。登录后，请在通行密钥设置中创建新代码。",
+    note: "恢复代码只能使用一次。登录后，请在通行密钥设置中创建新代码。 如果已达到通行密钥上限，恢复会替换最久未使用的通行密钥。",
   },
   unavailable: {
     title: "OwnMesh 暂时不可用",

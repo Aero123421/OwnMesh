@@ -8,8 +8,8 @@ import type { McpOperationRecord } from "./store.ts";
  * Zone 1 holds facts the control plane recorded (risk, tool, device,
  * workspace, expiry, payload hash); Zone 2 quarantines text the AI client
  * supplied, with invisible characters shown as `\u{...}` and the raw action
- * collapsed. Only the single-operation page runs script (the inline passkey
- * step); the inbox, batch, and result pages run none.
+ * collapsed. The inbox registers its service worker, and the single-operation
+ * page supports inline passkey step-up.
  */
 
 export type ApprovalRisk = "critical" | "high" | "medium" | "low";
@@ -49,7 +49,7 @@ export function approvalZones(locale: AuthLocale, view: ApprovalView, key: strin
 <dl class="meta">
 <dt>${t.operation}</dt><dd><code>${op.operation_id}</code></dd>
 <dt>${t.tool}</dt><dd><code>${op.tool}</code></dd>
-<dt>${t.device}</dt><dd>${view.deviceName ? html`${view.deviceName} ` : ""}<code>${op.device_id || none}</code></dd>
+<dt>${t.device}</dt><dd>${view.deviceName ? html`${revealInvisible(view.deviceName)} ` : ""}<code>${op.device_id || none}</code></dd>
 <dt>${t.client}</dt><dd>${none}</dd>
 <dt>${t.workspace}</dt><dd>${op.workspace_id ? html`<code>${op.workspace_id}</code>` : none}</dd>
 <dt>${t.expires}</dt><dd>${expiry(t, view.expiresMs, nowMs)}</dd>
@@ -108,16 +108,27 @@ export function approvalInboxPage(
   csrf: { token: string; header: string },
 ): Response {
   const t = authMessages(locale).approve;
-  const items = rows.map((row, index) => html`<label class="op-row" for="op-${index}"><input type="checkbox" id="op-${index}" name="ids" value="${row.op.operation_id}"${row.selectable ? "" : " disabled"}>
-<span class="op-main"><span><span class="risk risk-${row.risk}">${t.riskLevel[row.risk]}</span> <code>${row.op.tool}</code></span><code>${row.op.operation_id}</code><span class="hint">${t.device}: <code>${row.op.device_id || "-"}</code></span>${row.selectable ? "" : html`<span class="hint">${t.missingHash}</span>`}</span></label>`);
+  const items = rows.map((row, index) => html`<div class="op-row">
+<input type="checkbox" id="op-${index}" name="ids" value="${row.op.operation_id}"${row.selectable ? "" : " disabled"}>
+<div class="op-main"><label for="op-${index}">
+<span class="risk risk-${row.risk}">${t.riskLevel[row.risk]}</span> <code>${row.op.tool}</code> <code>${row.op.operation_id}</code>
+</label><span class="hint">${t.device}: <code>${row.op.device_id || "-"}</code></span>
+${row.selectable ? "" : html`<span class="hint">${t.missingHash}</span>`}
+<a href="/approve?operation_id=${encodeURIComponent(row.op.operation_id)}"
+ aria-label="${t.detailsLink} ${row.op.operation_id}">${t.detailsLink}</a></div></div>`);
   const disabled = rows.length ? "" : " disabled";
   const body = html`<form method="get" action="/approve"><fieldset class="ops"><legend>${t.listLegend}</legend>
 ${rows.length ? items : html`<p class="note">${t.listEmpty}</p>`}
 </fieldset><div class="actions"><button class="primary" type="submit"${disabled}>${t.reviewSelected}</button></div></form>
-<form method="post" action="/approve"><input type="hidden" name="csrf_token" value="${csrf.token}"><input type="hidden" name="decision" value="deny_all"><div class="actions"><button class="danger" type="submit"${disabled}>${t.denyAll}</button></div></form>
+${rows.length ? html`<details><summary>${t.denyAll}</summary>
+<form method="post" action="/approve"><input type="hidden" name="csrf_token" value="${csrf.token}"><input type="hidden" name="decision" value="deny_all">
+<p>${t.confirmDenyAll}</p><div class="actions"><button class="danger" type="submit">${t.confirmDenial}</button></div></form></details>` : ""}
 <p class="note">${t.listNote}</p>`;
   return htmlPage(
-    { locale, title: t.listTitle, eyebrow: t.eyebrow, heading: t.listHeading, intro: t.listIntro, body, footer: new URL(issuer).host, pwa: true },
+    {
+      locale, title: t.listTitle, eyebrow: t.eyebrow, heading: t.listHeading, intro: t.listIntro,
+      body, footer: new URL(issuer).host, script: "script", pwa: true, data: { approvalApp: true },
+    },
     { headers: { "set-cookie": csrf.header } },
   );
 }

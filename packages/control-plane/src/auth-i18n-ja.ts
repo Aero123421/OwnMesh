@@ -2,6 +2,10 @@ import type { AuthMessages } from "./auth-i18n.ts";
 
 export const ja: AuthMessages = {
   common: {
+    requestFailed: "リクエストを完了できませんでした",
+    requestRecovery: "承認一覧、またはパスキー設定を開いて続けてください。",
+    approvalLink: "承認一覧",
+    passkeysLink: "パスキー設定",
     skipToContent: "メインコンテンツへスキップ",
     footerDefault: "中央テレメトリなし",
     closeTab: "このタブを閉じられます",
@@ -114,6 +118,9 @@ export const ja: AuthMessages = {
     copyClientId: "クライアントIDをコピー",
   },
   approve: {
+    detailsLink: "保留中の操作をすべて拒否しますか？",
+    confirmDenyAll: "すべて拒否する",
+    confirmDenial: "すべて拒否する",
     eyebrow: "ローカルポリシーのエスカレーション",
     listTitle: "保留中の承認 — OwnMesh",
     listHeading: "保留中の操作を確認",
@@ -238,7 +245,7 @@ export const ja: AuthMessages = {
     codeLabel: "リカバリコード",
     labelLabel: "新しいパスキーの名前",
     submit: "アクセスを回復",
-    note: "リカバリコードは1回だけ使えます。サインイン後、パスキー設定で新しいコードを作成してください。",
+    note: "リカバリコードは1回だけ使えます。サインイン後、パスキー設定で新しいコードを作成してください。 パスキーが上限に達している場合、復旧時に最後の使用が最も古いパスキーを置き換えます。",
   },
   unavailable: {
     title: "OwnMesh は一時的に利用できません",

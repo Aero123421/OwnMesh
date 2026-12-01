@@ -109,7 +109,7 @@ test("every HTML route sends a least-privilege CSP and isolation headers", async
     await assertHardened(await page("/login", new CookieJar()), STATIC_CSP + PASSKEY, "/login");
     await assertHardened(await page("/recover", new CookieJar()), STATIC_CSP + PASSKEY, "/recover");
     await assertHardened(await page("/settings/passkeys"), STATIC_CSP + PASSKEY + PWA, "/settings/passkeys");
-    await assertHardened(await page("/approve"), STATIC_CSP + PWA, "/approve inbox");
+    await assertHardened(await page("/approve"), STATIC_CSP + SCRIPT + PWA, "/approve inbox");
     await assertHardened(await page("/approve?operation_id=op_ui_alpha"), STATIC_CSP + PASSKEY + PWA, "/approve single");
     await assertHardened(await page("/connect/chatgpt"), STATIC_CSP + SCRIPT, "/connect/chatgpt");
     await assertHardened(await page("/oauth/device"), STATIC_CSP, "/oauth/device");
@@ -166,7 +166,7 @@ test("untrusted text is escaped, and hidden characters are shown or stripped", a
     assert.match(single, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
     assert.match(single, /\\u\{202E\}fdp\.exe/, "Zone 2 reveals the BiDi override instead of obeying it");
     assert.ok(!single.includes("‮"), "no raw BiDi control reaches the page");
-    assert.match(single, /Studiognp\.exe/, "Zone 1 strips the override from the device name");
+    assert.match(single, /Studio\\u\{202E\}gnp\.exe/, "Zone 1 reveals the override from the device name");
 
     const consent = await (await page(authorizePath("client_ui_xss", LOOPBACK_CALLBACK))).text();
     assert.ok(!consent.includes("<img src=x"));
@@ -184,6 +184,15 @@ test("/approve separates verified facts from AI text and never pre-selects opera
   try {
     const inbox = await (await page("/approve")).text();
     assert.match(inbox, /<fieldset class="ops"><legend>Operations waiting for approval<\/legend>/);
+    assert.match(inbox, /href="\/approve\?operation_id=op_ui_alpha"/);
+    assert.match(inbox, /<details><summary>Deny all pending<\/summary>/);
+    assert.match(inbox, /Deny every pending operation\?/);
+    assert.match(inbox, /<main id="main" tabindex="-1">/);
+    assert.match(inbox, /"approvalApp":true/);
+    const icon = /rel="apple-touch-icon"[^>]+href="([^"]+)"/.exec(inbox)?.[1];
+    assert.ok(icon);
+    const iconResponse = await fetcher(new Request(ISSUER + icon));
+    assert.equal(iconResponse.headers.get("content-type"), "image/png");
     const boxes = inbox.match(/<input type="checkbox"[^>]*>/g) ?? [];
     assert.equal(boxes.length, 2);
     assert.ok(boxes.every((box) => !/\schecked/.test(box)), "checkboxes start unchecked");
@@ -311,4 +320,29 @@ test("/approve bounds and types its decision body", async () => {
   assert.equal((await post(`decision=approve&pad=${"a".repeat(70_000)}`, "application/x-www-form-urlencoded")).status, 413);
   assert.equal((await post("{not json", "application/json")).status, 400);
   assert.equal((await post("decision=approve", "multipart/form-data; boundary=x")).status, 415);
+});
+
+test("browser approval and owner errors include localized recovery links, while API errors stay JSON", async () => {
+  const env = await ownerEnv();
+  __setTestStore(new MemoryStore());
+  try {
+    for (const path of ["/approve?operation_id=bad!id", "/login", "/auth/passkey/verify"]) {
+      const request = (accept: string) => new Request(ISSUER + path, {
+        method: path === "/login" ? "POST" : "GET",
+        headers: { accept, "accept-language": "ja;q=0.2, ru;q=0.9" },
+      });
+      const html = await worker.fetch(request("text/html,application/json;q=0.5"), env, ctx);
+      const api = await worker.fetch(request("application/json"), env, ctx);
+      assert.equal(html.status, api.status);
+      assert.ok(html.status >= 400);
+      assert.match(html.headers.get("content-type") ?? "", /^text\/html/);
+      const text = await html.text();
+      assert.match(text, /<html lang="ru-RU">/);
+      assert.match(text, /href="\/approve"/);
+      assert.match(text, /href="\/settings\/passkeys"/);
+      assert.match(api.headers.get("content-type") ?? "", /^application\/json/);
+    }
+  } finally {
+    __setTestStore(null);
+  }
 });

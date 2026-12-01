@@ -2857,9 +2857,10 @@ export class SqlStore implements ControlPlaneStore {
   /** plaintext access/refresh kept only for the lifetime of this isolate when issued here.
    * Lookups always go through hash in SQL. For getAccess we need the plaintext from the
    * Authorization header — we hash it and look up. */
-  constructor(db: SqlDatabase, kind: "d1" | "sqlite" = "d1", opts?: McpOpsStoreOptions) {
+  constructor(db: SqlDatabase, kind: "d1" | "sqlite" = "d1", opts?: McpOpsStoreOptions & { d1Telemetry?: D1TelemetryRecorder }) {
     this.db = db;
     this.kind = kind;
+    this.d1telemetry = opts?.d1Telemetry ?? new D1TelemetryRecorder();
     this.owner = new SqlOwnerStore(db);
     this.notifications = new SqlNotificationTargetStore(db);
     this.sessionTaint = new SqlSessionTaintStore(db);
@@ -2901,7 +2902,7 @@ export class SqlStore implements ControlPlaneStore {
   }
 
   /** In-memory D1 statement counters (fixed fingerprints, no request content). */
-  private readonly d1telemetry = new D1TelemetryRecorder();
+  private readonly d1telemetry: D1TelemetryRecorder;
 
   getD1TelemetrySnapshot(): D1TelemetrySnapshot {
     return this.d1telemetry.snapshot();
@@ -5923,18 +5924,11 @@ export class SqlStore implements ControlPlaneStore {
   }
 
   async getOperationStoreCutover(tenantId: string): Promise<string | null> {
-    try {
-      const row = await this.prepare(
-        "store.cutover.get",
-        `SELECT cutover_at FROM operation_store_cutover WHERE tenant_id = ? LIMIT 1`,
-      )
-        .bind(tenantId)
-        .first<{ cutover_at: string }>();
-      return row ? String(row.cutover_at) : null;
-    } catch {
-      // Pre-0022 schema: no cutover table means D1 authority.
-      return null;
-    }
+    const row = await this.prepare(
+      "store.cutover.get",
+      `SELECT cutover_at FROM operation_store_cutover WHERE tenant_id = ? LIMIT 1`,
+    ).bind(tenantId).first<{ cutover_at: string }>();
+    return row?.cutover_at ?? null;
   }
 
   async setOperationStoreCutover(tenantId: string, cutoverAt: string): Promise<void> {
@@ -6129,6 +6123,8 @@ export class MissingD1Error extends Error {
   }
 }
 
+const telemetryByBinding = new WeakMap<D1Database, D1TelemetryRecorder>();
+
 export function createStore(env: {
   DB?: D1Database;
   MCP_OPS_MAX_PER_TENANT?: string;
@@ -6136,7 +6132,13 @@ export function createStore(env: {
   AUDIT_MAX_PER_TENANT?: string;
 }): ControlPlaneStore {
   if (env.DB) {
+    let d1Telemetry = telemetryByBinding.get(env.DB);
+    if (!d1Telemetry) {
+      d1Telemetry = new D1TelemetryRecorder();
+      telemetryByBinding.set(env.DB, d1Telemetry);
+    }
     return new SqlStore(env.DB as unknown as SqlDatabase, "d1", {
+      d1Telemetry,
       mcpOpsMaxPerTenant: env.MCP_OPS_MAX_PER_TENANT,
       auditRetentionDays: env.AUDIT_RETENTION_DAYS,
       auditMaxPerTenant: env.AUDIT_MAX_PER_TENANT,

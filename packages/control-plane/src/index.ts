@@ -20,7 +20,6 @@ import {
   MissingD1Error,
   type ControlPlaneStore,
   type DeviceRecord,
-  type SchemaReadiness,
 } from "./store.ts";
 import {
   canonicalMcpResource,
@@ -41,11 +40,13 @@ import {
   MCP_TOOLS,
 } from "./mcp.ts";
 import { serveAsset } from "./auth-assets.ts";
-import { unavailablePage } from "./auth-ui.ts";
+import { presentBrowserError, unavailablePage, wantsBrowserHtml } from "./auth-ui.ts";
 import { DeviceRoom } from "./device-room.ts";
 import { isRetryableStorageError } from "./d1-errors.ts";
 import { checkBudget, peekBudget } from "./quota-guard.ts";
 import { approvalCommitmentForIds, handleChatGptConnector, ownerLoginRedirect, ownerPresenceRedirect, parseApprovalSelection } from "./owner-auth.ts";
+import { operationStoreUnavailable } from "./operation-store.ts";
+import { migrationsStatus, readinessLockdown, schemaReadinessFor } from "./health-status.ts";
 import { isOwnerPath, routeOwner } from "./owner-routes.ts";
 import {
   clearApprovalPresence,
@@ -139,19 +140,6 @@ export type { ControlPlaneStore };
 /** Optional injected store for unit tests (avoids global mutable singleton). */
 let testStore: ControlPlaneStore | null = null;
 
-/**
- * A readiness scan probes every required table, column, and index. Keep its
- * result briefly per D1 binding/store so operator checks cannot turn it into a
- * public D1 query multiplier. This caches no request data or secrets.
- */
-const READINESS_CACHE_TTL_MS = 5_000;
-type ReadinessCacheEntry = {
-  checkedAt: number;
-  value?: SchemaReadiness;
-  pending?: Promise<SchemaReadiness>;
-};
-const readinessCache = new WeakMap<object, ReadinessCacheEntry>();
-
 export function __setTestStore(store: ControlPlaneStore | null): void {
   testStore = store;
 }
@@ -159,36 +147,6 @@ export function __setTestStore(store: ControlPlaneStore | null): void {
 function storeFor(env: Env): ControlPlaneStore {
   if (testStore) return testStore;
   return createStore(env);
-}
-
-function readinessCacheKey(env: Env, store: ControlPlaneStore): object {
-  // D1 bindings are isolate-scoped objects. In tests without D1, the injected
-  // store is the stable identity. Neither key contains request-scoped state.
-  return env.DB || store;
-}
-
-async function schemaReadinessFor(env: Env, store: ControlPlaneStore): Promise<SchemaReadiness> {
-  const key = readinessCacheKey(env, store);
-  const now = Date.now();
-  let entry = readinessCache.get(key);
-  if (entry?.value && now - entry.checkedAt < READINESS_CACHE_TTL_MS) {
-    return entry.value;
-  }
-  if (entry?.pending) return entry.pending;
-
-  entry ??= { checkedAt: 0 };
-  const pending = store.schemaReadiness()
-    .then((value) => {
-      entry!.value = value;
-      entry!.checkedAt = Date.now();
-      return value;
-    })
-    .finally(() => {
-      entry!.pending = undefined;
-    });
-  entry.pending = pending;
-  readinessCache.set(key, entry);
-  return pending;
 }
 
 function healthBase(env: Env) {
@@ -570,7 +528,8 @@ async function handleFetch(
     }
 
     if (request.method === "GET" && url.pathname === "/health/ready") {
-      const base = healthBase(env);
+      const lockdown = await readinessLockdown(env);
+      const base = { ...healthBase(env), ...lockdown };
       const { sessionSecretBound, browserAuthBound } = readinessBindings(env);
       try {
         const store = storeFor(env);
@@ -582,7 +541,8 @@ async function handleFetch(
         const authWriteReady = budget.mode !== "auth_only";
         // Browser OAuth must be usable before the instance is declared ready.
         const ready =
-          readiness.schema_ready && Boolean(env.DEVICE_ROOM) && sessionSecretBound && browserAuthBound && authWriteReady;
+          readiness.schema_ready && Boolean(env.DEVICE_ROOM) && sessionSecretBound && browserAuthBound &&
+          authWriteReady && lockdown.lockdown_active === false;
         return json({
           ...base,
           status: ready ? "ok" : "not_ready",
@@ -931,16 +891,7 @@ async function handleFetch(
     }
 
     if (url.pathname === "/v1/migrations/status" && request.method === "GET") {
-      // Do not synthesize applied migrations — only report rows actually present.
-      const applied = await store.appliedMigrations();
-      const readiness = await schemaReadinessFor(env, store);
-      return json({
-        applied,
-        d1_bound: Boolean(env.DB),
-        store_kind: store.kind,
-        schema_ready: readiness.schema_ready,
-        schema_checks: readiness.checks,
-      });
+      return json(await migrationsStatus(env, store));
     }
 
     if (url.pathname === "/v1/audit" && request.method === "GET") {
@@ -973,8 +924,9 @@ function storageUnavailableResponse(request: Request): Response {
   // retryAfterSecondsForReset). Unifying here would either invent a reset_at
   // this shape has no field for or couple generic HTML to D1 budget internals.
   const pathname = new URL(request.url).pathname;
-  const browserFlow = request.headers.get("accept")?.includes("text/html") ||
-    pathname === "/login" || pathname === "/oauth/authorize" || pathname === "/oauth/device";
+  const negotiated = pathname === "/approve" || pathname === "/login" || pathname.startsWith("/auth/");
+  const browserFlow = pathname === "/oauth/authorize" || pathname === "/oauth/device" ||
+    (!negotiated && wantsBrowserHtml(request));
   if (browserFlow) return unavailablePage(request);
   return json(
     {
@@ -992,8 +944,12 @@ export default {
     try {
       response = await handleFetch(request, env, ctx);
     } catch (error) {
-      if (!isD1UnavailableError(error)) throw error;
+      if (!isD1UnavailableError(error) && !operationStoreUnavailable(error)) throw error;
       response = storageUnavailableResponse(request);
+    }
+    const path = new URL(request.url).pathname;
+    if (path === "/approve" || path === "/login" || path.startsWith("/auth/") || path === "/settings/passkeys") {
+      response = presentBrowserError(request, response);
     }
     const origin = configuredCorsOrigin(request, env);
     return origin && response.status !== 101 ? withCors(response, origin) : response;
