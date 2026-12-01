@@ -311,14 +311,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Minisign for Unix installer integration
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           url="https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz"
           archive="$RUNNER_TEMP/minisign-0.11-linux.tar.gz"
           extract="$RUNNER_TEMP/minisign-0.11-linux"
           tools="$RUNNER_TEMP/ownmesh-tools"
-          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
-            --retry 3 --max-redirs 5 --output "$archive" "$url"
+          if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+            --retry 5 --retry-delay 2 --retry-all-errors --max-redirs 5 --output "$archive" "$url"; then
+            gh release download 0.11 --repo jedisct1/minisign \
+              --pattern minisign-0.11-linux.tar.gz --output "$archive" --clobber
+          fi
           echo "f0a0954413df8531befed169e447a66da6868d79052ed7e892e50a4291af7ae0  $archive" |
             sha256sum --check --strict
           mkdir -p "$extract" "$tools"

@@ -542,6 +542,8 @@ jobs:
           fi
           echo "available=true" >> "${GITHUB_OUTPUT}"
       - name: Install minisign
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # apt-get minisign can stall indefinitely on ubuntu-latest (v1.2.15).
@@ -550,8 +552,11 @@ jobs:
           expect="f0a0954413df8531befed169e447a66da6868d79052ed7e892e50a4291af7ae0"
           archive="$(mktemp)"
           trap 'rm -f "${archive}"' EXIT
-          curl -fsSL --retry 3 --retry-delay 2 -o "${archive}" "${url}"
-          echo "${expect}  ${archive}" | sha256sum -c -
+          if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 --retry-all-errors --max-redirs 5 -o "${archive}" "${url}"; then
+            gh release download 0.11 --repo jedisct1/minisign \
+              --pattern minisign-0.11-linux.tar.gz --output "${archive}" --clobber
+          fi
+          echo "${expect}  ${archive}" | sha256sum --check --strict
           workdir="$(mktemp -d)"
           trap 'rm -f "${archive}"; rm -rf "${workdir}"' EXIT
           tar -xzf "${archive}" -C "${workdir}"
