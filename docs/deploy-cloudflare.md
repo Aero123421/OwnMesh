@@ -7,7 +7,7 @@ Standard deploy creates **only**:
 | Resource | Binding | Purpose |
 |---|---|---|
 | Worker | — | OAuth, MCP `/mcp`, device APIs |
-| D1 | `DB` | tenants, principals, OAuth clients/tokens, devices, grants, audit metadata |
+| D1 | `DB` | tenants, principals, OAuth clients/tokens, devices, grants, audit metadata, and bounded MCP operation envelopes/results (up to 256 KB, 7-day retention + 30-day tombstone; R2 relay and vendor telemetry stay off by default) |
 | Durable Object | `DEVICE_ROOM` | per-device WebSocket room (hibernation) |
 | Durable Object | `TRANSFER_ROOM` | transient encrypted transfer coordination |
 | Durable Object | `OPERATION_ROOM` | tenant operation log when enabled |

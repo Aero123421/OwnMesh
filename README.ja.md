@@ -44,7 +44,7 @@ flowchart LR
 | **コンパクトな MCP v2 カタログ（`/mcp`）** | 11 個の標準ツール（`ownmesh_inspect` / `ownmesh_fs_read` / `ownmesh_fs_write` / `ownmesh_fs_delete` / `ownmesh_git_read` / `ownmesh_exec` / `ownmesh_session_control` / `ownmesh_copy` / `ownmesh_artifact` / `ownmesh_ops_read` / `ownmesh_query`）と任意導入の `ownmesh_admin`。Streamable HTTP、OAuth 2.1、PKCE `S256`、RFC 8707 `resource` 拘束、動的クライアント登録に対応。 |
 | **ポリシーと Passkey 実在確認** | ワークスペース単位の `allow` / `ask` / `deny` ルール、厳密なアクション拘束と冪等性。承認・ポリシー変更・ロック解除・隔離などの機微な操作は、その操作専用の fresh passkey step-up を要求。 |
 | **プロンプトインジェクション対策** | 非信頼出力のスポットライト化、OAuth グラント単位の taint 追跡、デバイス間・クライアント間エクスポートのゲート制御。 |
-| **ホスト OS サンドボックスと監査** | `ownmesh sandbox doctor` によるライブ診断（Linux Landlock + seccomp、macOS Seatbelt、Windows 段階的制限 — 推測せず実際のティアと未対応点を報告）と、`ownmesh audit verify` でオフライン検証できるハッシュ連鎖付きローテーション監査ログ（`audit.jsonl`）。 |
+| **ホスト OS サンドボックスと監査** | `developer` プリセットでは **Linux**（Landlock + seccomp）で実実行サンドボックスを強制し、`ownmesh sandbox doctor` が実際のティアと未対応点を報告（macOS Seatbelt プロファイル生成と Windows 段階的制限定義は現時点で診断のみ・実行時未強制）。加えて `ownmesh audit verify` でオフライン検証できるハッシュ連鎖付きローテーション監査ログ（`audit.jsonl`）を提供。 |
 | **緊急隔離（キルスイッチ）** | Durable Object によるグローバルロックダウン（オフライン Ed25519 break-glass 付き）、署名付き確認応答を伴うリモート `revoke` / `wipe`、および[インシデント対応ランブック](./docs/runbooks/incident-response.md)。 |
 | **マルチデバイス運用 UX** | CLI と内蔵 TUI（`ownmesh`）、4 言語対応の Web 認証 UI・TUI（`en-US` / `ja-JP` / `zh-Hans` / `ru-RU`）、任意有効化のデスクトップ承認通知（`ownmesh notify`、Linux / macOS 対応・Windows は未対応と報告）。 |
 | **表示と事実の一致** | UI は検証済みの事実だけを表示。出荷される CLI サーフェスは機械検査され、[`release/SUPPORTED_SURFACES.json`](./release/SUPPORTED_SURFACES.json) に正本があります。 |
@@ -100,7 +100,7 @@ pnpm install --frozen-lockfile
 pnpm run deploy:guided
 ```
 
-guided deploy は D1 の作成/再利用、マイグレーション適用、Worker デプロイ、シークレット設定を行い、オーナーログイン URL、MCP URL（`https://<your-worker>/mcp`）、次に実行する `ownmesh setup` コマンドを表示します。
+guided deploy は D1 の作成/再利用、マイグレーション適用、Worker デプロイ、シークレット設定を行い、オーナーログイン URL、MCP URL（`https://<your-worker>/mcp`）、次に実行する `ownmesh setup` コマンドを表示します。データ配置に関する注記: ベンダーテレメトリと R2 クラウドファイル中継は標準で **OFF** であり、ローカル IPC や `ownmesh logs query` の本文はデバイス外へ送信されません。一方、リモート MCP 経由の通常ファイル読み取りおよびコマンド出力（最大 256 KB）はリプレイ・べき等性のために**運用者自身の** Cloudflare D1 / Durable Object オペレーションストアを通過・保持されます（7 日間の有界保持＋30 日 tombstone）。
 
 クライアント別の接続手順は [`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md)、[`docs/chatgpt-connection.md`](./docs/chatgpt-connection.md)、[`docs/mcp-clients.md`](./docs/mcp-clients.md) を参照してください。
 

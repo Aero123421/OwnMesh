@@ -320,7 +320,11 @@ def main() -> int:
     # tests run via the canonical runner when rust-linux is skipped, and
     # security-required aggregates rust-linux when Rust changes.
     require_text(sec_fast_job, "scripts/ci/run.py security-boundary", "security boundary via canonical runner")
-    require_text(secreq_job, "needs: [plan, security-fast, rust-linux]", "security-required aggregates rust-linux")
+    require_text(
+        secreq_job,
+        "needs: [plan, security-fast, rust-linux, dependency-audit]",
+        "security-required aggregates rust-linux and dependency-audit",
+    )
     require("cargo test --locked -p ownmesh-diagnostics" not in sec_fast_job,
             "security boundary must run via run.py, not direct cargo")
     require_text(suites, "cargo test --locked -p ownmesh-diagnostics", "security boundary in suites.toml")

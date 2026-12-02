@@ -12,6 +12,20 @@ from pathlib import Path
 DIGEST_LENGTHS = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
 RUNNER_PATH = re.compile(r"/(?:home/runner|Users|tmp|github/workspace)/|(?<![\w])[a-z]:[\\/]",
                          flags=re.IGNORECASE)
+VALID_COMPONENT_TYPES = frozenset({
+    "application",
+    "framework",
+    "library",
+    "container",
+    "platform",
+    "operating-system",
+    "device",
+    "device-driver",
+    "firmware",
+    "file",
+    "machine-learning-model",
+    "data",
+})
 
 
 def require(condition: bool, message: str) -> None:
@@ -45,10 +59,20 @@ def verify_paths_and_hashes(value: object) -> None:
             verify_paths_and_hashes(item)
 
 
-def verify_component(item: object) -> bool:
+def verify_component(item: object, known_refs: set[str] | None = None) -> bool:
     require(isinstance(item, dict), "expected a component object")
     for field in ("name", "type", "version"):
         require(nonempty(item.get(field)), f"missing {field} for component {item.get('name')!r}")
+    require(
+        item["type"] in VALID_COMPONENT_TYPES,
+        f"invalid component type {item['type']!r} for component {item.get('name')!r}",
+    )
+    if "bom-ref" in item:
+        ref = item["bom-ref"]
+        require(nonempty(ref), f"empty bom-ref for component {item.get('name')!r}")
+        if known_refs is not None:
+            require(ref not in known_refs, f"duplicate bom-ref {ref!r}")
+            known_refs.add(ref)
     if "licenses" not in item:
         return False
     licenses = item["licenses"]
@@ -63,15 +87,33 @@ def verify_component(item: object) -> bool:
     return True
 
 
-def component_license_status(components: list) -> list[bool]:
+def component_license_status(components: list, known_refs: set[str]) -> list[bool]:
     statuses = []
     for item in components:
-        statuses.append(verify_component(item))
+        statuses.append(verify_component(item, known_refs))
         if "components" in item:
             children = item["components"]
             require(isinstance(children, list), "expected a nested component list")
-            statuses.extend(component_license_status(children))
+            statuses.extend(component_license_status(children, known_refs))
     return statuses
+
+
+def verify_dependencies(dependencies: object, known_refs: set[str]) -> None:
+    require(isinstance(dependencies, list), "expected a dependencies list")
+    seen_refs: set[str] = set()
+    for entry in dependencies:
+        require(isinstance(entry, dict), "expected a dependency entry object")
+        ref = entry.get("ref")
+        require(nonempty(ref), "missing dependency ref")
+        require(ref in known_refs, f"dangling dependency ref {ref!r}")
+        require(ref not in seen_refs, f"duplicate dependency ref {ref!r}")
+        seen_refs.add(ref)
+        if "dependsOn" in entry:
+            depends_on = entry["dependsOn"]
+            require(isinstance(depends_on, list), f"dependsOn must be a list for {ref!r}")
+            for dep in depends_on:
+                require(nonempty(dep), f"invalid dependsOn entry for {ref!r}")
+                require(dep in known_refs, f"dangling dependsOn ref {dep!r} from {ref!r}")
 
 
 def validate(document: object) -> tuple[int, int]:
@@ -82,10 +124,18 @@ def validate(document: object) -> tuple[int, int]:
     verify_paths_and_hashes(document)
     metadata = document.get("metadata")
     require(isinstance(metadata, dict), "missing SBOM metadata")
-    verify_component(metadata.get("component"))
+    known_refs: set[str] = set()
+    root_component = metadata.get("component")
+    verify_component(root_component, known_refs)
+    if isinstance(root_component, dict) and "components" in root_component:
+        root_children = root_component["components"]
+        require(isinstance(root_children, list), "expected a nested metadata component list")
+        component_license_status(root_children, known_refs)
     components = document.get("components")
     require(isinstance(components, list) and bool(components), "empty SBOM component list")
-    statuses = component_license_status(components)
+    statuses = component_license_status(components, known_refs)
+    if "dependencies" in document:
+        verify_dependencies(document["dependencies"], known_refs)
     licensed, total = sum(statuses), len(statuses)
     require(5 * licensed > 4 * total, f"license coverage must exceed 80% ({licensed}/{total})")
     return licensed, total

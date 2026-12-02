@@ -60,6 +60,8 @@ ROOT_FULL_FILES = {
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "package.json",
+    "packages/control-plane/package.json",
+    "packages/ownmesh-schema/package.json",
 }
 
 # Workflow / planner changes force maximum scope.
@@ -169,6 +171,7 @@ RELEASE_PREFIXES = (
     "scripts/render_distribution.py",
     "scripts/generate_release_evidence.py",
     "scripts/generate_sbom.py",
+    "scripts/generate_third_party_notices.py",
     "scripts/verify_sbom.py",
     "integrations/",
     "installers/",

@@ -72,9 +72,12 @@ interactive session or PTY, still run unconfined or require
 the deny exists; extending confinement beyond the vetted list is the open work.
 
 **OS process confinement.** Binding `cwd` does not confine a spawned process,
-and a PTY's stdin is arbitrary execution. v2.0.0 ships Linux Landlock +
-seccomp, macOS Seatbelt, and tiered Windows restrictions for the vetted
-`developer` path; `ownmesh sandbox doctor` reports the tier and gaps per host.
+and a PTY's stdin is arbitrary execution. v2.0.x enforces live OS sandboxing on
+Linux via Landlock + seccomp for the vetted `developer` path, while macOS
+(Seatbelt profile generator only; `EnforcementTier::Unavailable`) and Windows
+(tier definitions only; `host_active_tier() == None`) currently provide
+diagnostic probing without runtime spawn enforcement; `ownmesh sandbox doctor`
+reports the live tier and gaps per host.
 Applying that confinement to sessions and arbitrary approved commands is
 per-platform work, and the weakest platform sets the guarantee.
 

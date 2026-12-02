@@ -88,10 +88,10 @@ Exact menu labels move as OpenAI iterates; the flow is:
 
    | Scope | Tools (examples) |
    |---|---|
-   | `ownmesh.read` / `ownmesh.device` | `ownmesh_list_devices`, `ownmesh_fs_list` / `ownmesh_list_files`, `ownmesh_fs_read` / `ownmesh_read_file`, `ownmesh_get_operation` |
-   | `ownmesh.write` | `ownmesh_fs_write` / `ownmesh_write_file` |
-   | `ownmesh.exec` | `ownmesh_command_run` / `ownmesh_run_command`, `ownmesh_command_shell` / `ownmesh_run_shell`, `ownmesh_cancel_operation` |
-   | `ownmesh.session` | `ownmesh_session_open` / `attach` / `write` / `resize` / `replay` — live PTY owned by `ownmeshd` under `full_user_access`/`full_access` only (denied in `workspace_only`/`recommended` until OS confinement); controller `input_seq`/`resize_seq` exact-once (RetryPending is at-most-once / uncertain, never re-delivers); E5 partial: reconnect matrix still open; always pass `workspace_id` |
+   | `ownmesh.read` / `ownmesh.device` | `ownmesh_inspect`, `ownmesh_fs_read` (`mode: "read"\|"list"\|"stat"`), `ownmesh_git_read`, `ownmesh_ops_read` (`mode: "get"\|"list"`), `ownmesh_query` |
+   | `ownmesh.write` | `ownmesh_fs_write` (`mode: "write"\|"patch"`), `ownmesh_fs_delete` |
+   | `ownmesh.exec` | `ownmesh_exec` (`action: "run"\|"shell"\|"cancel"`) |
+   | `ownmesh.session` | `ownmesh_session_control` (`action: "open"\|"attach"\|"write"\|"resize"\|"replay"\|...`) — live PTY owned by `ownmeshd` under `full_user_access`/`full_access` only (denied in `workspace_only`/`recommended` until OS confinement); controller `input_seq`/`resize_seq` exact-once (RetryPending is at-most-once / uncertain, never re-delivers); E5 partial: reconnect matrix still open; always pass `workspace_id` |
    | `offline_access` | refresh tokens for long-lived ChatGPT connector |
 
 7. Click **Create** and complete OAuth in the browser: owner passkey sign-in → explicit scope consent → automatic return to ChatGPT.
@@ -103,11 +103,11 @@ Exact menu labels move as OpenAI iterates; the flow is:
 | Goal | Example prompt |
 |---|---|
 | Discovery | “List my OwnMesh devices” |
-| Workspace CRUD (E4) | `ownmesh_workspace_list|show|add|update|remove` — device-local registry via MCP; `ws_default` protected |
+| Workspace CRUD (E4) | `ownmesh_inspect` (`mode: "workspaces"\|"workspace"`) and `ownmesh_admin` (`action: "workspace_add"\|"workspace_update"\|"workspace_remove"`) — device-local registry via MCP; `ws_default` protected |
 | Read | “On device `dev_…`, list files under the workspace root” |
 | Write | “Write `hello.txt` with content `hi` on that device” |
 | Structured command | “Run `git status` via OwnMesh structured command (not shell)” |
-| Long op | “Start a long command with async and poll operation status” |
+| Long op | “Start a long command with `detach: true` and poll operation status with `ownmesh_ops_read`” |
 | Session (E5 partial) | “Open a session on device `dev_…` in workspace `ws_default` and replay output” (requires full_user/full_access preset; live PTY; controller reconnect matrix still open) |
 
 ---
@@ -151,7 +151,7 @@ MCP expiry elapsed cannot be approved by a freshly minted transaction. The Agent
 rejects unsigned or tampered decision frames (`OWNMESH_E_ACTION_BINDING_MISMATCH`)
 and expired deferred approvals fail closed on-device.
 
-Then poll `ownmesh_get_operation` with the same `operation_id`.
+Then poll `ownmesh_ops_read` (`mode: "get"`) with the same `operation_id`.
 
 ChatGPT’s confirmation card **must not** be treated as OwnMesh local approval or
 as a cryptographic attestation OwnMesh can verify.
@@ -212,7 +212,7 @@ Every tool result carries a stable envelope (also in `structuredContent`):
   hashes, claim state, and dispatch outbox data) are never returned. Pass
   `include_diagnostics: true` to operation polling only when the bounded,
   redacted timing/tool metadata is needed.
-- Long commands should pass `async: true` and poll `ownmesh_get_operation`.
+- Long commands should pass `detach: true` to `ownmesh_exec` and poll `ownmesh_ops_read` (`mode: "get"`, optionally with `wait_ms`).
 - `phase` is server-derived (`queued`, `delivered`, `executing`,
   `waiting_approval`, or a terminal phase); `status` remains backward compatible.
 - `policy_authority` is always `ownmesh_device` — model text never becomes authorization.
@@ -240,7 +240,7 @@ Every tool result carries a stable envelope (also in `structuredContent`):
 | CLI vs Worker version skew | `ownmesh doctor --check-network` warns when `/health` version does not match the CLI |
 | `insufficient_scope` | Re-consent with required scopes (tool calls return HTTP 403 + `WWW-Authenticate: Bearer error="insufficient_scope"` with step-up `scope`) |
 | `device_offline` | `ownmeshd run`, enrollment, `/agent/connect` WebSocket. On Linux, also check lingering: without it (`loginctl show-user $USER -p Linger` → `Linger=no`) the agent stops at GUI logout and the device goes offline until you log in again (`ownmesh doctor` warns). A hung reconnect on a dual-stack host with a blackholed IPv6 route is another known cause; the bounded connect timeout (v1.2.21+) retries with an IPv4 fallback instead of hanging forever |
-| Stuck `approval_required` | TUI/CLI/browser approve; then `ownmesh_get_operation` |
+| Stuck `approval_required` | TUI/CLI/browser approve; then `ownmesh_ops_read` (`mode: "get"`) |
 | Write works in ChatGPT UI but file missing | ChatGPT confirm ≠ OwnMesh approve |
 | Unexpected allow | Verify preset is not `full_access` by mistake |
 | Some tools are missing from ChatGPT | Stale connector catalog. Compare generations, see **Tool catalog looks stale** below |
@@ -295,13 +295,13 @@ Rules for long-running work:
 
 1. Always keep the `operation_id` (and `idempotency_key` when you supplied
    one) outside the chat. After any recovery, poll it with
-   `ownmesh_get_operation` first.
+   `ownmesh_ops_read` (`mode: "get"`) first.
 2. Retrying the identical call with the same idempotency key converges to
    the one durable operation — it never executes a second side effect.
 3. A receipt stays reachable under a fresh credential for the same
    tenant/principal: reconnect, then poll. No connector reinstall needed.
-4. If the id is lost, use `ownmesh_list_operations` with the remembered
-   `device_id`/`tool`/`idempotency_key` and a narrow `since` range to
+4. If the id is lost, use `ownmesh_ops_read` (`mode: "list"`) with the remembered
+   `device_id`/`tool` and a narrow `since` range to
    rediscover newest-first within your tenant/principal boundary — never a
    foreign row. Do not guess: re-issue with a NEW idempotency key only when
    the action is provably unstarted, otherwise reconcile manually before

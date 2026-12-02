@@ -698,7 +698,7 @@
     $MaxArchiveEntries = 64
     $MaxEntryUncompressedBytes = [uint64](256 * 1024 * 1024)
     $MaxTotalUncompressedBytes = [uint64](512 * 1024 * 1024)
-    $AllowedDocFiles = @("LICENSE", "NOTICE", "README.md", "RELEASE_NOTES.md", "CHANGELOG.md")
+    $AllowedDocFiles = @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "README.md", "RELEASE_NOTES.md", "CHANGELOG.md")
 
     function Get-SafeZipMemberBase {
         param([Parameter(Mandatory)][string]$Name)

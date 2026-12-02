@@ -116,8 +116,30 @@ class ClientCompatibilityMatrix(unittest.TestCase):
                 re.search(pattern, text),
                 f"matrix must not contain credentials or device ids: {pattern}",
             )
-        self.assertIn("ownmesh_list_operations", text)
+        self.assertIn("ownmesh_ops_read", text)
         self.assertIn("catalog_revision", text)
+
+    def test_active_guides_do_not_reference_removed_v1_tool_names(self) -> None:
+        stale_v1_tools = (
+            "ownmesh_command_run",
+            "ownmesh_run_command",
+            "ownmesh_get_operation",
+            "ownmesh_list_operations",
+        )
+        active_guides = (
+            ROOT / "docs" / "onboarding.md",
+            ROOT / "docs" / "chatgpt-connection.md",
+            ROOT / "docs" / "client-compatibility.md",
+            ROOT / "integrations" / "perplexity-ownmesh" / "examples" / "connector-recipe.md",
+        )
+        for guide in active_guides:
+            content = guide.read_text(encoding="utf-8")
+            for stale in stale_v1_tools:
+                self.assertNotIn(
+                    stale,
+                    content,
+                    f"active guide {guide.relative_to(ROOT)} references removed v1 tool {stale}",
+                )
 
 
 if __name__ == "__main__":

@@ -597,9 +597,46 @@ jobs:
           NEEDS_JSON: ${{ toJson(needs) }}
           PLAN_OUTPUTS_JSON: ${{ toJson(needs.plan.outputs) }}
 
+  dependency-audit:
+    name: Dependency audits (cargo-audit, cargo-deny, pnpm audit)
+    needs: [plan]
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust 1.92 toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.92.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        with:
+          tool: cargo-audit@0.22.2
+      - name: cargo audit (blocking)
+        run: cargo audit --deny unsound --deny yanked
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        with:
+          tool: cargo-deny@0.22.2
+      - name: Check Rust dependency licenses, bans, and sources
+        run: cargo deny --locked check licenses bans sources
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - name: Enable corepack (pnpm 9.15.0)
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.0 --activate
+      - name: pnpm install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+      - name: pnpm audit (high and critical are blocking)
+        run: pnpm audit --audit-level=high
+
   security-required:
     name: CI / security-required
-    needs: [plan, security-fast, rust-linux]
+    needs: [plan, security-fast, rust-linux, dependency-audit]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -612,4 +649,7 @@ jobs:
           if [ "${{ needs.plan.outputs.rust }}" = "true" ] || [ "${{ needs.plan.outputs.full }}" = "true" ]; then
             test "${{ needs.rust-linux.result }}" = "success"
           fi
-          echo "security-required: security-fast and affected Rust boundary crates succeeded"
+          if [ "${{ needs.plan.outputs.full }}" = "true" ]; then
+            test "${{ needs.dependency-audit.result }}" = "success"
+          fi
+          echo "security-required: security-fast, dependency audits (when planned), and affected Rust boundary crates succeeded"

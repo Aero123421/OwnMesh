@@ -118,6 +118,40 @@ class ValidatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "license coverage must exceed 80%"):
             validate(self.document)
 
+    def test_invalid_component_type_enum_fails(self):
+        self.document["components"][0]["type"] = "libary"
+        with self.assertRaisesRegex(ValueError, "invalid component type"):
+            validate(self.document)
+
+    def test_non_list_depends_on_fails(self):
+        root_ref = self.document["metadata"]["component"]["bom-ref"]
+        dep_ref = self.document["components"][0]["bom-ref"]
+        self.document["dependencies"] = [{"ref": root_ref, "dependsOn": dep_ref}]
+        with self.assertRaisesRegex(ValueError, "dependsOn must be a list"):
+            validate(self.document)
+
+    def test_dangling_dependency_ref_fails(self):
+        root_ref = self.document["metadata"]["component"]["bom-ref"]
+        self.document["dependencies"] = [{"ref": root_ref, "dependsOn": ["pkg:cargo/missing@9.9.9"]}]
+        with self.assertRaisesRegex(ValueError, "dangling dependsOn ref"):
+            validate(self.document)
+        self.document["dependencies"] = [{"ref": "pkg:cargo/ghost@0.0.1", "dependsOn": []}]
+        with self.assertRaisesRegex(ValueError, "dangling dependency ref"):
+            validate(self.document)
+
+    def test_nested_metadata_component_child_missing_version_fails(self):
+        self.document["metadata"]["component"]["components"] = [
+            {"type": "library", "name": "nested-child", "version": "", "bom-ref": "nested-1"},
+        ]
+        with self.assertRaisesRegex(ValueError, "missing version"):
+            validate(self.document)
+
+    def test_duplicate_bom_ref_fails(self):
+        dup = dict(self.document["components"][0])
+        self.document["components"].append(dup)
+        with self.assertRaisesRegex(ValueError, "duplicate bom-ref"):
+            validate(self.document)
+
     def test_digest_lengths_and_hex_are_checked(self):
         for algorithm, content in (("SHA-256", "a" * 64), ("SHA-384", "a" * 96),
                                    ("SHA-512", "a" * 128)):

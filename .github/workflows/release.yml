@@ -149,13 +149,15 @@ jobs:
           done
           cp LICENSE NOTICE README.md "${staging}/"
           cp "docs/RELEASE_NOTES_${GITHUB_REF_NAME}.md" "${staging}/RELEASE_NOTES.md"
+          python3 scripts/generate_third_party_notices.py --output "${staging}/THIRD_PARTY_NOTICES.txt"
           test -s "${staging}/LICENSE"
           test -s "${staging}/NOTICE"
+          test -s "${staging}/THIRD_PARTY_NOTICES.txt"
           test -s "${staging}/README.md"
           test -s "${staging}/RELEASE_NOTES.md"
           tar -C "${staging}" -czf "dist/${ASSET}" \
             ownmesh ownmesh-tui ownmeshd ownmesh-session-host ownmesh-broker \
-            LICENSE NOTICE README.md RELEASE_NOTES.md
+            LICENSE NOTICE THIRD_PARTY_NOTICES.txt README.md RELEASE_NOTES.md
           test -s "dist/${ASSET}"
           (
             cd dist
@@ -249,13 +251,15 @@ jobs:
           done
           cp LICENSE NOTICE README.md "${staging}/"
           cp "docs/RELEASE_NOTES_${GITHUB_REF_NAME}.md" "${staging}/RELEASE_NOTES.md"
+          python3 scripts/generate_third_party_notices.py --output "${staging}/THIRD_PARTY_NOTICES.txt"
           test -s "${staging}/LICENSE"
           test -s "${staging}/NOTICE"
+          test -s "${staging}/THIRD_PARTY_NOTICES.txt"
           test -s "${staging}/README.md"
           test -s "${staging}/RELEASE_NOTES.md"
           tar -C "${staging}" -czf "dist/${ASSET}" \
             ownmesh ownmesh-tui ownmeshd ownmesh-session-host ownmesh-broker \
-            LICENSE NOTICE README.md RELEASE_NOTES.md
+            LICENSE NOTICE THIRD_PARTY_NOTICES.txt README.md RELEASE_NOTES.md
           test -s "dist/${ASSET}"
           (
             cd dist
@@ -287,6 +291,11 @@ jobs:
           }
           Copy-Item LICENSE, NOTICE, README.md $staging
           Copy-Item "docs/RELEASE_NOTES_$env:GITHUB_REF_NAME.md" (Join-Path $staging "RELEASE_NOTES.md")
+          python scripts/generate_third_party_notices.py --output (Join-Path $staging "THIRD_PARTY_NOTICES.txt")
+          if ($LASTEXITCODE -ne 0) { throw "third-party notices generation failed" }
+          if (-not (Test-Path -LiteralPath (Join-Path $staging "THIRD_PARTY_NOTICES.txt")) -or (Get-Item (Join-Path $staging "THIRD_PARTY_NOTICES.txt")).Length -le 0) {
+            throw "missing THIRD_PARTY_NOTICES.txt"
+          }
           Compress-Archive -Path (Join-Path $staging "*") -DestinationPath "dist/$env:ASSET" -Force
           $h = (Get-FileHash "dist/$env:ASSET" -Algorithm SHA256).Hash.ToLower()
           # LF, not CRLF: Out-File's default trailing CRLF breaks sha256sum -c under Git Bash.
@@ -336,14 +345,61 @@ jobs:
           "$RUNNER_TEMP/sbom-venv/bin/python" scripts/generate_sbom.py --output-dir sbom
       - name: Validate CycloneDX SBOMs
         run: python3 scripts/verify_sbom.py sbom/sbom-rust.cdx.json sbom/sbom-control-plane.cdx.json
+      - name: Generate third-party notices
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_third_party_notices.py --output sbom/THIRD_PARTY_NOTICES.txt
+          test -s sbom/THIRD_PARTY_NOTICES.txt
       - name: Upload release SBOMs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           # Must match publish's `pattern: release-*` download (#326).
           name: release-sbom
-          path: sbom/*.cdx.json
+          path: |
+            sbom/*.cdx.json
+            sbom/THIRD_PARTY_NOTICES.txt
           if-no-files-found: error
           retention-days: 90
+
+  dependency-audit-release:
+    name: Release dependency audits (exact tag SHA)
+    needs: [release-eligibility]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.92 toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.92.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: release-dep-audit
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        with:
+          tool: cargo-audit@0.22.2
+      - name: cargo audit (blocking)
+        run: cargo audit --deny unsound --deny yanked
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        with:
+          tool: cargo-deny@0.22.2
+      - name: Check Rust dependency licenses, bans, and sources
+        run: cargo deny --locked check licenses bans sources
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - name: Enable corepack (pnpm 9.15.0)
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.0 --activate
+      - name: pnpm install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+      - name: pnpm audit (high and critical are blocking)
+        run: pnpm audit --audit-level=high
 
   release-candidate-e2e:
     name: Exact packaged Linux artifact against local workerd
@@ -452,7 +508,7 @@ jobs:
 
   publish:
     name: Publish gated release
-    needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]
+    needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, dependency-audit-release, release-candidate-e2e, release-policy-final, distribution-metadata]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -499,6 +555,7 @@ jobs:
           test -s dist/ownmesh.rb
           test -s dist/sbom-rust.cdx.json
           test -s dist/sbom-control-plane.cdx.json
+          test -s dist/THIRD_PARTY_NOTICES.txt
           # Validate archive membership for each portable asset.
           python3 - <<'PY'
           import tarfile, zipfile
@@ -506,11 +563,11 @@ jobs:
           required = {
               "ownmesh-windows-x64.zip": [f"{b}.exe" for b in
                   ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker"]]
-                  + ["LICENSE","NOTICE","README.md","RELEASE_NOTES.md"],
-              "ownmesh-macos-arm64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","README.md","RELEASE_NOTES.md"],
-              "ownmesh-macos-x64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","README.md","RELEASE_NOTES.md"],
-              "ownmesh-linux-x64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","README.md","RELEASE_NOTES.md"],
-              "ownmesh-linux-arm64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","README.md","RELEASE_NOTES.md"],
+                  + ["LICENSE","NOTICE","THIRD_PARTY_NOTICES.txt","README.md","RELEASE_NOTES.md"],
+              "ownmesh-macos-arm64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","THIRD_PARTY_NOTICES.txt","README.md","RELEASE_NOTES.md"],
+              "ownmesh-macos-x64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","THIRD_PARTY_NOTICES.txt","README.md","RELEASE_NOTES.md"],
+              "ownmesh-linux-x64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","THIRD_PARTY_NOTICES.txt","README.md","RELEASE_NOTES.md"],
+              "ownmesh-linux-arm64.tar.gz": ["ownmesh","ownmesh-tui","ownmeshd","ownmesh-session-host","ownmesh-broker","LICENSE","NOTICE","THIRD_PARTY_NOTICES.txt","README.md","RELEASE_NOTES.md"],
           }
           root = Path("dist")
           for asset, members in required.items():
@@ -546,6 +603,7 @@ jobs:
             ownmesh-release-meta.json \
             sbom-rust.cdx.json \
             sbom-control-plane.cdx.json \
+            THIRD_PARTY_NOTICES.txt \
             > SHA256SUMS
           test -s SHA256SUMS
       - name: Generate machine-readable release evidence
@@ -578,6 +636,7 @@ jobs:
             dist/ownmesh-release-meta.json
             dist/ownmesh-release-evidence.json
             dist/sbom-*.cdx.json
+            dist/THIRD_PARTY_NOTICES.txt
             dist/SHA256SUMS
       - name: Require minisign key material (no degraded fallback)
         id: signing
@@ -664,5 +723,6 @@ jobs:
             dist/ownmesh-release-meta.json
             dist/ownmesh-release-evidence.json
             dist/sbom-*.cdx.json
+            dist/THIRD_PARTY_NOTICES.txt
             dist/SHA256SUMS
             dist/SHA256SUMS.minisig
