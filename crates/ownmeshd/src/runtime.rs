@@ -1237,7 +1237,7 @@ impl DaemonRuntime {
                 "quarantined oversized approval entries on startup"
             );
             let cleaned = runtime_retention::serialize_and_validate_approvals(&approvals)?;
-            ownmesh_config::atomic_write(&approvals_path, cleaned.as_bytes())
+            ownmesh_config::atomic_write_without_backup(&approvals_path, cleaned.as_bytes())
                 .map_err(|e| format!("failed to persist cleaned approvals: {e}"))?;
         }
         let lockdown = runtime_lockdown::lockdown_flag_present(&paths.state_dir);
@@ -1634,9 +1634,11 @@ retry — refusing the persist rather than claiming compaction succeeded while t
                 message: format!("failed to persist approvals: {e}"),
             })?;
         }
-        ownmesh_config::atomic_write(&path, raw.as_bytes()).map_err(|e| IpcError::Remote {
-            code: app_error::INTERNAL,
-            message: format!("failed to persist approvals: {e}"),
+        ownmesh_config::atomic_write_without_backup(&path, raw.as_bytes()).map_err(|e| {
+            IpcError::Remote {
+                code: app_error::INTERNAL,
+                message: format!("failed to persist approvals: {e}"),
+            }
         })?;
         self.sync_approval_notifications();
         Ok(())

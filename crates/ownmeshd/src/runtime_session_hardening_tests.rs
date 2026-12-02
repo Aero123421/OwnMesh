@@ -136,3 +136,135 @@ async fn session_write_keeps_stdin_out_of_the_replay_ring() {
     assert!(!state.contains("stdin-accepted"), "{state}");
     runtime.stop_live_host_for_test(&id);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn f02_terminate_all_sessions_for_wipe_stops_foreign_embedded_and_sidecar_sessions() {
+    use ownmesh_session_host::{
+        HostIoMode, SupervisorCommand, SupervisorIpcServer, SupervisorSpawnRequest,
+    };
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let paths = OwnMeshPaths::for_base(dir.path());
+    let mut runtime = DaemonRuntime::open(&paths).unwrap();
+    runtime.set_policy_for_test(ownmesh_policy::preset_document(
+        ownmesh_policy::AccessPreset::FullUserAccess,
+    ));
+
+    // 1. Live embedded session owned by a real non-wipe principal (e.g. "user:alice").
+    let owner = ClientIdentity::new("user:alice", "test");
+    let opened = runtime
+        .handle_session_open(
+            Some(json!({ "title": "wipe-embed", "kind": "pty" })),
+            &owner,
+        )
+        .await
+        .unwrap();
+    let embedded_id = opened["id"].as_str().unwrap().to_owned();
+    assert!(
+        runtime.live_hosts.contains_key(&embedded_id),
+        "embedded live host must be running"
+    );
+
+    // 2. Live sidecar-supervised session backed by a real SupervisorIpcServer.
+    let supervisor_dir = paths
+        .state_dir
+        .join(crate::runtime::state_inventory::SESSION_SUPERVISOR_DIR);
+    let (sup_server, _bootstrap) =
+        SupervisorIpcServer::new(&supervisor_dir, &paths.runtime_dir).unwrap();
+    let endpoint = sup_server.endpoint().clone();
+    let server = Arc::clone(sup_server.server());
+    let sup_task = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move {
+            let _ = server.serve().await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let management =
+        ownmesh_ipc::read_management_credential(sup_server.credential_state_dir()).unwrap();
+    let proxy = ownmesh_session_host::SupervisorClient::bootstrap(
+        endpoint.clone(),
+        paths.runtime_dir.clone(),
+        management.clone(),
+    )
+    .await
+    .unwrap();
+    let now = DaemonRuntime::now();
+    let info = runtime
+        .sessions
+        .open(
+            ownmesh_session::SessionKind::Pty,
+            "wipe-sidecar",
+            "client:remote:t:alice",
+            now,
+        )
+        .unwrap();
+    let sidecar_id = info.id.clone();
+    let lease = info.controller.clone().unwrap();
+    let binding = proxy
+        .spawn(SupervisorSpawnRequest {
+            session_id: sidecar_id.clone(),
+            device_id: "dev_wipe_test".into(),
+            workspace_id: "ws_default".into(),
+            owner_principal: "client:remote:t:alice".into(),
+            controller_epoch: lease.epoch,
+            binding_expires_unix: lease.expires_unix,
+            host_expires_unix: now + 3600,
+            command: SupervisorCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 30".into()],
+                cwd: None,
+                env: Vec::new(),
+            },
+            cols: 80,
+            rows: 24,
+            io_mode: HostIoMode::Pty,
+        })
+        .await
+        .unwrap();
+    assert!(proxy.host_live(&sidecar_id).await.unwrap());
+
+    // Record the sidecar session in DaemonRuntime (with self.supervisor == None
+    // so terminate_all_sessions_for_wipe must reconnect without spawning a new process).
+    runtime
+        .sessions
+        .set_sidecar_host_binding(
+            &sidecar_id,
+            Some(SidecarHostBinding {
+                device_id: binding.device_id.clone(),
+                workspace_id: binding.workspace_id.clone(),
+                owner_principal: binding.owner_principal.clone(),
+                host_nonce: binding.host_nonce.clone(),
+                controller_epoch: binding.controller_epoch,
+                binding_expires_unix: lease.expires_unix,
+                host_expires_unix: now + 3600,
+                child_pid: None,
+                child_process_birth: None,
+            }),
+        )
+        .unwrap();
+
+    // Unconditional teardown must terminate both foreign-owned sessions.
+    runtime.terminate_all_sessions_for_wipe().await;
+    assert!(
+        runtime.live_hosts.is_empty(),
+        "embedded live host owned by remote principal must be terminated"
+    );
+    let check_proxy = ownmesh_session_host::SupervisorClient::bootstrap(
+        endpoint,
+        paths.runtime_dir.clone(),
+        management,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !check_proxy.host_live(&sidecar_id).await.unwrap(),
+        "sidecar session must be terminated by wipe teardown"
+    );
+
+    server.request_shutdown();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sup_task).await;
+}

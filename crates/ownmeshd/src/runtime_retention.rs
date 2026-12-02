@@ -62,6 +62,15 @@ pub(super) fn prune_decided_approvals(
     before - approvals.len()
 }
 
+/// Headroom reserved so a pending approval admitted near the ceiling can still
+/// transition through `executing` → `approved`/`denied` (adding decision
+/// timestamps, approver principal, and a compact result receipt) without
+/// breaching [`MAX_APPROVAL_VALUE_BYTES`].
+pub(super) const PENDING_APPROVAL_HEADROOM_BYTES: usize = 2_048;
+/// Maximum serialized byte size for a newly admitted `pending` approval record.
+pub(super) const MAX_PENDING_APPROVAL_VALUE_BYTES: usize =
+    MAX_APPROVAL_VALUE_BYTES - PENDING_APPROVAL_HEADROOM_BYTES;
+
 /// Validate a single approval record against [`MAX_APPROVAL_VALUE_BYTES`].
 pub(super) fn validate_approval_entry_budget(
     id: &str,
@@ -76,6 +85,19 @@ pub(super) fn validate_approval_entry_budget(
         ));
     }
     Ok(bytes.len())
+}
+
+/// Write-time entry budget: pending records must leave headroom for later
+/// decision metadata and compact receipt storage so they can never wedge on
+/// approve or deny.
+fn validate_approval_write_budget(id: &str, record: &ApprovalRecord) -> Result<usize, String> {
+    let bytes = validate_approval_entry_budget(id, record)?;
+    if record.state == "pending" && bytes > MAX_PENDING_APPROVAL_VALUE_BYTES {
+        return Err(format!(
+            "pending approval entry {id} exceeds {MAX_PENDING_APPROVAL_VALUE_BYTES} byte budget ({bytes} bytes)"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Keep decided approval results within [`MAX_APPROVAL_VALUE_BYTES`] so a large
@@ -97,11 +119,17 @@ pub(super) fn compact_decided_approval_result(id: &str, record: &mut ApprovalRec
         "operation_id": record.operation_id,
         "original_bytes": original_bytes,
     }));
+    // Borderline pre-upgrade record whose request alone sits within a few bytes
+    // of MAX_APPROVAL_VALUE_BYTES: drop cached result rather than wedging the
+    // decided record in `executing`.
+    if validate_approval_entry_budget(id, record).is_err() {
+        record.result = None;
+    }
 }
 
 /// Single-source admission check shared with startup loading: validates entry
-/// count, per-entry serialized byte budget, and total pretty-JSON file budget
-/// before anything is written to `approvals.json`.
+/// count, per-entry serialized byte budget (with pending headroom), and total
+/// pretty-JSON file budget before anything is written to `approvals.json`.
 pub(super) fn serialize_and_validate_approvals(
     approvals: &HashMap<String, ApprovalRecord>,
 ) -> Result<String, String> {
@@ -112,7 +140,7 @@ pub(super) fn serialize_and_validate_approvals(
         ));
     }
     for (key, value) in approvals {
-        validate_approval_entry_budget(key, value)?;
+        validate_approval_write_budget(key, value)?;
     }
     let raw = serde_json::to_string_pretty(approvals)
         .map_err(|e| format!("failed to serialize approvals: {e}"))?;
@@ -169,7 +197,13 @@ pub(super) fn load_and_quarantine_approvals(
         if let Some(parent) = path.parent() {
             let qpath = parent.join(APPROVALS_QUARANTINED_FILE);
             if let Ok(bytes) = serde_json::to_vec_pretty(&quarantined_meta) {
-                let _ = ownmesh_config::atomic_write(&qpath, &bytes);
+                if let Err(error) = ownmesh_config::atomic_write_without_backup(&qpath, &bytes) {
+                    tracing::warn!(
+                        path = %qpath.display(),
+                        %error,
+                        "failed to write quarantined approval metadata"
+                    );
+                }
             }
         }
     }

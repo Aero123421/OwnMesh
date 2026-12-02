@@ -306,15 +306,79 @@ impl DaemonRuntime {
         Ok(false)
     }
 
-    /// Best-effort teardown of all live local and sidecar-supervised sessions
-    /// before remote wipe deletes `session-supervisor/` and `sessions/`.
+    /// Unconditional best-effort teardown of all live embedded and
+    /// sidecar-supervised sessions before remote wipe deletes
+    /// `session-supervisor/` and `sessions/`. Never filters by controller
+    /// principal or lease expiry, and never spawns a new sidecar process.
     pub async fn terminate_all_sessions_for_wipe(&mut self) {
-        let client = ClientIdentity::new("ownmeshd-wipe", env!("CARGO_PKG_VERSION"));
-        if let Err(error) = self
-            .handle_session_terminate(Some(json!({ "all": true })), &client)
-            .await
-        {
-            tracing::warn!(%error, "best-effort session teardown during remote wipe failed");
+        let embedded: Vec<_> = self.live_hosts.drain().collect();
+        for (id, mut host) in embedded {
+            if let Err(error) = host.terminate() {
+                tracing::warn!(session_id = %id, %error, "wipe embedded session terminate failed");
+            }
+            let _ = self.sessions.set_host_pid(&id, None);
+        }
+
+        let sidecar_targets: Vec<(String, SidecarHostBinding)> = self
+            .sessions
+            .list()
+            .into_iter()
+            .filter_map(|info| {
+                info.sidecar_host
+                    .clone()
+                    .map(|binding| (info.id.clone(), binding))
+            })
+            .collect();
+
+        if !sidecar_targets.is_empty() {
+            let existing = if self.supervisor.is_some() {
+                self.supervisor.take()
+            } else {
+                let cred_dir = self
+                    .paths
+                    .state_dir
+                    .join(crate::runtime::state_inventory::SESSION_SUPERVISOR_DIR)
+                    .join("session-supervisor-credentials");
+                if let Ok(management) = ownmesh_ipc::read_management_credential(&cred_dir) {
+                    let endpoint = ownmesh_ipc::Endpoint::default_for(
+                        &self.paths.runtime_dir,
+                        ownmesh_ipc::IpcBus::SessionSupervisor,
+                    );
+                    ownmesh_session_host::SupervisorClient::bootstrap(
+                        endpoint,
+                        self.paths.runtime_dir.clone(),
+                        management,
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                }
+            };
+
+            if let Some(proxy) = existing {
+                for (id, binding) in sidecar_targets {
+                    match self.verified_sidecar_binding_from(&id, &binding) {
+                        Ok(verified) => {
+                            let tx_id = format!("wipe:{id}:{}", binding.controller_epoch);
+                            if let Err(error) = proxy.terminate(&verified, tx_id).await {
+                                tracing::warn!(
+                                    session_id = %id,
+                                    %error,
+                                    "wipe sidecar session terminate failed"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                session_id = %id,
+                                %error,
+                                "wipe sidecar binding verify failed"
+                            );
+                        }
+                    }
+                }
+            }
         }
         self.supervisor = None;
     }
