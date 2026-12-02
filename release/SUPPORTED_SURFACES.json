@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "release_train": "2.0.3",
+  "release_train": "2.0.4",
   "completeness_claim": false,
   "supported": [
     "status",

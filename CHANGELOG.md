@@ -1,5 +1,49 @@
 # Changelog
 
+## v2.0.4 — 2026-12-02
+
+Security, reliability, and supply-chain hardening release on the v2.0 line
+addressing all P1–P3 findings from the v2.0.3 audit. The shipped contract is
+`release/SUPPORTED_SURFACES.json`; release evidence keeps
+`completeness_claim: false`. See `docs/RELEASE_NOTES_v2.0.4.md`.
+
+- **Local Daemon Hardening (#439)**:
+  - Enforced 64 KiB per-entry (with 2 KiB pending headroom: 63,488 B max) and
+    4 MiB total `approvals.json` write budgets before persistence, compacted
+    oversized decided results (with `None` fallback for borderline legacy
+    records), and added startup quarantine (`approvals.quarantined.json`) using
+    `atomic_write_without_backup`.
+  - Centralized `state_dir` artefacts in `runtime::state_inventory` and made
+    live wipe unconditionally terminate all embedded session hosts and
+    best-effort terminate existing sidecar sessions (never spawning a new
+    sidecar) before erasing persisted state.
+- **Control Plane Atomicity, Recovery & MCP v2 Hardening (#440)**:
+  - Folded `audit_events` insertion and audit quota enforcement into the single
+    D1 transaction in `redeemAuthCode()` and `rotateRefresh()`.
+  - Distinguished transient D1 outages (bounded 15s `Retry-After`, clamped to
+    1s near expiry) from daily quota exhaustion (UTC midnight) and exposed
+    `budget_source` in `/health/ready`.
+  - Deferred MCP v2 untrusted-read tainting until after validation (strictly
+    before claim/dispatch), allowed exact canonical idempotent replays of
+    already-dispatched operations on tainted grants with zero new dispatches,
+    and deferred `workspace_add` D1 reservations past the taint gate.
+  - Persisted authoritative backing `mcp_operations` rows (with active-pending
+    collision and conflict/quota guards) before dispatching `role=client`
+    WebSocket reads so Agent results bind, commit, and forward cleanly.
+- **Supply Chain, Licensing & Documentation Honesty (#441)**:
+  - Wired blocking `cargo audit`, `cargo deny`, and `pnpm audit` into CI
+    (`CI / security-required`) and Release (`publish`), and overrode transitive
+    `ws >= 8.23.0` to resolve `GHSA-37g9-w4hg-h9qr`.
+  - Added deterministic LF-normalized `THIRD_PARTY_NOTICES.txt` generation,
+    bundled and signed it in all five portable archives and release assets, and
+    added it to `ownmesh-update` and installer allowlists.
+  - Hardened offline CycloneDX 1.5 SBOM validation (`scripts/verify_sbom.py`)
+    for component type enums, unique `bom-ref`s, list-typed `dependsOn`,
+    dangling dependency references, and nested `metadata.component` children.
+  - Aligned docs and `SUPPORTED_SURFACES.json` on transfer `send`/export
+    gating, Linux-only live OS sandbox enforcement, bounded remote MCP D1/DO
+    data residency, and canonical v2 MCP tool names.
+
 ## v2.0.3 — 2026-12-01
 
 OpenCode-inspired modern minimal TUI redesign and fail-closed UI hardening
