@@ -378,13 +378,13 @@ jobs:
         with:
           key: release-dep-audit
       - name: Install cargo-audit
-        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit@0.22.2
       - name: cargo audit (blocking)
         run: cargo audit --deny unsound --deny yanked
       - name: Install cargo-deny
-        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-deny@0.22.2
       - name: Check Rust dependency licenses, bans, and sources
