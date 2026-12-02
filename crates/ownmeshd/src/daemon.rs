@@ -168,7 +168,7 @@ async fn run_async() -> Result<(), ExitCode> {
         .install_transport_reload(Arc::clone(&transport_reload));
     let supervisor = transport_supervisor::Supervisor {
         paths: paths.clone(),
-        runtime,
+        runtime: Arc::clone(&runtime),
         presence: presence_tx,
         registry_notify: workspace_registry_notify,
         reload: transport_reload,
@@ -197,6 +197,12 @@ async fn run_async() -> Result<(), ExitCode> {
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
     if wiped {
+        // Stop active sessions/supervisors before erasing session-supervisor/ state.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.lock().await.terminate_all_sessions_for_wipe(),
+        )
+        .await;
         // IPC is closed: erase local state (idempotent) before exiting 78.
         agent_transport::enforce_persisted_wipe(&paths, Some(&cfg));
     }
