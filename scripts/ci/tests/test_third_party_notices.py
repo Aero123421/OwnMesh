@@ -72,6 +72,48 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             self.assertNotIn("fake-dev-crate", rendered)
             self.assertNotIn(str(root), rendered)
 
+    def test_preserves_license_file_path_and_normalizes_crlf_to_lf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate_dir = root / "custom-crate"
+            (crate_dir / "docs").mkdir(parents=True)
+            (crate_dir / "docs" / "LICENSE").write_bytes(b"Line 1\r\nLine 2\r\n")
+            metadata = {
+                "workspace_members": ["ws#ownmesh@2.0.3"],
+                "packages": [
+                    {
+                        "id": "ws#ownmesh@2.0.3",
+                        "name": "ownmesh",
+                        "version": "2.0.3",
+                        "license": "Apache-2.0",
+                        "manifest_path": str(root / "Cargo.toml"),
+                    },
+                    {
+                        "id": "reg#custom-crate@0.2.0",
+                        "name": "custom-crate",
+                        "version": "0.2.0",
+                        "license": None,
+                        "license_file": "docs/LICENSE",
+                        "manifest_path": str(crate_dir / "Cargo.toml"),
+                    },
+                ],
+                "resolve": {
+                    "nodes": [
+                        {
+                            "id": "ws#ownmesh@2.0.3",
+                            "deps": [{"pkg": "reg#custom-crate@0.2.0", "dep_kinds": [{"kind": None}]}],
+                        },
+                        {"id": "reg#custom-crate@0.2.0", "deps": []},
+                    ]
+                },
+            }
+
+            rendered = render_third_party_notices(metadata)
+            self.assertIn("File: docs/LICENSE", rendered)
+            self.assertNotIn("docs OR LICENSE", rendered)
+            self.assertIn("--- docs/LICENSE ---\nLine 1\nLine 2", rendered)
+            self.assertNotIn("\r", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

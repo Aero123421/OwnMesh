@@ -125,6 +125,7 @@ class ClientCompatibilityMatrix(unittest.TestCase):
             "ownmesh_run_command",
             "ownmesh_get_operation",
             "ownmesh_list_operations",
+            "ownmesh_system_diagnose",
         )
         active_guides = (
             ROOT / "docs" / "onboarding.md",

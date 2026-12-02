@@ -325,6 +325,13 @@ def main() -> int:
         "needs: [plan, security-fast, rust-linux, dependency-audit]",
         "security-required aggregates rust-linux and dependency-audit",
     )
+    dep_audit_job = job_block(ci, "dependency-audit")
+    for cmd in (
+        "cargo audit --deny unsound --deny yanked",
+        "cargo deny --locked check licenses bans sources",
+        "pnpm audit --audit-level=high",
+    ):
+        require_text(dep_audit_job, cmd, f"CI dependency-audit executes {cmd}")
     require("cargo test --locked -p ownmesh-diagnostics" not in sec_fast_job,
             "security boundary must run via run.py, not direct cargo")
     require_text(suites, "cargo test --locked -p ownmesh-diagnostics", "security boundary in suites.toml")
@@ -543,20 +550,30 @@ def main() -> int:
     require(ci_gate == "" and security_gate == "", "reusable ci-gate/security-gate must not exist")
     build_linux_job = job_block(release, "build-linux-x64")
     build_job = job_block(release, "build")
+    dep_audit_release_job = job_block(release, "dependency-audit-release")
     candidate_e2e_job = job_block(release, "release-candidate-e2e")
     dist_job = job_block(release, "distribution-metadata")
     publish_job = job_block(release, "publish")
     require_text(build_linux_job, "needs: [release-eligibility]", "Release Linux x64 build eligibility")
     require_text(build_job, "needs: [release-eligibility]", "Release build eligibility")
+    require_text(dep_audit_release_job, "needs: [release-eligibility]", "Release dependency audit eligibility")
+    for cmd in (
+        "cargo audit --deny unsound --deny yanked",
+        "cargo deny --locked check licenses bans sources",
+        "pnpm audit --audit-level=high",
+    ):
+        require_text(dep_audit_release_job, cmd, f"Release dependency audit executes {cmd}")
     require_text(candidate_e2e_job, "needs: [release-eligibility, build-linux-x64]", "Release candidate E2E")
     require_text(dist_job, "build-linux-x64, build,", "Distribution waits for both Linux x64 and matrix builds")
     require_text(publish_job, "build-linux-x64, build,", "Publish waits for both Linux x64 and matrix builds")
+    require_text(publish_job, "dependency-audit-release", "Publish waits for release dependency audits")
     require("if: always()" not in publish_job, "publish must not run after failed prerequisites")
     release_jobs_all = "\n".join([
         job_block(release, "release-eligibility"),
         build_linux_job,
         build_job,
         job_block(release, "sbom-release"),
+        dep_audit_release_job,
         candidate_e2e_job,
         job_block(release, "release-policy-final"),
         dist_job,
@@ -570,7 +587,7 @@ def main() -> int:
             release_jobs_all,
         )
     )
-    require(checkout_count >= 8, "Release eligibility/build-linux-x64/build/SBOM/E2E/policy/dist/publish must checkout")
+    require(checkout_count >= 9, "Release eligibility/build-linux-x64/build/SBOM/dep-audit/E2E/policy/dist/publish must checkout")
     require(
         secure_checkout_count == checkout_count,
         "Every release checkout must set persist-credentials: false",

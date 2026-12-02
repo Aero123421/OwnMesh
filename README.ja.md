@@ -35,7 +35,7 @@ flowchart LR
   Local -. "ローカル IPC (MAC + Nonce)" .-> Broker
 ```
 
-*\*クラウドファイルリレー（R2）は既定 OFF です。明示的に転送しない限り、ファイル・コマンド出力・ログはローカルに留まります。クレート構成とセキュリティ境界の詳細は [`ARCHITECTURE.md`](./ARCHITECTURE.md) を参照してください。*
+*\*クラウドファイルリレー（R2）とベンダーテレメトリは既定 OFF であり、ローカル IPC や `ownmesh logs query` はデバイス内に留まります。一方、リモート MCP 経由の通常ファイル読み取りおよびコマンド出力（最大 256 KB）は運用者自身の Cloudflare D1/DO オペレーションストアを通過・保持されます（7 日間保持＋30 日 tombstone）。クレート構成とセキュリティ境界の詳細は [`ARCHITECTURE.md`](./ARCHITECTURE.md) を参照してください。*
 
 ## 主な機能
 
@@ -156,7 +156,7 @@ MCP 側の対応ツールは `ownmesh_session_control`（`action: "open"`、`pro
 ## セキュリティ設計
 
 - **完全セルフホスト:** コントロールプレーンの所有者はユーザー自身。中央 SaaS は不要です。
-- **プライバシー既定 OFF:** テレメトリ、クラウドファイルリレー（R2）、自動アップデート確認、通知はすべて**既定 OFF** です。ファイル・コマンド出力・ログは明示的に転送しない限りローカルに留まります。
+- **プライバシー既定 OFF:** テレメトリ、クラウドファイルリレー（R2）、自動アップデート確認、通知はすべて**既定 OFF** です。ローカル IPC と `ownmesh logs query` はデバイス外に出ず、リモート MCP 経由の読み取り・コマンド出力（最大 256 KB）はリプレイ・べき等性のために運用者自身の Cloudflare D1/DO のみに保存されます（7 日間保持＋30 日 tombstone）。
 - **OS 資格情報ストア:** シークレットは OS credential store に保存し、`config.toml` には書きません。
 - **型付き管理操作と実在確認:** 管理操作は型付きの専用操作のみで、汎用 method/params パススルーはありません。同一ユーザーのローカル socket だけでは人間の実在確認として扱いません。
 - **最小権限と任意導入ブローカー:** `ownmeshd` は常に通常ユーザー権限です。ネットワークアクセスを持たない任意の特権ブローカーは必要な場合だけ別途導入します:
@@ -177,7 +177,7 @@ sudo ownmesh privileged install && ownmesh service install
 | 項目 | 検証済み | 未完了（実機証明済みとは表現しません） |
 | --- | --- | --- |
 | **特権ブローカー** | 3 OS でネットワークレス lifecycle 実装済み、Linux ネイティブ root receipt 取得済み | macOS / Windows のネイティブ root receipt、MCP → Agent → broker の一連の receipt |
-| **MCP クライアント** | ChatGPT CIMD・OAuth・passkey・refresh・MCP、および標準 OAuth 2.1 + PKCE `S256` クライアントをローカル再現テストで検証済み | live のベンダー実機 receipt（[`docs/client-compatibility.md`](./docs/client-compatibility.md) では全クライアント `unverified` 維持）と自動化された外部カナリア |
+| **MCP クライアント** | ChatGPT CIMD・OAuth・passkey・refresh・MCP、および標準 OAuth 2.1 + PKCE `S256` クライアントをローカル再現テストで検証済み | live のベンダー実機 receipt（[`docs/client-compatibility.md`](./docs/client-compatibility.md) では全クライアント `unverified` または `experimental` 維持）と自動化された外部カナリア |
 | **パッケージと OS 署名** | 署名付きポータブルアーカイブと検証済み shell / PowerShell installer | Authenticode、Apple notarization、MSI / NSIS、macOS ネイティブパッケージ、Homebrew / WinGet / Scoop tap |
 | **外部レビュー** | リポジトリ内の脅威モデル、セキュリティチェックリスト、CI セキュリティゲート | 独立した第三者セキュリティレビュー |
 

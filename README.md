@@ -35,7 +35,7 @@ flowchart LR
   Local -. "Local IPC (MAC + Nonce)" .-> Broker
 ```
 
-*\*Cloud file relay (R2) is off by default; files, command output, and logs stay local unless explicitly transferred. See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the full crate and security-boundary map.*
+*\*Cloud file relay (R2) and vendor telemetry are off by default, and local IPC / `ownmesh logs query` stay on-device; normal remote MCP reads and command outputs (up to 256 KB) traverse and are retained in your own Cloudflare D1/DO operation store (7-day retention + 30-day tombstone). See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the full crate and security-boundary map.*
 
 ## Capabilities
 
@@ -156,7 +156,7 @@ The MCP equivalent is `ownmesh_session_control` with `action: "open"`, `program:
 ## Security model
 
 - **Self-hosted ownership:** You own the Cloudflare control plane. There is no mandatory central service.
-- **Privacy-first defaults:** Telemetry, cloud file relay (R2), automatic update checks, and notifications are all **off by default**. Files, command output, and logs stay local unless an operation explicitly moves them.
+- **Privacy-first defaults:** Telemetry, cloud file relay (R2), automatic update checks, and notifications are all **off by default**. Local IPC and `ownmesh logs query` never leave the device; remote MCP reads and command outputs (up to 256 KB) pass through and are stored only in your own Cloudflare D1/DO operation store for replay/idempotency (7-day retention + 30-day tombstone).
 - **OS-backed credentials:** Secrets live in the OS credential store, never in `config.toml`.
 - **Typed admin & human presence:** Admin actions are typed operations, never generic method/parameter passthrough. A same-user local socket never counts as human presence.
 - **Least privilege with optional broker:** `ownmeshd` always runs as your normal user. The optional privileged broker has no network access and is installed separately:
@@ -177,7 +177,7 @@ Releases ship as portable archives for **Windows x64**, **macOS arm64/x64**, and
 | Area | Verified today | Still open (not claimed as proven) |
 | --- | --- | --- |
 | **Privileged broker** | Networkless lifecycle implemented on Linux, macOS, and Windows; Linux native root receipt recorded | macOS/Windows native root receipts and full MCP → agent → broker end-to-end receipt |
-| **MCP clients** | ChatGPT CIMD/OAuth/passkey/refresh/MCP and standard OAuth 2.1 + PKCE `S256` clients covered by local reproducible suites | Live vendor receipts (all clients remain `unverified` in [`docs/client-compatibility.md`](./docs/client-compatibility.md)) and automated external canaries |
+| **MCP clients** | ChatGPT CIMD/OAuth/passkey/refresh/MCP and standard OAuth 2.1 + PKCE `S256` clients covered by local reproducible suites | Live vendor receipts (all clients remain `unverified` or `experimental` in [`docs/client-compatibility.md`](./docs/client-compatibility.md)) and automated external canaries |
 | **Packaging & OS signing** | Signed portable archives + verified shell/PowerShell installers | Authenticode, Apple notarization, MSI/NSIS, native macOS packages, and Homebrew/WinGet/Scoop taps |
 | **External assurance** | In-repo threat model, security checklist, and CI security gates | Independent third-party security review |
 

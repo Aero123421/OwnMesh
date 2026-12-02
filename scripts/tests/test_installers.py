@@ -60,7 +60,7 @@ def _write_fake_bins(package: Path, windows: bool) -> None:
                 newline="\n",
             )
             target.chmod(target.stat().st_mode | stat.S_IEXEC)
-    for meta in ("LICENSE", "NOTICE", "README.md", "RELEASE_NOTES.md"):
+    for meta in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "README.md", "RELEASE_NOTES.md"):
         (package / meta).write_text(meta + "\n", encoding="utf-8")
 
 
@@ -1184,7 +1184,7 @@ class InstallerAdversarialTests(unittest.TestCase):
                 source = ROOT / "target" / "debug" / f"{binary}.exe"
                 self.assertTrue(source.is_file(), f"cargo build must produce {source}")
                 shutil.copy2(source, package / f"{binary}.exe")
-            for meta in ("LICENSE", "NOTICE", "README.md", "RELEASE_NOTES.md"):
+            for meta in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "README.md", "RELEASE_NOTES.md"):
                 source = ROOT / meta
                 if source.is_file():
                     shutil.copy2(source, package / meta)
