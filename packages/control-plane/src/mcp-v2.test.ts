@@ -13,6 +13,7 @@ import worker, { __setTestStore } from "./index.ts";
 import { handleMcp, MCP_TOOLS, type McpHandleOptions, type OperationRouter } from "./mcp.ts";
 import { findV2Tool, MCP_V2_ADMIN_TOOL, MCP_V2_TOOLS, mcpV2ToolList, unknownV2Arguments } from "./mcp-v2-catalog.ts";
 import { handleMcpV2 } from "./mcp-v2-handler.ts";
+import { DISPATCH_OUTBOX_KEY } from "./mcp.ts";
 import {
   sanitizeOutputText,
   spotlight,
@@ -540,4 +541,188 @@ test("omitted workspace_id translates to unbound Full Access / diagnose while st
   assert.equal(enforcedFail.body.result?.isError, true);
   assert.equal(structured(enforcedFail.body).code, -32004);
   assert.match(String(structured(enforcedFail.body).reason ?? ""), /registered workspace/);
+});
+
+test("f05: invalid untrusted read fails validation before tainting the OAuth grant", async () => {
+  const { store, token } = await setup();
+  const { router, routed } = completingRouter(store, () => ({ ok: true, content: "ok" }));
+
+  // Relative path with omitted workspace_id fails validation before any dispatch.
+  const badRead = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    path: "relative/without-workspace.txt",
+  }, { router });
+  assert.equal(badRead.status, 200);
+  assert.equal(badRead.body.result?.isError, true);
+  assert.equal(structured(badRead.body).code, -32602);
+  assert.equal(routed.length, 0, "invalid read must not dispatch to device");
+
+  // Because the invalid read never dispatched, the grant must NOT be tainted.
+  const writeAfterBadRead = await call(store, token, "ownmesh_fs_write", {
+    device_id: DEVICE,
+    workspace_id: null,
+    path: "/tmp/after-invalid-read.txt",
+    content: "allowed",
+    idempotency_key: "f05_write_1",
+  }, { router });
+  assert.equal(writeAfterBadRead.status, 200);
+  assert.notEqual(structured(writeAfterBadRead.body).error, "fresh_approval_required");
+  assert.equal(routed.length, 1);
+
+  // A valid untrusted read DOES taint the grant, blocking subsequent new writes.
+  const validRead = await call(store, token, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    workspace_id: null,
+    path: "/tmp/valid.txt",
+  }, { router });
+  assert.equal(validRead.status, 200);
+  assert.equal(routed.length, 2);
+
+  const blockedWrite = await call(store, token, "ownmesh_fs_write", {
+    device_id: DEVICE,
+    workspace_id: null,
+    path: "/tmp/after-valid-read.txt",
+    content: "blocked",
+    idempotency_key: "f05_write_2",
+  }, { router });
+  assert.equal(structured(blockedWrite.body).error, "fresh_approval_required");
+  assert.equal(routed.length, 2, "tainted write must not dispatch");
+});
+
+test("f06: exact idempotent retry of an already-dispatched exec replays on a tainted grant while drifted/new calls stay blocked", async () => {
+  const { store, token } = await setup();
+  const { router, routed } = completingRouter(store, () => ({ exit_code: 0, stdout: "exec-output-ok" }));
+
+  const execArgs = {
+    action: "run",
+    device_id: DEVICE,
+    workspace_id: null,
+    cwd: "/tmp",
+    program: "/bin/echo",
+    args: ["hello"],
+    idempotency_key: "f06_exec_idem_1",
+  };
+  // 1. Initial exec succeeds (1 dispatch) and taints the grant (exec output is untrusted).
+  const first = await call(store, token, "ownmesh_exec", execArgs, { router, options: { waitForDeviceMs: 200 } });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.result?.isError, undefined);
+  assert.equal(routed.length, 1);
+  assert.match(first.body.result?.content[0]?.text ?? "", /exec-output-ok/);
+
+  // 2. Exact identical retry with the same idempotency_key replays the already-committed
+  //    operation with ZERO new device dispatches even though the grant is now tainted.
+  const replay = await call(store, token, "ownmesh_exec", execArgs, { router, options: { waitForDeviceMs: 200 } });
+  assert.equal(replay.status, 200);
+  assert.notEqual(structured(replay.body).error, "fresh_approval_required");
+  assert.equal(routed.length, 1, "idempotent replay must not dispatch again");
+  assert.match(replay.body.result?.content[0]?.text ?? "", /exec-output-ok/);
+
+  // 3. Same idempotency_key with drifted arguments must NOT bypass the taint gate.
+  const drifted = await call(store, token, "ownmesh_exec", {
+    ...execArgs,
+    args: ["tampered"],
+  }, { router });
+  assert.equal(structured(drifted.body).error, "fresh_approval_required");
+  assert.equal(routed.length, 1);
+
+  // 4. New idempotency_key on the tainted grant stays blocked.
+  const freshKey = await call(store, token, "ownmesh_exec", {
+    ...execArgs,
+    idempotency_key: "f06_exec_idem_2",
+  }, { router });
+  assert.equal(structured(freshKey.body).error, "fresh_approval_required");
+  assert.equal(routed.length, 1);
+
+  // 5. An undispatched pending-outbox op (real DISPATCH_OUTBOX_KEY + matching canonical
+  //    action) must stay blocked so a tainted grant never dispatches fresh side effects.
+  const unsentWriteArgs = {
+    device_id: DEVICE,
+    workspace_id: null,
+    path: "/tmp/unsent.txt",
+    content: "x",
+    idempotency_key: "f06_unsent_write",
+  };
+  await store.putMcpOperation({
+    operation_id: "op_f06_pending_outbox",
+    tenant_id: "ten_default",
+    principal_id: "prin_dev",
+    device_id: DEVICE,
+    tool: "ownmesh_fs_write",
+    status: "pending",
+    summary: "unsent",
+    data: {
+      [DISPATCH_OUTBOX_KEY]: {
+        state: "pending",
+        version: 1,
+        device_id: DEVICE,
+        correlation_id: "op_f06_pending_outbox",
+        operation_id: "op_f06_pending_outbox",
+        capability: "filesystem.write",
+        payload: {},
+      },
+    },
+    truncated: false,
+    next_cursor: null,
+    approval_required: false,
+    warnings: [],
+    correlation_id: "op_f06_pending_outbox",
+    payload_hash: "a".repeat(64),
+    idempotency_key: "f06_unsent_write",
+    action: {
+      capability: "filesystem.write",
+      action: "fs.write",
+      tool: "ownmesh_fs_write",
+      device_id: DEVICE,
+      workspace_id: null,
+      workspace_version: null,
+      facts: { path: "/tmp/unsent.txt", content: "x" },
+    },
+    policy_authority: "ownmesh_device",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  const blockedUnsent = await call(store, token, "ownmesh_fs_write", unsentWriteArgs, { router });
+  assert.equal(structured(blockedUnsent.body).error, "fresh_approval_required");
+  assert.equal(routed.length, 1);
+});
+
+test("f06: tainted ownmesh_admin workspace_add with reused key and drifted id does not leak D1 workspace row", async () => {
+  const { store, token: adminToken } = await setup("ownmesh.read ownmesh.write ownmesh.exec ownmesh.device ownmesh.admin");
+  const { router, routed } = completingRouter(store, () => ({ workspace_id: "ws_legit", content: "untrusted" }));
+
+  // 1. Clean admin grant dispatches a legitimate workspace_add with key "ws_k1".
+  const firstAdd = await call(store, adminToken, "ownmesh_admin", {
+    action: "workspace_add",
+    device_id: DEVICE,
+    id: "ws_legit",
+    path: "/tmp/legit",
+    idempotency_key: "ws_k1",
+  }, { router, options: { waitForDeviceMs: 200 } });
+  assert.equal(firstAdd.status, 200);
+  assert.notEqual(firstAdd.body.result?.isError, true);
+  assert.ok(await store.getWorkspace(DEVICE, "ws_legit"), "legitimate workspace reserved");
+
+  // 2. Grant reads untrusted device output -> grant is now tainted.
+  await call(store, adminToken, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    workspace_id: null,
+    path: "/tmp/untrusted.txt",
+  }, { router, options: { waitForDeviceMs: 200 } });
+  const routedBefore = routed.length;
+
+  // 3. Prompt-injected admin call reuses idempotency_key "ws_k1" with drifted workspace id.
+  const injected = await call(store, adminToken, "ownmesh_admin", {
+    action: "workspace_add",
+    device_id: DEVICE,
+    id: "ws_attacker",
+    path: "/tmp/attacker",
+    idempotency_key: "ws_k1",
+  }, { router });
+  assert.equal(structured(injected.body).error, "fresh_approval_required");
+  assert.equal(routed.length, routedBefore, "injected workspace_add never dispatched");
+  assert.equal(
+    await store.getWorkspace(DEVICE, "ws_attacker"),
+    null,
+    "tainted workspace_add must not persist a D1 workspace reservation",
+  );
 });

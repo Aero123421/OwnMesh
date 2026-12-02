@@ -13,9 +13,10 @@
  */
 import {
   handleMcp, mcpBearerChallenge, MCP_MODERN_PROTOCOL_VERSION, MCP_SUPPORTED_PROTOCOL_VERSIONS,
-  modernizeMcpResponse, supportsMcpProtocolVersion, validateModernRequest,
+  modernizeMcpResponse, readDispatchOutbox, supportsMcpProtocolVersion, validateModernRequest,
   type McpHandleOptions, type OperationRouter,
 } from "./mcp.ts";
+import { D1OperationStore } from "./operation-store.ts";
 import {
   findV2Tool,
   legacyArguments,
@@ -167,43 +168,152 @@ async function callTool(
   // #350/#351: ownmesh_copy conflict policy + sensitive-path hard deny (legacy re-enforces the deny).
   const copy = tool.name === "ownmesh_copy" ? copyLegacyArguments(resolved.selector, args) : { ok: true as const, args };
   if (!copy.ok) return rpc(id, recoverableToolError(copy.code, { field: copy.field, reason: copy.reason, retryable: false, next_action: "fix_arguments" }));
-  const gate = await securityGate(tool, resolved.route, store, access);
-  if (gate) return rpc(id, gate);
+  const legacyArgs = legacyArguments(tool, resolved.route, copy.args);
+  const v2Gate = await prepareV2SecurityGate(tool, resolved.route, legacyArgs, store, access, opts);
+  if (v2Gate.blocked) return rpc(id, v2Gate.blocked);
   const legacyBody: Rpc = {
     jsonrpc: "2.0",
     id,
     method: "tools/call",
-    params: { name: resolved.route.legacy, arguments: legacyArguments(tool, resolved.route, copy.args) },
+    params: { name: resolved.route.legacy, arguments: legacyArgs },
   };
-  const response = await delegate(req, url, legacyBody, store, router, opts);
+  const delegateOpts: McpHandleOptions = v2Gate.beforeDeviceExecution
+    ? { ...opts, beforeDeviceExecution: v2Gate.beforeDeviceExecution }
+    : opts;
+  const response = await delegate(req, url, legacyBody, store, router, delegateOpts);
+  const deferredBlock = v2Gate.deferredBlock();
+  if (deferredBlock !== undefined) return rpc(id, deferredBlock);
   if (response.status !== 200) return response;
   const payload = (await response.json()) as { result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } };
   if (payload.error) return rpc(id, secureToolResult(recoverFromRpcError(payload.error), false));
+  // Defense-in-depth: a device-routed untrusted or taint-gated tool must never
+  // return a non-error result without having executed its post-validation gate.
+  if (v2Gate.requireGateRun && !v2Gate.didRun()) {
+    return rpc(
+      id,
+      resolved.route.taintGated
+        ? freshApprovalRequired("grant_read_untrusted_device_output", "obtain_fresh_oauth_grant")
+        : recoverableToolError("taint_unavailable", { reason: "session taint could not be recorded", retryable: true, next_action: "retry" }),
+    );
+  }
   return rpc(id, secureToolResult(payload.result, resolved.route.untrusted === true));
 }
 
-/** INV-4 and INV-3 gates; returns a recoverable error result or null to proceed. */
-async function securityGate(
+/** Legacy routes handled inside Control Plane (never reaching the device-dispatch gate). */
+const CONTROL_PLANE_ONLY_V2_LEGACY_ROUTES = new Set([
+  "ownmesh_get_operation",
+  "ownmesh_list_operations",
+  "ownmesh_transfer_list",
+  "ownmesh_transfer_status",
+  "ownmesh_transfer_plan",
+  "ownmesh_transfer_cancel",
+  "ownmesh_cancel_operation",
+]);
+
+function precheckControlPlaneUntrustedArgs(legacy: string, args: Record<string, unknown>): boolean {
+  if (legacy === "ownmesh_get_operation") {
+    return typeof args.operation_id === "string" && args.operation_id.trim().length > 0;
+  }
+  if (legacy === "ownmesh_transfer_status") {
+    return typeof args.transfer_id === "string" && args.transfer_id.trim().length > 0;
+  }
+  if (legacy === "ownmesh_list_operations") {
+    return args.since === undefined || (typeof args.since === "string" && (!args.since || !Number.isNaN(Date.parse(args.since))));
+  }
+  return true;
+}
+
+/**
+ * INV-4 and INV-3 gates (F-05 + F-06):
+ * - exfil routes always fail closed upfront.
+ * - tainted side effects reject upfront UNLESS an already-dispatched prior
+ *   operation exists for the caller's idempotency_key, in which case the
+ *   post-validation `beforeDeviceExecution` hook verifies exact canonical
+ *   action hash equality before allowing a zero-dispatch replay.
+ * - untrusted device reads defer durable taint marking to `beforeDeviceExecution`
+ *   (after validation, strictly before claim/dispatch) so invalid inputs never
+ *   taint a grant while valid reads remain concurrent-safe.
+ */
+async function prepareV2SecurityGate(
   tool: V2Tool,
   route: V2Route,
+  legacyArgs: Record<string, unknown>,
   store: ControlPlaneStore,
   access: TokenRecord,
-): Promise<unknown | null> {
+  opts: McpHandleOptions,
+): Promise<{
+  blocked?: unknown;
+  beforeDeviceExecution?: McpHandleOptions["beforeDeviceExecution"];
+  requireGateRun: boolean;
+  didRun: () => boolean;
+  deferredBlock: () => unknown;
+}> {
+  const noGate = { requireGateRun: false, didRun: () => true, deferredBlock: () => undefined };
   if (route.exfil) {
-    return freshApprovalRequired("cross_device_or_client_export_requires_fresh_approval", "approval_hold_not_available");
+    return { ...noGate, blocked: freshApprovalRequired("cross_device_or_client_export_requires_fresh_approval", "approval_hold_not_available") };
   }
-  if (!route.taintGated && !route.untrusted) return null;
+  if (!route.taintGated && !route.untrusted) return noGate;
+
   const tracker = trackerFor(store);
   // Every session header (including omitted or unknown IDs) resolves to
   // the authenticated OAuth grant. Session IDs carry no authority.
   const sessionKey = await taintGrantKey(access.principal, access.refresh_family);
+  const controlPlaneOnly = CONTROL_PLANE_ONLY_V2_LEGACY_ROUTES.has(route.legacy);
+
+  if (controlPlaneOnly) {
+    if (route.taintGated && (await tracker.isTainted(sessionKey))) {
+      return { ...noGate, blocked: freshApprovalRequired("grant_read_untrusted_device_output", "obtain_fresh_oauth_grant") };
+    }
+    if (route.untrusted && precheckControlPlaneUntrustedArgs(route.legacy, legacyArgs)) {
+      if (!(await tracker.markBeforeUntrustedRead(sessionKey, access.principal, `${tool.name}:${route.legacy}`))) {
+        return { ...noGate, blocked: recoverableToolError("taint_unavailable", { reason: "session taint could not be recorded", retryable: true, next_action: "retry" }) };
+      }
+    }
+    return noGate;
+  }
+
+  // Device-routed tool: reject tainted side effects immediately unless a
+  // previously dispatched operation exists for this exact idempotency_key.
   if (route.taintGated && (await tracker.isTainted(sessionKey))) {
-    return freshApprovalRequired("grant_read_untrusted_device_output", "obtain_fresh_oauth_grant");
+    const idem = typeof legacyArgs.idempotency_key === "string" ? legacyArgs.idempotency_key.trim() : "";
+    const deviceId = typeof legacyArgs.device_id === "string" ? legacyArgs.device_id.trim() : "";
+    let hasDispatchedCandidate = false;
+    if (idem && deviceId) {
+      const resolved = opts.operationStores ? await opts.operationStores.forTenant(access.tenant_id, access.principal) : null;
+      const ops = resolved?.ops ?? new D1OperationStore(store);
+      const prior = await ops.getByIdempotency({
+        principalId: access.principal,
+        tenantId: access.tenant_id,
+        deviceId,
+        idempotencyKey: idem,
+      });
+      hasDispatchedCandidate = Boolean(prior && prior.tool === route.legacy && readDispatchOutbox(prior.data)?.state !== "pending");
+    }
+    if (!hasDispatchedCandidate) {
+      return { ...noGate, blocked: freshApprovalRequired("grant_read_untrusted_device_output", "obtain_fresh_oauth_grant") };
+    }
   }
-  if (route.untrusted && !(await tracker.markBeforeUntrustedRead(sessionKey, access.principal, `${tool.name}:${route.legacy}`))) {
-    return recoverableToolError("taint_unavailable", { reason: "session taint could not be recorded", retryable: true, next_action: "retry" });
-  }
-  return null;
+
+  let ran = false;
+  let deferredBlockedResult: unknown;
+  const beforeDeviceExecution: McpHandleOptions["beforeDeviceExecution"] = async ({ id, alreadyDispatchedReplay }) => {
+    ran = true;
+    if (route.taintGated && !alreadyDispatchedReplay && (await tracker.isTainted(sessionKey))) {
+      deferredBlockedResult = freshApprovalRequired("grant_read_untrusted_device_output", "obtain_fresh_oauth_grant");
+      return rpc(id, deferredBlockedResult);
+    }
+    if (route.untrusted && !(await tracker.markBeforeUntrustedRead(sessionKey, access.principal, `${tool.name}:${route.legacy}`))) {
+      deferredBlockedResult = recoverableToolError("taint_unavailable", { reason: "session taint could not be recorded", retryable: true, next_action: "retry" });
+      return rpc(id, deferredBlockedResult);
+    }
+    return null;
+  };
+  return {
+    beforeDeviceExecution,
+    requireGateRun: true,
+    didRun: () => ran,
+    deferredBlock: () => deferredBlockedResult,
+  };
 }
 
 export async function handleMcpV2(

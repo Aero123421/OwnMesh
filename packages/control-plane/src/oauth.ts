@@ -13,7 +13,7 @@
 import { validScope } from "./oauth-scopes.ts";
 import type { ControlPlaneStore } from "./store.ts";
 import { classifyD1Error, isRetryableStorageError, storageUnavailableReason } from "./d1-errors.ts";
-import { retryAfterSecondsForReset, utcResetIso, type BudgetState } from "./quota-guard.ts";
+import { resetIsoForCategory, retryAfterSecondsForReset, type BudgetState } from "./quota-guard.ts";
 import { authLocale, authMessages, type AuthLocale } from "./auth-i18n.ts";
 import { consentFormOrigins, htmlPage } from "./auth-ui.ts";
 import { html } from "./html-safe.ts";
@@ -495,10 +495,11 @@ function oauthUnavailableEnvelope(reason: string, retryAfter: number, resetAt: s
  * visible instead of looking retryable.
  */
 function oauthStorageUnavailable(error: unknown): Response {
-  const reason = storageUnavailableReason(classifyD1Error(error), "oauth");
-  // SHOULD-3: no budget here, so the reset is the next UTC midnight — the
-  // same instant `checkBudget` would report — with Retry-After as its diff.
-  const resetAt = utcResetIso();
+  const category = classifyD1Error(error);
+  const reason = storageUnavailableReason(category, "oauth");
+  // Daily quota exhaustion waits until UTC midnight; transient D1 outages use
+  // a short bounded retry window inside the 60 s refresh receipt window.
+  const resetAt = resetIsoForCategory(category);
   return oauthUnavailableEnvelope(reason, retryAfterSecondsForReset(resetAt), resetAt);
 }
 
@@ -1110,15 +1111,6 @@ async function handleTokenWithStore(
     }
     const auth = redemption.record;
     const tok = redemption.token;
-    await store.appendAudit({
-      id: randomId("aud_"),
-      tenant_id: tok.tenant_id,
-      principal_id: auth.principal_id,
-      kind: "oauth.token_issued",
-      summary: "authorization_code exchange",
-      created_at: nowIso(),
-      meta: { client_id: auth.client_id, grant: "authorization_code" },
-    });
     return json({
       access_token: tok.access_token,
       ...(requireScope(tok.scope, "offline_access") || chatGptOAuthPair(auth.client_id, auth.redirect_uri)
@@ -1158,15 +1150,6 @@ async function handleTokenWithStore(
         { status: 400 },
       );
     }
-    await store.appendAudit({
-      id: randomId("aud_"),
-      tenant_id: result.token.tenant_id,
-      principal_id: result.token.principal,
-      kind: "oauth.refresh_rotated",
-      summary: "refresh token rotated",
-      created_at: nowIso(),
-      meta: { family: result.token.refresh_family },
-    });
     return json({
       access_token: result.token.access_token,
       refresh_token: result.token.refresh_token,

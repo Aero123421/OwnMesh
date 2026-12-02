@@ -390,6 +390,8 @@ test("webSocketMessage: no agent send before persist; send after durable pending
     connected_at: Date.now(),
     phase: "connected",
     scope: "ownmesh.read ownmesh.write ownmesh.exec ownmesh.session",
+    principal_id: "prin_dev",
+    tenant_id: DEFAULT_TENANT,
     auth_hash: clientAuthHash,
     lastSeq: 0,
   };
@@ -480,6 +482,8 @@ test("webSocketMessage: persist failure fail-closed with zero agent frames", asy
     connected_at: Date.now(),
     phase: "connected",
     scope: "ownmesh.read",
+    principal_id: "prin_dev",
+    tenant_id: DEFAULT_TENANT,
     auth_hash: clientAuthHash,
     lastSeq: 0,
   };

@@ -10,7 +10,9 @@ import {
   checkBudget,
   peekBudget,
   resolveBudgetOverride,
+  retryAfterSecondsForReset,
   secondsUntilUtcReset,
+  TRANSIENT_RETRY_AFTER_SECONDS,
   utcResetIso,
   type BudgetState,
 } from "./quota-guard.ts";
@@ -275,6 +277,81 @@ test("scheduled() drains retention through the injected store", async () => {
       {} as ScheduledEvent,
       { ...readyEnv(), DB: {} } as unknown as Parameters<typeof worker.scheduled>[1],
     );
+  } finally {
+    __setTestStore(null);
+  }
+});
+
+test("f04: transient D1 outage uses bounded short Retry-After while daily quota keeps UTC midnight", async () => {
+  const at0030 = Date.UTC(2026, 8, 5, 0, 0, 30);
+
+  // 1. Transient D1 probe failure at 00:00:30 UTC -> short bounded reset (<= 30s, NOT 86370s).
+  const transientStore = new MemoryStore();
+  transientStore.probeWriteReadiness = async () => ({ ok: false, category: "transient_unavailable" });
+  const transientState = await checkBudget(transientStore, {}, at0030);
+  assert.equal(transientState.mode, "auth_only");
+  assert.equal(transientState.probeCategory, "transient_unavailable");
+  const transientRetryAfter = retryAfterSecondsForReset(transientState.resetAt, at0030);
+  assert.equal(transientRetryAfter, TRANSIENT_RETRY_AFTER_SECONDS);
+  assert.ok(transientRetryAfter > 0 && transientRetryAfter <= 30, `expected bounded short Retry-After, got ${transientRetryAfter}`);
+  // Sub-second or just-elapsed finite transient resetAt must clamp to 1s (never fall back to 24h UTC midnight).
+  const resetMs = Date.parse(transientState.resetAt);
+  assert.equal(retryAfterSecondsForReset(transientState.resetAt, resetMs - 500), 1);
+  assert.equal(retryAfterSecondsForReset(transientState.resetAt, resetMs + 5), 1);
+  // Failed transient probe expires cleanly instead of pinning /health/ready until UTC midnight.
+  assert.equal(
+    peekBudget(transientStore, {}, at0030 + (TRANSIENT_RETRY_AFTER_SECONDS + 20) * 1000).mode,
+    "normal",
+  );
+
+  // 2. Genuine daily quota exhaustion at 00:00:30 UTC -> UTC midnight reset (86370s).
+  const quotaStore = new MemoryStore();
+  quotaStore.probeWriteReadiness = async () => ({ ok: false, category: "quota_exceeded" });
+  const quotaState = await checkBudget(quotaStore, {}, at0030);
+  assert.equal(quotaState.mode, "auth_only");
+  assert.equal(retryAfterSecondsForReset(quotaState.resetAt, at0030), 86370);
+
+  // 3. Mid-exchange transient D1 throw in handleToken returns short Retry-After (inside 60s receipt window).
+  const base = new MemoryStore();
+  await base.ensureBootstrap();
+  const issued = await base.issueTokens("client_ownmesh_cli", "prin_dev", "ownmesh.read");
+  const transientFault = new Proxy(base, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver) as unknown;
+      if (typeof value === "function" && String(prop) === "rotateRefresh") {
+        return () => {
+          throw new Error("D1_ERROR: database is busy");
+        };
+      }
+      return typeof value === "function" ? (value as (...args: never[]) => unknown).bind(target) : value;
+    },
+  });
+  const res = await handleToken(
+    new Request("https://cp.test/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: "client_ownmesh_cli",
+        refresh_token: issued.refresh_token,
+      }),
+    }),
+    transientFault,
+  );
+  assert.equal(res.status, 503);
+  const retryHeader = Number(res.headers.get("retry-after"));
+  assert.ok(retryHeader >= 1 && retryHeader <= 30, `expected <=30s Retry-After, got ${retryHeader}`);
+  const body = (await res.json()) as { reason: string; retry_after_seconds: number };
+  assert.equal(body.reason, "d1_unavailable");
+  assert.equal(body.retry_after_seconds, retryHeader);
+
+  // 4. /health/ready exposes budget_source so callers distinguish default vs probe vs env.
+  const readyStore = new MemoryStore();
+  __setTestStore(readyStore);
+  try {
+    const r = await worker.fetch(new Request("https://cp.test/health/ready"), readyEnv(), ctx);
+    const rBody = (await r.json()) as { budget_source: string };
+    assert.equal(rBody.budget_source, "default");
   } finally {
     __setTestStore(null);
   }

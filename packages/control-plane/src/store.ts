@@ -1426,6 +1426,16 @@ export class MemoryStore implements ControlPlaneStore {
       ...(rec.resource !== undefined ? { resource: rec.resource } : {}),
     };
 
+    // Check and commit audit + token + code consumption atomically (mirrors redeemDeviceCode).
+    this.appendAuditEvent({
+      id: randomId("aud_"),
+      tenant_id: principalRecord.tenant_id,
+      principal_id: rec.principal_id,
+      kind: "oauth.token_issued",
+      summary: "authorization_code exchange",
+      created_at: nowIso(),
+      meta: { client_id: rec.client_id, grant: "authorization_code" },
+    });
     rec.used = true;
     this.authCodes.set(input.code, rec);
     this.tokensByAccess.set(access, token);
@@ -1569,16 +1579,25 @@ export class MemoryStore implements ControlPlaneStore {
       };
     }
 
-    // Rotate synchronously before the first await. This makes the update
-    // (old token marked used, successor published, and receipt stored) appear
-    // atomic to concurrent callers on the same isolate.
+    // Rotate synchronously before the first await. Append audit first so
+    // an audit-quota error never consumes the refresh token or emits a successor.
+    const principalRecord = this.principals.get(old.principal);
+    const tenantId = principalRecord?.tenant_id ?? DEFAULT_TENANT;
+    this.appendAuditEvent({
+      id: randomId("aud_"),
+      tenant_id: tenantId,
+      principal_id: old.principal,
+      kind: "oauth.refresh_rotated",
+      summary: "refresh token rotated",
+      created_at: nowIso(now),
+      meta: { family: old.refresh_family },
+    });
     old.refresh_used = true;
     old.revoked = true;
     this.tokensByAccess.set(access, old);
     this.accessByRefresh.delete(refreshToken);
     this.usedRefresh.set(refreshToken, old.refresh_family);
 
-    const principalRecord = this.principals.get(old.principal);
     const nextAccess = randomToken("atk_");
     const nextRefresh = randomToken("rtk_");
     const expiresAt = now + ACCESS_TOKEN_TTL_MS;
@@ -1594,7 +1613,7 @@ export class MemoryStore implements ControlPlaneStore {
       revoked: this.compromisedRefreshFamilies.has(old.refresh_family),
       refresh_family: old.refresh_family,
       refresh_used: false,
-      tenant_id: principalRecord?.tenant_id ?? DEFAULT_TENANT,
+      tenant_id: tenantId,
       ...(old.resource !== undefined ? { resource: old.resource } : {}),
     };
     this.tokensByAccess.set(nextAccess, next);
@@ -3163,6 +3182,7 @@ export class SqlStore implements ControlPlaneStore {
       return { status: "invalid_grant" };
     }
 
+    await this.compactAuditEvents(row.tenant_id);
     const access = randomToken("atk_");
     const refresh = randomToken("rtk_");
     const family = randomToken("fam_");
@@ -3171,11 +3191,14 @@ export class SqlStore implements ControlPlaneStore {
     const accessHash = await sha256Hex(access);
     const refreshHash = await sha256Hex(refresh);
     const createdAt = nowIso();
+    const auditSummary = boundAuditSummary(
+      `authorization_code exchange | ${JSON.stringify({ client_id: row.client_id, grant: "authorization_code" })}`,
+    );
     type BatchResult = { meta?: { changes?: number }; success?: boolean };
 
     // The unique auth_code_hash binds exactly one token family to the code.
-    // D1 batch is transactional: if token persistence fails, the subsequent
-    // code-consumption update and the token insert both roll back.
+    // D1 batch is transactional: token insert, code consumption, and audit
+    // commit or roll back together (mirrors redeemDeviceCode).
     let results: BatchResult[];
     try {
       results = await this.batchStatements<BatchResult>("oauth.code.redeem", [
@@ -3190,10 +3213,11 @@ export class SqlStore implements ControlPlaneStore {
            JOIN oauth_clients c ON c.client_id = ac.client_id AND c.tenant_id = p.tenant_id
            WHERE ac.code_hash = ? AND ac.used = 0 AND ac.expires_at > ?
              AND ac.client_id = ? AND ac.redirect_uri = ?
-             AND ac.code_challenge = ? AND ac.code_challenge_method = 'S256'`,
+             AND ac.code_challenge = ? AND ac.code_challenge_method = 'S256'
+             AND COALESCE((SELECT event_count FROM audit_event_tenant_counters WHERE tenant_id = p.tenant_id), 0) < ?`,
         ).bind(
           accessHash, refreshHash, family, nowIso(expiresAt), nowIso(refreshExpiresAt), createdAt,
-          codeHash, checkedAt, input.clientId, input.redirectUri, input.codeChallenge,
+          codeHash, checkedAt, input.clientId, input.redirectUri, input.codeChallenge, this.auditLimit,
         ),
         this.db.prepare(
           `UPDATE oauth_auth_codes SET used = 1
@@ -3206,6 +3230,17 @@ export class SqlStore implements ControlPlaneStore {
              )`,
         ).bind(
           codeHash, checkedAt, input.clientId, input.redirectUri, input.codeChallenge,
+          codeHash, accessHash,
+        ),
+        this.db.prepare(
+          `INSERT INTO audit_events (id, tenant_id, principal_id, kind, summary, created_at)
+           SELECT ?, ?, ?, 'oauth.token_issued', ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM oauth_tokens
+             WHERE auth_code_hash = ? AND access_token_hash = ?
+           )`,
+        ).bind(
+          randomId("aud_"), row.tenant_id, row.principal_id, auditSummary, createdAt,
           codeHash, accessHash,
         ),
       ]);
@@ -3222,7 +3257,14 @@ export class SqlStore implements ControlPlaneStore {
 
     const tokenInserted = Number(results[0]?.meta?.changes ?? 0) === 1;
     const codeConsumed = Number(results[1]?.meta?.changes ?? 0) === 1;
-    if (!tokenInserted || !codeConsumed) return { status: "invalid_grant" };
+    const audited = Number(results[2]?.meta?.changes ?? 0) === 1;
+    if (!tokenInserted || !codeConsumed || !audited) {
+      const count = await this.db.prepare(
+        `SELECT event_count FROM audit_event_tenant_counters WHERE tenant_id = ?`,
+      ).bind(row.tenant_id).first<number>("event_count");
+      if (Number(count) >= this.auditLimit) throw new Error("audit_event_quota_exceeded");
+      return { status: "invalid_grant" };
+    }
 
     const record: AuthCodeRecord = {
       code: input.code,
@@ -3410,6 +3452,7 @@ export class SqlStore implements ControlPlaneStore {
     }
     if (row.revoked) return { ok: false, error: "invalid_grant" };
 
+    await this.compactAuditEvents(row.tenant_id);
     // Precompute successor material before the batch (same defaults as issueTokens).
     const access = randomToken("atk_");
     const refresh = randomToken("rtk_");
@@ -3421,6 +3464,9 @@ export class SqlStore implements ControlPlaneStore {
     const expiresAtIso = nowIso(expiresAt);
     const refreshExpiresAtIso = nowIso(refreshExpiresAt);
     const fam = row.refresh_family;
+    const auditSummary = boundAuditSummary(
+      `refresh token rotated | ${JSON.stringify({ family: fam })}`,
+    );
     const encrypted = await encryptRefreshReceipt(
       { access_token: access, refresh_token: refresh },
       refreshToken,
@@ -3430,7 +3476,8 @@ export class SqlStore implements ControlPlaneStore {
 
     type BatchResult = { meta?: { changes?: number }; success?: boolean };
     // The successor INSERT claims the still-unused token. All subsequent
-    // writes depend on the unique access hash generated by this attempt.
+    // writes (including audit) depend on the unique access hash generated by
+    // this attempt and commit or roll back atomically in one D1 batch.
     const batchResults = await this.batchStatements<BatchResult>("oauth.token.rotate_batch", [
       this.db.prepare(
         `DELETE FROM refresh_rotation_receipts
@@ -3459,8 +3506,9 @@ export class SqlStore implements ControlPlaneStore {
                AND cur.refresh_token_hash != ot.refresh_token_hash
                AND cur.refresh_used = 0
                AND cur.revoked = 0
-           )`,
-      ).bind(accessHash, newRefreshHash, expiresAtIso, refreshExpiresAtIso, ts, refreshHash, now),
+           )
+           AND COALESCE((SELECT event_count FROM audit_event_tenant_counters WHERE tenant_id = ?), 0) < ?`,
+      ).bind(accessHash, newRefreshHash, expiresAtIso, refreshExpiresAtIso, ts, refreshHash, now, row.tenant_id, this.auditLimit),
       this.db.prepare(
         `INSERT INTO used_refresh_tokens (refresh_token_hash, refresh_family, used_at)
          SELECT refresh_token_hash, refresh_family, ? FROM oauth_tokens
@@ -3501,11 +3549,22 @@ export class SqlStore implements ControlPlaneStore {
         receiptExpiresAtIso,
         accessHash,
       ),
+      this.db.prepare(
+        `INSERT INTO audit_events (id, tenant_id, principal_id, kind, summary, created_at)
+         SELECT ?, ?, ?, 'oauth.refresh_rotated', ?, ?
+         WHERE EXISTS (SELECT 1 FROM oauth_tokens WHERE access_token_hash = ? AND revoked = 0)`,
+      ).bind(randomId("aud_"), row.tenant_id, row.principal_id, auditSummary, ts, accessHash),
     ]);
 
     if (batchResults.slice(1).some((result) => Number(result?.meta?.changes ?? 0) !== 1)) {
       const usedFamily = await this.#usedRefreshFamily(refreshHash);
-      if (!usedFamily) return { ok: false, error: "invalid_grant" };
+      if (!usedFamily) {
+        const count = await this.db.prepare(
+          `SELECT event_count FROM audit_event_tenant_counters WHERE tenant_id = ?`,
+        ).bind(row.tenant_id).first<number>("event_count");
+        if (Number(count) >= this.auditLimit) throw new Error("audit_event_quota_exceeded");
+        return { ok: false, error: "invalid_grant" };
+      }
       const winner = usedFamily === row.refresh_family ? await this.#lookupRefreshReceipt(refreshToken, refreshHash, row) : null;
       if (winner) return { ok: true, token: winner };
       return this.#revokeReusedRefresh(row.refresh_family, row.principal_id);
