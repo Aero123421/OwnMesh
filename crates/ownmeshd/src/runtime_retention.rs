@@ -180,7 +180,7 @@ pub(super) fn load_and_quarantine_approvals(
         let Some(value) = parsed.get(&key) else {
             continue;
         };
-        if let Err(reason) = validate_approval_entry_budget(&key, value) {
+        if let Err(reason) = validate_approval_write_budget(&key, value) {
             if let Some(removed) = parsed.remove(&key) {
                 quarantined_ids.push(key.clone());
                 quarantined_meta.push(json!({

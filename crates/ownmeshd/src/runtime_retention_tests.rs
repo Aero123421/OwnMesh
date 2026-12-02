@@ -349,3 +349,69 @@ fn f01_borderline_decided_record_drops_result_when_compact_summary_still_exceeds
     assert!(record.result.is_none(), "must fall back to result=None");
     assert!(validate_approval_entry_budget(&id, &record).is_ok());
 }
+
+#[tokio::test]
+async fn f01_startup_quarantines_legacy_headroom_pending_without_poisoning_writes() {
+    let dir = owner_tempdir();
+    let paths = ownmesh_config::OwnMeshPaths::for_base(dir.path());
+    std::fs::create_dir_all(&paths.state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let (good_id, good_rec) = approval("apr_good_small", "pending", None);
+    let (headroom_id, mut headroom_rec) = approval("apr_legacy_headroom", "pending", None);
+    headroom_rec.request = PendingRequest::FsWrite(
+        serde_json::from_value(json!({
+            "path": "/tmp/headroom-legacy.txt",
+            "content": "H".repeat(64_000),
+        }))
+        .unwrap(),
+    );
+    let (oversized_id, mut oversized_rec) = approval("apr_legacy_80k", "pending", None);
+    oversized_rec.request = PendingRequest::FsWrite(
+        serde_json::from_value(json!({
+            "path": "/tmp/oversized-legacy.txt",
+            "content": "O".repeat(80_000),
+        }))
+        .unwrap(),
+    );
+    // Sanity check: headroom_rec is in (63,488, 65,536] (passes 64 KiB, fails pending headroom).
+    assert!(validate_approval_entry_budget(&headroom_id, &headroom_rec).is_ok());
+    assert!(validate_approval_write_budget(&headroom_id, &headroom_rec).is_err());
+
+    let mut seeded = HashMap::new();
+    seeded.insert(good_id.clone(), good_rec);
+    seeded.insert(headroom_id.clone(), headroom_rec);
+    seeded.insert(oversized_id.clone(), oversized_rec);
+    std::fs::write(
+        paths
+            .state_dir
+            .join(super::super::state_inventory::APPROVALS_FILE),
+        serde_json::to_vec_pretty(&seeded).unwrap(),
+    )
+    .unwrap();
+
+    let mut reopened = crate::runtime::DaemonRuntime::open(&paths)
+        .expect("daemon must open and quarantine legacy headroom-band pending entry");
+    assert!(reopened.approval_exists_for_test(&good_id));
+    assert!(!reopened.approval_exists_for_test(&headroom_id));
+    assert!(!reopened.approval_exists_for_test(&oversized_id));
+
+    // Subsequent unrelated small approval writes must not be poisoned.
+    let requester = ownmesh_ipc::ClientIdentity::new("client:remote:t:alice", "test");
+    reopened
+        .dispatch(
+            ownmesh_ipc::methods::OPS_FS_WRITE,
+            Some(json!({
+                "workspace_id": "ws_default",
+                "path": "after-quarantine.txt",
+                "content": "ok",
+            })),
+            &requester,
+        )
+        .await
+        .expect("subsequent small approval must persist cleanly after quarantine");
+}
