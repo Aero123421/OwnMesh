@@ -1252,6 +1252,15 @@ export class DeviceRoomRouter {
         }
         const { payload: normalized, capability, action } = client;
         this.pruneExpiredPending();
+        if (this.pending.has(pendingKey)) {
+          this.sendError(
+            sessionId,
+            "OWNMESH_E_OPERATION_ID_CONFLICT",
+            "operation_id is already in use",
+            pendingKey,
+          );
+          return { ok: false, error: "operation_id_conflict" };
+        }
         if (this.pending.size >= MAX_PENDING_OPERATIONS) {
           this.sendError(sessionId, "OWNMESH_E_PENDING_LIMIT", "too many pending operations", pendingKey);
           return { ok: false, error: "pending_limit" };
@@ -3447,32 +3456,88 @@ export class DeviceRoom {
         this.failClosedAll("storage unavailable", 1013);
         return;
       }
-      try {
-        const store = createStore(this.env);
-        const device = await store.getDevice(this.deviceId);
-        const principalId = att?.principal_id ?? device?.principal_id;
-        const tenantId = att?.tenant_id ?? device?.tenant_id;
-        if (
-          !device ||
-          !principalId ||
-          !tenantId ||
-          principalId !== device.principal_id ||
-          tenantId !== device.tenant_id
-        ) {
-          this.router.rollbackDeferredDispatch(deferred);
-          this.router.sendError(
-            sessionId,
-            "OWNMESH_E_UNAUTHORIZED",
-            "client session identity does not match device owner",
-            clientOp.operation_id,
-          );
-          result.deferred_dispatch = undefined;
-          result.client_operation = undefined;
-        } else {
-          const { ops } = await this.deviceOpStore();
-          const existing = await ops.get(clientOp.operation_id);
-          if (existing) {
+      if (!att?.principal_id || !att?.tenant_id) {
+        this.router.rollbackDeferredDispatch(deferred);
+        this.router.sendError(
+          sessionId,
+          "OWNMESH_E_UNAUTHORIZED",
+          "client session identity is missing",
+          clientOp.operation_id,
+        );
+        result.deferred_dispatch = undefined;
+        result.client_operation = undefined;
+      } else {
+        try {
+          const store = createStore(this.env);
+          const device = await store.getDevice(this.deviceId);
+          if (
+            !device ||
+            att.principal_id !== device.principal_id ||
+            att.tenant_id !== device.tenant_id
+          ) {
             this.router.rollbackDeferredDispatch(deferred);
+            this.router.sendError(
+              sessionId,
+              "OWNMESH_E_UNAUTHORIZED",
+              "client session identity does not match device owner",
+              clientOp.operation_id,
+            );
+            result.deferred_dispatch = undefined;
+            result.client_operation = undefined;
+          } else {
+            const { ops } = await this.deviceOpStore();
+            const existing = await ops.get(clientOp.operation_id);
+            if (existing) {
+              this.router.rollbackDeferredDispatch(deferred);
+              this.router.sendError(
+                sessionId,
+                "OWNMESH_E_OPERATION_ID_CONFLICT",
+                "operation_id is already in use",
+                clientOp.operation_id,
+              );
+              result.deferred_dispatch = undefined;
+              result.client_operation = undefined;
+            } else {
+              const ts = nowIso();
+              await ops.put({
+                operation_id: clientOp.operation_id,
+                tenant_id: att.tenant_id,
+                principal_id: att.principal_id,
+                device_id: this.deviceId,
+                tool: clientOp.tool,
+                status: "pending",
+                summary: "client WebSocket read routed to device",
+                data: {
+                  tool: clientOp.tool,
+                  capability: clientOp.capability,
+                  action: clientOp.action,
+                  source: "ws_client",
+                },
+                truncated: false,
+                next_cursor: null,
+                approval_required: false,
+                warnings: [],
+                correlation_id: clientOp.operation_id,
+                payload_hash: null,
+                idempotency_key: null,
+                workspace_id: clientOp.workspace_id,
+                expires_at: clientOp.expires_at,
+                claim_version: 1,
+                action: {
+                  capability: clientOp.capability,
+                  action: clientOp.action,
+                  ...(clientOp.workspace_id ? { workspace_id: clientOp.workspace_id } : {}),
+                },
+                policy_authority: "ownmesh_device",
+                created_at: ts,
+                updated_at: ts,
+              });
+            }
+          }
+        } catch (err) {
+          this.router.rollbackDeferredDispatch(deferred);
+          const detail = err instanceof Error ? err.message : String(err);
+          if (detail.startsWith("mcp_operation_exists:")) {
             this.router.sendError(
               sessionId,
               "OWNMESH_E_OPERATION_ID_CONFLICT",
@@ -3481,49 +3546,21 @@ export class DeviceRoom {
             );
             result.deferred_dispatch = undefined;
             result.client_operation = undefined;
+          } else if (detail.startsWith("mcp_operation_quota_exceeded")) {
+            this.router.sendError(
+              sessionId,
+              "OWNMESH_E_MCP_OP_QUOTA",
+              "tenant MCP operation quota exceeded",
+              clientOp.operation_id,
+            );
+            result.deferred_dispatch = undefined;
+            result.client_operation = undefined;
           } else {
-            const ts = nowIso();
-            await ops.put({
-              operation_id: clientOp.operation_id,
-              tenant_id: tenantId,
-              principal_id: principalId,
-              device_id: this.deviceId,
-              tool: clientOp.tool,
-              status: "pending",
-              summary: "client WebSocket read routed to device",
-              data: {
-                tool: clientOp.tool,
-                capability: clientOp.capability,
-                action: clientOp.action,
-                source: "ws_client",
-              },
-              truncated: false,
-              next_cursor: null,
-              approval_required: false,
-              warnings: [],
-              correlation_id: clientOp.operation_id,
-              payload_hash: null,
-              idempotency_key: null,
-              workspace_id: clientOp.workspace_id,
-              expires_at: clientOp.expires_at,
-              claim_version: 1,
-              action: {
-                capability: clientOp.capability,
-                action: clientOp.action,
-                ...(clientOp.workspace_id ? { workspace_id: clientOp.workspace_id } : {}),
-              },
-              policy_authority: "ownmesh_device",
-              created_at: ts,
-              updated_at: ts,
-            });
+            this.storageBroken = true;
+            this.failClosedAll("storage unavailable", 1013);
+            return;
           }
         }
-      } catch (err) {
-        this.router.rollbackDeferredDispatch(deferred);
-        this.storageBroken = true;
-        const detail = err instanceof Error ? err.message : String(err);
-        this.failClosedAll(`storage unavailable: ${detail}`.slice(0, 120), 1013);
-        return;
       }
     }
 

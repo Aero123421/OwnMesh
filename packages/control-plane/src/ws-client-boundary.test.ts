@@ -231,7 +231,11 @@ test("#338/#372: a critical frame revalidates credentials exactly once", async (
   doRoom.deviceId = "dev_reval_0001";
   doRoom.router.deviceId = "dev_reval_0001";
   const agent = mockSocket(attachment("agent", "dev_reval_0001", "ags_reval", agentHash));
-  const client = mockSocket(attachment("client", "dev_reval_0001", "cls_reval", clientHash, { scope: FULL }));
+  const client = mockSocket(attachment("client", "dev_reval_0001", "cls_reval", clientHash, {
+    scope: FULL,
+    principal_id: ROOM_PRINCIPAL,
+    tenant_id: DEFAULT_TENANT,
+  }));
   attach(doRoom, agent);
   attach(doRoom, client);
   let calls = 0;
@@ -550,4 +554,105 @@ test("f07: role=client WebSocket read creates backing operation row and receives
   assert.equal(forgedReply.type, "error");
   assert.equal(forgedReply.payload.code, "OWNMESH_E_RESULT_REJECTED");
   assert.equal(forgedReply.payload.message, "unknown_operation");
+});
+
+test("f07: client WS collision with live /mcp op preserves /mcp pending; put conflict/quota never bricks DeviceRoom", async () => {
+  const deviceId = "dev_ws_safe_f07";
+  const { doRoom, store, agentHash, clientHash } = await room(deviceId);
+  doRoom.deviceId = deviceId;
+  doRoom.router.deviceId = deviceId;
+  const agent = mockSocket(attachment("agent", deviceId, "ags_safe", agentHash));
+  const client = mockSocket(attachment("client", deviceId, "cls_safe", clientHash, {
+    scope: FULL,
+    principal_id: ROOM_PRINCIPAL,
+    tenant_id: DEFAULT_TENANT,
+  }));
+  attach(doRoom, agent);
+  attach(doRoom, client);
+
+  // 1. Seed a live in-flight /mcp operation in router.pending.
+  const mcpOpId = "op_live_mcp_1";
+  const now = Date.now();
+  const expiresAt = new Date(now + 60_000).toISOString();
+  await store.putMcpOperation({
+    operation_id: mcpOpId,
+    tenant_id: DEFAULT_TENANT,
+    principal_id: ROOM_PRINCIPAL,
+    device_id: deviceId,
+    tool: "ownmesh_workspace_list",
+    status: "pending",
+    summary: "routed via mcp",
+    data: {},
+    truncated: false,
+    next_cursor: null,
+    approval_required: false,
+    warnings: [],
+    correlation_id: mcpOpId,
+    expires_at: expiresAt,
+    policy_authority: "ownmesh_device",
+    created_at: new Date(now).toISOString(),
+    updated_at: new Date(now).toISOString(),
+  });
+  doRoom.router.pending.set(mcpOpId, {
+    correlation_id: mcpOpId,
+    type: "workspace.list",
+    from_session: "http",
+    created_at: now,
+    expires_at: expiresAt,
+    payload: { operation_id: mcpOpId },
+    dispatch_count: 1,
+  });
+
+  // Client WS attempts to reuse the live /mcp correlation_id -> rejected without clobbering /mcp pending.
+  await doRoom.webSocketMessage(
+    client as unknown as WebSocket,
+    JSON.stringify(envelope("cls_safe", "operation.request", deviceId, { op: "ownmesh_workspace_list" }, mcpOpId)),
+  );
+  const conflictErr = JSON.parse(client.sent.at(-1)!) as DeviceEnvelope;
+  assert.equal(conflictErr.type, "error");
+  assert.equal(conflictErr.payload.code, "OWNMESH_E_OPERATION_ID_CONFLICT");
+  assert.equal(doRoom.router.pending.get(mcpOpId)?.from_session, "http", "live /mcp pending preserved");
+  assert.equal(agent.sent.length, 0);
+
+  // Agent can still complete the original /mcp operation cleanly.
+  await doRoom.webSocketMessage(
+    agent as unknown as WebSocket,
+    JSON.stringify(envelope("ags_safe", "operation.result", deviceId, {
+      operation_contract: "ownmesh.operation/1.0",
+      operation_id: mcpOpId,
+      status: "completed",
+      result: { workspaces: [] },
+    }, mcpOpId)),
+  );
+  assert.equal((await store.getMcpOperation(mcpOpId))?.status, "completed");
+
+  // 2. ops.put throwing mcp_operation_exists / mcp_operation_quota_exceeded returns per-client
+  //    error without setting storageBroken or closing the Agent socket.
+  const targetRoom = doRoom as unknown as {
+    deviceOpStore: () => Promise<{ ops: { get: (id: string) => Promise<null>; put: () => Promise<void> }; tenantId: string }>;
+  };
+  for (const [errMsg, expectedCode, opId] of [
+    ["mcp_operation_exists:race", "OWNMESH_E_OPERATION_ID_CONFLICT", "op_race_exists"],
+    ["mcp_operation_quota_exceeded:tenant=ten_default", "OWNMESH_E_MCP_OP_QUOTA", "op_race_quota"],
+  ] as const) {
+    targetRoom.deviceOpStore = async () => ({
+      tenantId: DEFAULT_TENANT,
+      ops: {
+        get: async () => null,
+        put: async () => {
+          throw new Error(errMsg);
+        },
+      },
+    });
+    await doRoom.webSocketMessage(
+      client as unknown as WebSocket,
+      JSON.stringify(envelope("cls_safe", "operation.request", deviceId, { op: "ownmesh_workspace_list" }, opId)),
+    );
+    const errFrame = JSON.parse(client.sent.at(-1)!) as DeviceEnvelope;
+    assert.equal(errFrame.type, "error");
+    assert.equal(errFrame.payload.code, expectedCode);
+    assert.equal(doRoom.isStorageBroken, false, `${expectedCode} must not brick DeviceRoom`);
+    assert.equal(agent.closed, null, `${expectedCode} must not disconnect Agent`);
+    assert.equal(doRoom.router.pending.has(opId), false, "staged pending rolled back");
+  }
 });

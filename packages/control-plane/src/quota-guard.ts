@@ -69,6 +69,9 @@ export function retryAfterSecondsForReset(resetAt?: string, nowMs = Date.now()):
     if (Number.isFinite(parsed)) {
       const diff = Math.floor((parsed - nowMs) / 1000);
       if (diff > 0) return Math.min(86400, diff);
+      // Sub-second or just-elapsed finite reset (e.g. final 1s of a 15s transient
+      // window): clamp to 1s instead of falling through to 24h UTC midnight.
+      return 1;
     }
   }
   return Math.min(86400, secondsUntilUtcReset(nowMs));

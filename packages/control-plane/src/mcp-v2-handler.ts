@@ -13,7 +13,7 @@
  */
 import {
   handleMcp, mcpBearerChallenge, MCP_MODERN_PROTOCOL_VERSION, MCP_SUPPORTED_PROTOCOL_VERSIONS,
-  modernizeMcpResponse, supportsMcpProtocolVersion, validateModernRequest,
+  modernizeMcpResponse, readDispatchOutbox, supportsMcpProtocolVersion, validateModernRequest,
   type McpHandleOptions, type OperationRouter,
 } from "./mcp.ts";
 import { D1OperationStore } from "./operation-store.ts";
@@ -210,13 +210,6 @@ const CONTROL_PLANE_ONLY_V2_LEGACY_ROUTES = new Set([
   "ownmesh_cancel_operation",
 ]);
 
-function readOutboxState(data: Record<string, unknown> | undefined): string | undefined {
-  const raw = data?.__dispatch_outbox;
-  return raw && typeof raw === "object" && typeof (raw as { state?: unknown }).state === "string"
-    ? (raw as { state: string }).state
-    : undefined;
-}
-
 function precheckControlPlaneUntrustedArgs(legacy: string, args: Record<string, unknown>): boolean {
   if (legacy === "ownmesh_get_operation") {
     return typeof args.operation_id === "string" && args.operation_id.trim().length > 0;
@@ -294,7 +287,7 @@ async function prepareV2SecurityGate(
         deviceId,
         idempotencyKey: idem,
       });
-      hasDispatchedCandidate = Boolean(prior && prior.tool === route.legacy && readOutboxState(prior.data) !== "pending");
+      hasDispatchedCandidate = Boolean(prior && prior.tool === route.legacy && readDispatchOutbox(prior.data)?.state !== "pending");
     }
     if (!hasDispatchedCandidate) {
       return { ...noGate, blocked: freshApprovalRequired("grant_read_untrusted_device_output", "obtain_fresh_oauth_grant") };

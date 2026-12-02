@@ -294,6 +294,10 @@ test("f04: transient D1 outage uses bounded short Retry-After while daily quota 
   const transientRetryAfter = retryAfterSecondsForReset(transientState.resetAt, at0030);
   assert.equal(transientRetryAfter, TRANSIENT_RETRY_AFTER_SECONDS);
   assert.ok(transientRetryAfter > 0 && transientRetryAfter <= 30, `expected bounded short Retry-After, got ${transientRetryAfter}`);
+  // Sub-second or just-elapsed finite transient resetAt must clamp to 1s (never fall back to 24h UTC midnight).
+  const resetMs = Date.parse(transientState.resetAt);
+  assert.equal(retryAfterSecondsForReset(transientState.resetAt, resetMs - 500), 1);
+  assert.equal(retryAfterSecondsForReset(transientState.resetAt, resetMs + 5), 1);
   // Failed transient probe expires cleanly instead of pinning /health/ready until UTC midnight.
   assert.equal(
     peekBudget(transientStore, {}, at0030 + (TRANSIENT_RETRY_AFTER_SECONDS + 20) * 1000).mode,

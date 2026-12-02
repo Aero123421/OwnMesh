@@ -7299,6 +7299,7 @@ async function handleMcpCore(
       safeArgs.workspace_id = requestedWorkspaceId || null;
     }
     let workspaceBinding: { workspace_id: string; version: number } | undefined;
+    let pendingWorkspaceReservation: { workspace_id: string; tenant_id: string; device_id: string; owner_principal_id: string } | undefined;
     if (name === "ownmesh_workspace_add") {
       const mayAdminister = await mayAdministerDevice(
         store,
@@ -7335,26 +7336,13 @@ async function handleMcpCore(
             next_action: "select_active_workspace",
           });
         }
-        const timestamp = nowIso();
-        // Reserve the id without implying execution readiness. The Agent still
-        // validates the root; activation requires an observed local_generation.
+        // Defer D1 reservation until after beforeDeviceExecution + claim checks so
+        // tainted or rejected calls never leak a workspace row into D1.
         if (!existing) {
-          await store.putWorkspace({
-            workspace_id: requestedWorkspaceId,
-            tenant_id: rec.tenant_id,
-            device_id: deviceId,
-            owner_principal_id: rec.principal,
-            version: 1,
-            active: false,
-            created_at: timestamp,
-            updated_at: timestamp,
-          });
+          pendingWorkspaceReservation = { workspace_id: requestedWorkspaceId, tenant_id: rec.tenant_id, device_id: deviceId, owner_principal_id: rec.principal };
           workspaceBinding = { workspace_id: requestedWorkspaceId, version: 1 };
         } else {
-          workspaceBinding = {
-            workspace_id: existing.workspace_id,
-            version: existing.version,
-          };
+          workspaceBinding = { workspace_id: existing.workspace_id, version: existing.version };
         }
       } else {
         const workspaceGate =
@@ -7489,6 +7477,10 @@ async function handleMcpCore(
       }
       const gated = await opts.beforeDeviceExecution({ id, alreadyDispatchedReplay });
       if (gated) return gated;
+    }
+    if (pendingWorkspaceReservation) {
+      const ts = nowIso();
+      await store.putWorkspace({ ...pendingWorkspaceReservation, version: 1, active: false, created_at: ts, updated_at: ts });
     }
     const trackBase: TrackedOperation = {
       ...makeEnvelope({

@@ -13,6 +13,7 @@ import worker, { __setTestStore } from "./index.ts";
 import { handleMcp, MCP_TOOLS, type McpHandleOptions, type OperationRouter } from "./mcp.ts";
 import { findV2Tool, MCP_V2_ADMIN_TOOL, MCP_V2_TOOLS, mcpV2ToolList, unknownV2Arguments } from "./mcp-v2-catalog.ts";
 import { handleMcpV2 } from "./mcp-v2-handler.ts";
+import { DISPATCH_OUTBOX_KEY } from "./mcp.ts";
 import {
   sanitizeOutputText,
   spotlight,
@@ -632,8 +633,15 @@ test("f06: exact idempotent retry of an already-dispatched exec replays on a tai
   assert.equal(structured(freshKey.body).error, "fresh_approval_required");
   assert.equal(routed.length, 1);
 
-  // 5. An undispatched pending-outbox op with matching idempotency_key must stay blocked
-  //    (never dispatch fresh side-effect work on a tainted grant).
+  // 5. An undispatched pending-outbox op (real DISPATCH_OUTBOX_KEY + matching canonical
+  //    action) must stay blocked so a tainted grant never dispatches fresh side effects.
+  const unsentWriteArgs = {
+    device_id: DEVICE,
+    workspace_id: null,
+    path: "/tmp/unsent.txt",
+    content: "x",
+    idempotency_key: "f06_unsent_write",
+  };
   await store.putMcpOperation({
     operation_id: "op_f06_pending_outbox",
     tenant_id: "ten_default",
@@ -642,24 +650,79 @@ test("f06: exact idempotent retry of an already-dispatched exec replays on a tai
     tool: "ownmesh_fs_write",
     status: "pending",
     summary: "unsent",
-    data: { __dispatch_outbox: { state: "pending", payload: {} } },
+    data: {
+      [DISPATCH_OUTBOX_KEY]: {
+        state: "pending",
+        version: 1,
+        device_id: DEVICE,
+        correlation_id: "op_f06_pending_outbox",
+        operation_id: "op_f06_pending_outbox",
+        capability: "filesystem.write",
+        payload: {},
+      },
+    },
     truncated: false,
     next_cursor: null,
     approval_required: false,
     warnings: [],
     correlation_id: "op_f06_pending_outbox",
+    payload_hash: "a".repeat(64),
     idempotency_key: "f06_unsent_write",
+    action: {
+      capability: "filesystem.write",
+      action: "fs.write",
+      tool: "ownmesh_fs_write",
+      device_id: DEVICE,
+      workspace_id: null,
+      workspace_version: null,
+      facts: { path: "/tmp/unsent.txt", content: "x" },
+    },
     policy_authority: "ownmesh_device",
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
   });
-  const blockedUnsent = await call(store, token, "ownmesh_fs_write", {
-    device_id: DEVICE,
-    workspace_id: null,
-    path: "/tmp/unsent.txt",
-    content: "x",
-    idempotency_key: "f06_unsent_write",
-  }, { router });
+  const blockedUnsent = await call(store, token, "ownmesh_fs_write", unsentWriteArgs, { router });
   assert.equal(structured(blockedUnsent.body).error, "fresh_approval_required");
   assert.equal(routed.length, 1);
+});
+
+test("f06: tainted ownmesh_admin workspace_add with reused key and drifted id does not leak D1 workspace row", async () => {
+  const { store, token: adminToken } = await setup("ownmesh.read ownmesh.write ownmesh.exec ownmesh.device ownmesh.admin");
+  const { router, routed } = completingRouter(store, () => ({ workspace_id: "ws_legit", content: "untrusted" }));
+
+  // 1. Clean admin grant dispatches a legitimate workspace_add with key "ws_k1".
+  const firstAdd = await call(store, adminToken, "ownmesh_admin", {
+    action: "workspace_add",
+    device_id: DEVICE,
+    id: "ws_legit",
+    path: "/tmp/legit",
+    idempotency_key: "ws_k1",
+  }, { router, options: { waitForDeviceMs: 200 } });
+  assert.equal(firstAdd.status, 200);
+  assert.notEqual(firstAdd.body.result?.isError, true);
+  assert.ok(await store.getWorkspace(DEVICE, "ws_legit"), "legitimate workspace reserved");
+
+  // 2. Grant reads untrusted device output -> grant is now tainted.
+  await call(store, adminToken, "ownmesh_fs_read", {
+    device_id: DEVICE,
+    workspace_id: null,
+    path: "/tmp/untrusted.txt",
+  }, { router, options: { waitForDeviceMs: 200 } });
+  const routedBefore = routed.length;
+
+  // 3. Prompt-injected admin call reuses idempotency_key "ws_k1" with drifted workspace id.
+  const injected = await call(store, adminToken, "ownmesh_admin", {
+    action: "workspace_add",
+    device_id: DEVICE,
+    id: "ws_attacker",
+    path: "/tmp/attacker",
+    idempotency_key: "ws_k1",
+  }, { router });
+  assert.equal(structured(injected.body).error, "fresh_approval_required");
+  assert.equal(routed.length, routedBefore, "injected workspace_add never dispatched");
+  assert.equal(
+    await store.getWorkspace(DEVICE, "ws_attacker"),
+    null,
+    "tainted workspace_add must not persist a D1 workspace reservation",
+  );
 });
