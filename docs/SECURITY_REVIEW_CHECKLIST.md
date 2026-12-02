@@ -205,7 +205,7 @@ Legend: ✅ covered by automated tests in v1.2.16 · ⚠ partial / best-effort �
 - [x] rollback/freeze/expired metadata を扱う ⏸ **W-§14**
 - [x] update channel switching を認証・監査する ⏸ **W-§14**
 - [x] dependency audit、license review、SBOM を自動化する  
-  **CI:** `.github/workflows/security.yml` weekly deep (`cargo-audit`, `pnpm audit`, `sbom-weekly`) + `release.yml` exact-SHA `sbom-release`; PR fast subset in `ci.yml` `security-fast`
+  **CI:** `.github/workflows/ci.yml` `dependency-audit`（lockfile/manifest/full 変更時に `cargo-audit` / `cargo-deny` / `pnpm audit` をブロック実行、`CI / security-required` 集約）+ `.github/workflows/release.yml` `dependency-audit-release` & exact-SHA `sbom-release` + `.github/workflows/security.yml` weekly deep (`cargo-audit`, `pnpm audit`, `sbom-weekly`)
 - [x] CI provenance と release signing key 管理を文書化する  
   **Docs:** ADR-0001; SECURITY.md
 
@@ -217,8 +217,8 @@ Legend: ✅ covered by automated tests in v1.2.16 · ⚠ partial / best-effort �
   **Tests:** `TelemetryConfig.crash_upload` default false; update settings crash_reports_opt_in false
 - [x] support bundle は送信前に preview/redaction 可能  
   **Tests:** `build_support_bundle` always `redacted: true`
-- [x] complete stdout/stderr と file body は標準で device のみに保存  
-  **Tests:** no default upload paths; telemetry flags off
+- [ ] complete stdout/stderr と file body は標準で device のみに保存 ⚠  
+  **Scope & data residency:** vendor telemetry と R2 file relay は標準 OFF、ローカル IPC / `ownmesh logs query` は本文を Control Plane へ送信しない。一方、リモート MCP 経由の通常 file read / command 出力（最大 256 KB）はリプレイ・べき等性のため運用者自身の Cloudflare D1/DO（`mcp_operations`）を通過・保存される（7日間の保持期限＋30日 tombstone で有界管理）。
 - [x] audit metadata retention/pruning が設定可能 ⚠  
   **Tests:** local hash-chained `audit.jsonl` (10 MiB x 5 rotation, 256-entry memory ring, pre-chain `audit.log` kept as `audit.legacy.log`, privilege-widening actions refused when unaudited: `runtime_audit_tests`); CP audit list APIs; pruning hooks best-effort
 - [x] Cloudflare logs に request body、command text、file content を出さない  

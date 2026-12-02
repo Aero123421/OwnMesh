@@ -60,6 +60,8 @@ ROOT_FULL_FILES = {
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "package.json",
+    "packages/control-plane/package.json",
+    "packages/ownmesh-schema/package.json",
 }
 
 # Workflow / planner changes force maximum scope.
@@ -169,6 +171,7 @@ RELEASE_PREFIXES = (
     "scripts/render_distribution.py",
     "scripts/generate_release_evidence.py",
     "scripts/generate_sbom.py",
+    "scripts/generate_third_party_notices.py",
     "scripts/verify_sbom.py",
     "integrations/",
     "installers/",
@@ -289,8 +292,8 @@ def plan_for_file_set(files: list[str], labels: set[str] | None = None) -> dict:
         return with_label_metadata(full_plan("label review-ready (full)", labels), labels)
     if any(f.startswith(WORKFLOW_PREFIXES) for f in files):
         return with_label_metadata(full_plan("workflow/planner change", labels), labels)
-    if ROOT_FULL_FILES.intersection(files):
-        return with_label_metadata(full_plan("root lock/toolchain/workspace change", labels), labels)
+    if ROOT_FULL_FILES.intersection(files) or any(f.endswith("/Cargo.toml") for f in files):
+        return with_label_metadata(full_plan("root/member lock, manifest, or toolchain change", labels), labels)
     selected: set[str] = set()
     docs_only = True
     for path in files:

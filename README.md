@@ -35,7 +35,7 @@ flowchart LR
   Local -. "Local IPC (MAC + Nonce)" .-> Broker
 ```
 
-*\*Cloud file relay (R2) is off by default; files, command output, and logs stay local unless explicitly transferred. See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the full crate and security-boundary map.*
+*\*Cloud file relay (R2) and vendor telemetry are off by default, and local IPC / `ownmesh logs query` stay on-device; normal remote MCP reads and command outputs (up to 256 KB) traverse and are retained in your own Cloudflare D1/DO operation store (7-day retention + 30-day tombstone). See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the full crate and security-boundary map.*
 
 ## Capabilities
 
@@ -44,7 +44,7 @@ flowchart LR
 | **Compact MCP v2 Catalog (`/mcp`)** | 11 core tools (`ownmesh_inspect`, `ownmesh_fs_read`, `ownmesh_fs_write`, `ownmesh_fs_delete`, `ownmesh_git_read`, `ownmesh_exec`, `ownmesh_session_control`, `ownmesh_copy`, `ownmesh_artifact`, `ownmesh_ops_read`, `ownmesh_query`) plus opt-in `ownmesh_admin`. Streamable HTTP with OAuth 2.1, PKCE `S256`, RFC 8707 `resource` binding, and dynamic client registration. |
 | **Policy & Passkey Presence** | Workspace-scoped `allow` / `ask` / `deny` rules with exact action binding and idempotency. Sensitive operations (approvals, policy edits, unlock, containment) require a fresh passkey step-up bound to that exact action. |
 | **Prompt-Injection Defenses** | Untrusted output spotlighting, OAuth grant-level taint tracking, and gated cross-device or client export boundaries. |
-| **Host Sandboxing & Audit** | Live OS sandbox probing via `ownmesh sandbox doctor` (Linux Landlock + seccomp, macOS Seatbelt, Windows tiered restrictions — reporting actual tier and gaps, never assumed) and rotating hash-chained `audit.jsonl` logs verified offline with `ownmesh audit verify`. |
+| **Host Sandboxing & Audit** | Live OS sandbox enforcement on **Linux** (Landlock + seccomp) for the `developer` preset, with `ownmesh sandbox doctor` reporting actual tier and gaps (macOS Seatbelt profile generation and Windows tier definitions are currently diagnostic-only / not runtime-enforced), plus rotating hash-chained `audit.jsonl` logs verified offline with `ownmesh audit verify`. |
 | **Emergency Containment** | Durable Object global lockdown kill-switch (with offline Ed25519 break-glass), remote device `revoke` / `wipe` with signed acknowledgement, and an operator [incident response runbook](./docs/runbooks/incident-response.md). |
 | **Multi-Device Operator UX** | CLI + built-in TUI (`ownmesh`), 4-language Web Auth UI and TUI (`en-US`, `ja-JP`, `zh-Hans`, `ru-RU`), and opt-in desktop approval notifications (`ownmesh notify`; Linux / macOS, Windows reports unavailable). |
 | **Honest State Contract** | What the UI reports is what was verified; the shipped CLI surface is machine-checked in [`release/SUPPORTED_SURFACES.json`](./release/SUPPORTED_SURFACES.json). |
@@ -100,7 +100,7 @@ pnpm install --frozen-lockfile
 pnpm run deploy:guided
 ```
 
-The guided deploy creates or reuses D1, applies migrations, deploys the Worker, provisions secrets, and prints the owner-login URL, the MCP URL (`https://<your-worker>/mcp`), and the exact `ownmesh setup` command for the next step.
+The guided deploy creates or reuses D1, applies migrations, deploys the Worker, provisions secrets, and prints the owner-login URL, the MCP URL (`https://<your-worker>/mcp`), and the exact `ownmesh setup` command for the next step. Note on data residency: vendor telemetry and R2 cloud file relay are **off** by default and local IPC / `ownmesh logs query` never leave the device; normal remote MCP file reads and command outputs (bounded up to 256 KB) traverse and are retained in **your own** Cloudflare D1/Durable Object operation store for replay/idempotency (bounded 7-day retention + 30-day tombstone).
 
 See [`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md), [`docs/chatgpt-connection.md`](./docs/chatgpt-connection.md), and [`docs/mcp-clients.md`](./docs/mcp-clients.md) for client onboarding.
 
@@ -156,7 +156,7 @@ The MCP equivalent is `ownmesh_session_control` with `action: "open"`, `program:
 ## Security model
 
 - **Self-hosted ownership:** You own the Cloudflare control plane. There is no mandatory central service.
-- **Privacy-first defaults:** Telemetry, cloud file relay (R2), automatic update checks, and notifications are all **off by default**. Files, command output, and logs stay local unless an operation explicitly moves them.
+- **Privacy-first defaults:** Telemetry, cloud file relay (R2), automatic update checks, and notifications are all **off by default**. Local IPC and `ownmesh logs query` never leave the device; remote MCP reads and command outputs (up to 256 KB) pass through and are stored only in your own Cloudflare D1/DO operation store for replay/idempotency (7-day retention + 30-day tombstone).
 - **OS-backed credentials:** Secrets live in the OS credential store, never in `config.toml`.
 - **Typed admin & human presence:** Admin actions are typed operations, never generic method/parameter passthrough. A same-user local socket never counts as human presence.
 - **Least privilege with optional broker:** `ownmeshd` always runs as your normal user. The optional privileged broker has no network access and is installed separately:
@@ -177,7 +177,7 @@ Releases ship as portable archives for **Windows x64**, **macOS arm64/x64**, and
 | Area | Verified today | Still open (not claimed as proven) |
 | --- | --- | --- |
 | **Privileged broker** | Networkless lifecycle implemented on Linux, macOS, and Windows; Linux native root receipt recorded | macOS/Windows native root receipts and full MCP → agent → broker end-to-end receipt |
-| **MCP clients** | ChatGPT CIMD/OAuth/passkey/refresh/MCP and standard OAuth 2.1 + PKCE `S256` clients covered by local reproducible suites | Live vendor receipts (all clients remain `unverified` in [`docs/client-compatibility.md`](./docs/client-compatibility.md)) and automated external canaries |
+| **MCP clients** | ChatGPT CIMD/OAuth/passkey/refresh/MCP and standard OAuth 2.1 + PKCE `S256` clients covered by local reproducible suites | Live vendor receipts (all clients remain `unverified` or `experimental` in [`docs/client-compatibility.md`](./docs/client-compatibility.md)) and automated external canaries |
 | **Packaging & OS signing** | Signed portable archives + verified shell/PowerShell installers | Authenticode, Apple notarization, MSI/NSIS, native macOS packages, and Homebrew/WinGet/Scoop taps |
 | **External assurance** | In-repo threat model, security checklist, and CI security gates | Independent third-party security review |
 

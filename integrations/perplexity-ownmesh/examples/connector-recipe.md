@@ -37,7 +37,7 @@ test each layer independently.
    tool class; read/write/exec/session exposure per surface is otherwise
    unproven — record the observed outcome in the live receipt instead of
    assuming it.
-4. For long work pass `async: true` and poll `ownmesh_get_operation`.
+4. For long work pass `detach: true` to `ownmesh_exec` and poll `ownmesh_ops_read` (`mode: "get"`).
 
 ## 4. Safety
 

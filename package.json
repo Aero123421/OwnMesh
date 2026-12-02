@@ -13,5 +13,10 @@
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
     "test:e2e-loopback": "python scripts/tests/run_e2e_loopback_tests.py"
+  },
+  "pnpm": {
+    "overrides": {
+      "ws": ">=8.23.0"
+    }
   }
 }

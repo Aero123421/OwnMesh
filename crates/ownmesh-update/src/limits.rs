@@ -38,6 +38,7 @@ pub const MAX_TAR_METADATA_ENTRY_BYTES: u64 = 64 * 1024;
 pub const ALLOWED_DOC_FILES: &[&str] = &[
     "LICENSE",
     "NOTICE",
+    "THIRD_PARTY_NOTICES.txt",
     "README.md",
     "RELEASE_NOTES.md",
     "CHANGELOG.md",

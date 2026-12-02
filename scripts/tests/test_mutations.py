@@ -249,8 +249,8 @@ class CheckerMutationTests(unittest.TestCase):
     def test_mutation_publish_always_fails(self) -> None:
         def mutate(text: str) -> str:
             return text.replace(
-                "needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]",
-                "needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, release-candidate-e2e, release-policy-final, distribution-metadata]\n    if: always()",
+                "needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, dependency-audit-release, release-candidate-e2e, release-policy-final, distribution-metadata]",
+                "needs: [release-eligibility, release-gate-integrity, build-linux-x64, build, sbom-release, dependency-audit-release, release-candidate-e2e, release-policy-final, distribution-metadata]\n    if: always()",
                 1,
             )
 

@@ -35,7 +35,7 @@ flowchart LR
   Local -. "ローカル IPC (MAC + Nonce)" .-> Broker
 ```
 
-*\*クラウドファイルリレー（R2）は既定 OFF です。明示的に転送しない限り、ファイル・コマンド出力・ログはローカルに留まります。クレート構成とセキュリティ境界の詳細は [`ARCHITECTURE.md`](./ARCHITECTURE.md) を参照してください。*
+*\*クラウドファイルリレー（R2）とベンダーテレメトリは既定 OFF であり、ローカル IPC や `ownmesh logs query` はデバイス内に留まります。一方、リモート MCP 経由の通常ファイル読み取りおよびコマンド出力（最大 256 KB）は運用者自身の Cloudflare D1/DO オペレーションストアを通過・保持されます（7 日間保持＋30 日 tombstone）。クレート構成とセキュリティ境界の詳細は [`ARCHITECTURE.md`](./ARCHITECTURE.md) を参照してください。*
 
 ## 主な機能
 
@@ -44,7 +44,7 @@ flowchart LR
 | **コンパクトな MCP v2 カタログ（`/mcp`）** | 11 個の標準ツール（`ownmesh_inspect` / `ownmesh_fs_read` / `ownmesh_fs_write` / `ownmesh_fs_delete` / `ownmesh_git_read` / `ownmesh_exec` / `ownmesh_session_control` / `ownmesh_copy` / `ownmesh_artifact` / `ownmesh_ops_read` / `ownmesh_query`）と任意導入の `ownmesh_admin`。Streamable HTTP、OAuth 2.1、PKCE `S256`、RFC 8707 `resource` 拘束、動的クライアント登録に対応。 |
 | **ポリシーと Passkey 実在確認** | ワークスペース単位の `allow` / `ask` / `deny` ルール、厳密なアクション拘束と冪等性。承認・ポリシー変更・ロック解除・隔離などの機微な操作は、その操作専用の fresh passkey step-up を要求。 |
 | **プロンプトインジェクション対策** | 非信頼出力のスポットライト化、OAuth グラント単位の taint 追跡、デバイス間・クライアント間エクスポートのゲート制御。 |
-| **ホスト OS サンドボックスと監査** | `ownmesh sandbox doctor` によるライブ診断（Linux Landlock + seccomp、macOS Seatbelt、Windows 段階的制限 — 推測せず実際のティアと未対応点を報告）と、`ownmesh audit verify` でオフライン検証できるハッシュ連鎖付きローテーション監査ログ（`audit.jsonl`）。 |
+| **ホスト OS サンドボックスと監査** | `developer` プリセットでは **Linux**（Landlock + seccomp）で実実行サンドボックスを強制し、`ownmesh sandbox doctor` が実際のティアと未対応点を報告（macOS Seatbelt プロファイル生成と Windows 段階的制限定義は現時点で診断のみ・実行時未強制）。加えて `ownmesh audit verify` でオフライン検証できるハッシュ連鎖付きローテーション監査ログ（`audit.jsonl`）を提供。 |
 | **緊急隔離（キルスイッチ）** | Durable Object によるグローバルロックダウン（オフライン Ed25519 break-glass 付き）、署名付き確認応答を伴うリモート `revoke` / `wipe`、および[インシデント対応ランブック](./docs/runbooks/incident-response.md)。 |
 | **マルチデバイス運用 UX** | CLI と内蔵 TUI（`ownmesh`）、4 言語対応の Web 認証 UI・TUI（`en-US` / `ja-JP` / `zh-Hans` / `ru-RU`）、任意有効化のデスクトップ承認通知（`ownmesh notify`、Linux / macOS 対応・Windows は未対応と報告）。 |
 | **表示と事実の一致** | UI は検証済みの事実だけを表示。出荷される CLI サーフェスは機械検査され、[`release/SUPPORTED_SURFACES.json`](./release/SUPPORTED_SURFACES.json) に正本があります。 |
@@ -100,7 +100,7 @@ pnpm install --frozen-lockfile
 pnpm run deploy:guided
 ```
 
-guided deploy は D1 の作成/再利用、マイグレーション適用、Worker デプロイ、シークレット設定を行い、オーナーログイン URL、MCP URL（`https://<your-worker>/mcp`）、次に実行する `ownmesh setup` コマンドを表示します。
+guided deploy は D1 の作成/再利用、マイグレーション適用、Worker デプロイ、シークレット設定を行い、オーナーログイン URL、MCP URL（`https://<your-worker>/mcp`）、次に実行する `ownmesh setup` コマンドを表示します。データ配置に関する注記: ベンダーテレメトリと R2 クラウドファイル中継は標準で **OFF** であり、ローカル IPC や `ownmesh logs query` の本文はデバイス外へ送信されません。一方、リモート MCP 経由の通常ファイル読み取りおよびコマンド出力（最大 256 KB）はリプレイ・べき等性のために**運用者自身の** Cloudflare D1 / Durable Object オペレーションストアを通過・保持されます（7 日間の有界保持＋30 日 tombstone）。
 
 クライアント別の接続手順は [`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md)、[`docs/chatgpt-connection.md`](./docs/chatgpt-connection.md)、[`docs/mcp-clients.md`](./docs/mcp-clients.md) を参照してください。
 
@@ -156,7 +156,7 @@ MCP 側の対応ツールは `ownmesh_session_control`（`action: "open"`、`pro
 ## セキュリティ設計
 
 - **完全セルフホスト:** コントロールプレーンの所有者はユーザー自身。中央 SaaS は不要です。
-- **プライバシー既定 OFF:** テレメトリ、クラウドファイルリレー（R2）、自動アップデート確認、通知はすべて**既定 OFF** です。ファイル・コマンド出力・ログは明示的に転送しない限りローカルに留まります。
+- **プライバシー既定 OFF:** テレメトリ、クラウドファイルリレー（R2）、自動アップデート確認、通知はすべて**既定 OFF** です。ローカル IPC と `ownmesh logs query` はデバイス外に出ず、リモート MCP 経由の読み取り・コマンド出力（最大 256 KB）はリプレイ・べき等性のために運用者自身の Cloudflare D1/DO のみに保存されます（7 日間保持＋30 日 tombstone）。
 - **OS 資格情報ストア:** シークレットは OS credential store に保存し、`config.toml` には書きません。
 - **型付き管理操作と実在確認:** 管理操作は型付きの専用操作のみで、汎用 method/params パススルーはありません。同一ユーザーのローカル socket だけでは人間の実在確認として扱いません。
 - **最小権限と任意導入ブローカー:** `ownmeshd` は常に通常ユーザー権限です。ネットワークアクセスを持たない任意の特権ブローカーは必要な場合だけ別途導入します:
@@ -177,7 +177,7 @@ sudo ownmesh privileged install && ownmesh service install
 | 項目 | 検証済み | 未完了（実機証明済みとは表現しません） |
 | --- | --- | --- |
 | **特権ブローカー** | 3 OS でネットワークレス lifecycle 実装済み、Linux ネイティブ root receipt 取得済み | macOS / Windows のネイティブ root receipt、MCP → Agent → broker の一連の receipt |
-| **MCP クライアント** | ChatGPT CIMD・OAuth・passkey・refresh・MCP、および標準 OAuth 2.1 + PKCE `S256` クライアントをローカル再現テストで検証済み | live のベンダー実機 receipt（[`docs/client-compatibility.md`](./docs/client-compatibility.md) では全クライアント `unverified` 維持）と自動化された外部カナリア |
+| **MCP クライアント** | ChatGPT CIMD・OAuth・passkey・refresh・MCP、および標準 OAuth 2.1 + PKCE `S256` クライアントをローカル再現テストで検証済み | live のベンダー実機 receipt（[`docs/client-compatibility.md`](./docs/client-compatibility.md) では全クライアント `unverified` または `experimental` 維持）と自動化された外部カナリア |
 | **パッケージと OS 署名** | 署名付きポータブルアーカイブと検証済み shell / PowerShell installer | Authenticode、Apple notarization、MSI / NSIS、macOS ネイティブパッケージ、Homebrew / WinGet / Scoop tap |
 | **外部レビュー** | リポジトリ内の脅威モデル、セキュリティチェックリスト、CI セキュリティゲート | 独立した第三者セキュリティレビュー |
 
