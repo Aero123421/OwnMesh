@@ -74,9 +74,28 @@ export function retryAfterSecondsForReset(resetAt?: string, nowMs = Date.now()):
   return Math.min(86400, secondsUntilUtcReset(nowMs));
 }
 
+/**
+ * Bounded retry window for transient D1 outages (not daily quota exhaustion).
+ * Keeps clients inside the 30 s probe cache and 60 s refresh receipt window
+ * instead of pinning them until UTC midnight.
+ */
+export const TRANSIENT_RETRY_AFTER_SECONDS = 15;
+
 export function utcResetIso(nowMs = Date.now()): string {
   const now = new Date(nowMs);
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString();
+}
+
+/**
+ * Reset timestamp for a degraded 503 category:
+ * - daily quota exhaustion (`quota_exceeded` / unspecified) -> next UTC midnight;
+ * - transient/non-quota storage failures -> short bounded retry window.
+ */
+export function resetIsoForCategory(category?: D1ErrorCategory, nowMs = Date.now()): string {
+  if (category === "quota_exceeded" || category === undefined) {
+    return utcResetIso(nowMs);
+  }
+  return new Date(nowMs + TRANSIENT_RETRY_AFTER_SECONDS * 1000).toISOString();
 }
 
 // ---------------------------------------------------------------------------
@@ -140,9 +159,11 @@ export function quotaDiagnostics(
 const MODE_RANK: Record<BudgetMode, number> = { normal: 0, read_only: 1, auth_only: 2 };
 
 /** Escalate (never relax) a budget state to the mode its quota tier demands. */
-export function applyQuotaTier(state: BudgetState, tier: QuotaTier): BudgetState {
+export function applyQuotaTier(state: BudgetState, tier: QuotaTier, nowMs?: number): BudgetState {
   const tierMode: BudgetMode = tier === "auth_only" ? "auth_only" : tier === "read_only" ? "read_only" : "normal";
-  return MODE_RANK[tierMode] > MODE_RANK[state.mode] ? { ...state, mode: tierMode, source: "quota_tier" } : state;
+  return MODE_RANK[tierMode] > MODE_RANK[state.mode]
+    ? { ...state, mode: tierMode, source: "quota_tier", resetAt: nowMs !== undefined ? utcResetIso(nowMs) : state.resetAt }
+    : state;
 }
 
 const BUDGET_CACHE_TTL_MS = 30_000;
@@ -173,12 +194,13 @@ export function peekBudget(
   const failed = failedProbe.get(key);
   const base: BudgetState = override
     ? { mode: override, source: "env", resetAt: utcResetIso(nowMs), checkedAt: nowMs }
-    : cached && nowMs - cached.at < BUDGET_CACHE_TTL_MS
+    : cached && nowMs >= cached.at && nowMs - cached.at < BUDGET_CACHE_TTL_MS &&
+        (cached.state.mode === "normal" || nowMs < Date.parse(cached.state.resetAt))
       ? cached.state
       : failed && nowMs < Date.parse(failed.resetAt)
         ? failed
         : { mode: "normal", source: "default", resetAt: utcResetIso(nowMs), checkedAt: nowMs };
-  return applyQuotaTier(base, quotaDiagnostics(env, nowMs).tier);
+  return applyQuotaTier(base, quotaDiagnostics(env, nowMs).tier, nowMs);
 }
 
 /**
@@ -193,7 +215,7 @@ export async function checkBudget(
   env: { OWNMESH_DEGRADED_MODE?: string; OWNMESH_D1_DAILY_WRITE_ROWS?: string; DB?: object },
   nowMs = Date.now(),
 ): Promise<BudgetState> {
-  return applyQuotaTier(await probedBudget(store, env, nowMs), quotaDiagnostics(env, nowMs).tier);
+  return applyQuotaTier(await probedBudget(store, env, nowMs), quotaDiagnostics(env, nowMs).tier, nowMs);
 }
 
 async function probedBudget(
@@ -212,7 +234,14 @@ async function probedBudget(
   }
   const key = budgetCacheKey(store, env);
   const cached = budgetCache.get(key);
-  if (cached && nowMs - cached.at < BUDGET_CACHE_TTL_MS) return cached.state;
+  if (
+    cached &&
+    nowMs >= cached.at &&
+    nowMs - cached.at < BUDGET_CACHE_TTL_MS &&
+    (cached.state.mode === "normal" || nowMs < Date.parse(cached.state.resetAt))
+  ) {
+    return cached.state;
+  }
   const inflight = budgetPending.get(key);
   if (inflight && nowMs - inflight.at < BUDGET_CACHE_TTL_MS) return inflight.pending;
   const pending = (async (): Promise<BudgetState> => {
@@ -224,7 +253,7 @@ async function probedBudget(
         : {
           mode: "auth_only",
           source: "probe",
-          resetAt: utcResetIso(nowMs),
+          resetAt: resetIsoForCategory(probe.category, nowMs),
           checkedAt: nowMs,
           probeCategory: probe.category,
         };
@@ -232,12 +261,12 @@ async function probedBudget(
       state = {
         mode: "auth_only",
         source: "probe",
-        resetAt: utcResetIso(nowMs),
+        resetAt: resetIsoForCategory("unknown", nowMs),
         checkedAt: nowMs,
         probeCategory: "unknown",
       };
     }
-    budgetCache.set(key, { at: Date.now(), state });
+    budgetCache.set(key, { at: nowMs, state });
     if (state.mode === "normal") failedProbe.delete(key);
     else failedProbe.set(key, state);
     return state;

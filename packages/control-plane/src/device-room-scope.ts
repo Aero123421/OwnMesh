@@ -114,6 +114,8 @@ export type ClientOperation = {
   ok: true;
   action: string;
   capability: string;
+  /** Canonical MCP tool name for the read-only client operation. */
+  tool: string;
   /** ownmesh.operation/1.0 payload with every client authority field removed. */
   payload: Record<string, unknown>;
   /**
@@ -207,6 +209,7 @@ export function buildClientOperation(
     ok: true,
     action,
     capability: actionSpec.capability,
+    tool: actionSpec.tool,
     payload,
     ...(workspaceId !== undefined
       ? { workspace: { id: workspaceId, gate: actionSpec.workspaceKey === "id" ? "visible" : "operable" } }

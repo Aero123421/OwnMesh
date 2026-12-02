@@ -14,12 +14,17 @@
  *   tenant/principal boundary.
  */
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { MemoryStore, type ControlPlaneStore } from "./store.ts";
+import { fileURLToPath } from "node:url";
+import { MemoryStore, SqlStore, type ControlPlaneStore, type SqlDatabase, type SqlStatement } from "./store.ts";
 import { classifyD1Error, isRetryableStorageError } from "./d1-errors.ts";
 import { handleToken } from "./oauth.ts";
 import { handleMcp } from "./mcp.ts";
 import type { BudgetState } from "./quota-guard.ts";
+import { pkceS256Challenge } from "./util.ts";
 
 function authOnlyBudget(): BudgetState {
   return {
@@ -662,4 +667,140 @@ test("non-storage throw rethrows fail-closed instead of sanitized 503", async ()
   assert.equal(classifyD1Error(new Error("quota option is out of range")), "unknown");
   assert.equal(isRetryableStorageError(new TypeError("boom")), false);
   assert.equal(isRetryableStorageError(new Error("request timeout_ms invalid")), false);
+});
+
+test("f03: authorization_code and refresh_token roll back atomically when audit_events write fails", async () => {
+  const db = new DatabaseSync(":memory:");
+  const migDir = fileURLToPath(new URL("../migrations", import.meta.url));
+  for (const file of readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort()) {
+    db.exec(readFileSync(join(migDir, file), "utf8"));
+  }
+  let failNextAuditInsert = false;
+  type SqlVal = null | number | string | bigint | Uint8Array;
+  const adapter: SqlDatabase = {
+    prepare(query: string): SqlStatement {
+      const stmt = db.prepare(query);
+      let bound: SqlVal[] = [];
+      const api: SqlStatement = {
+        bind(...values: unknown[]) {
+          bound = values.map((v) => (v === undefined ? null : (v as SqlVal)));
+          return api;
+        },
+        async first<T>(col?: string) {
+          const row = stmt.get(...bound) as Record<string, unknown> | undefined;
+          if (!row) return null;
+          return (col ? row[col] : row) as T;
+        },
+        async run() {
+          if (failNextAuditInsert && /INSERT\s+INTO\s+audit_events/i.test(query)) {
+            failNextAuditInsert = false;
+            throw new Error("D1_ERROR: database is busy");
+          }
+          const info = stmt.run(...bound) as { changes: number };
+          return { success: true, meta: { changes: info.changes }, results: [] };
+        },
+        async all<T>() {
+          return { results: stmt.all(...bound) as T[] };
+        },
+      };
+      return api;
+    },
+    exec(query: string) {
+      db.exec(query);
+    },
+    async batch<T>(statements: SqlStatement[]): Promise<T[]> {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const results: unknown[] = [];
+        for (const statement of statements) results.push(await statement.run());
+        db.exec("COMMIT");
+        return results as T[];
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
+  };
+
+  const store = new SqlStore(adapter);
+  await store.ensureBootstrap();
+  const issuer = "https://cp.test";
+  const resource = `${issuer}/mcp`;
+  const redirectUri = "http://127.0.0.1:43210/callback";
+  const verifier = "v".repeat(64);
+  const code = "code_f03_atomic_1";
+  await store.putAuthCode({
+    code,
+    client_id: "client_ownmesh_cli",
+    principal_id: "prin_dev",
+    redirect_uri: redirectUri,
+    scope: "ownmesh.read offline_access",
+    code_challenge: await pkceS256Challenge(verifier),
+    code_challenge_method: "S256",
+    expires_at: Date.now() + 60_000,
+    used: false,
+    resource,
+  });
+
+  const codeRequest = () =>
+    new Request(`${issuer}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: "client_ownmesh_cli",
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+        resource,
+      }),
+    });
+
+  // 1. Inject transient D1 failure on audit_events INSERT during authorization_code exchange.
+  failNextAuditInsert = true;
+  const failedCodeRes = await handleToken(codeRequest(), store, { issuer });
+  assert.equal(failedCodeRes.status, 503);
+  assert.equal((await failedCodeRes.json() as { reason: string }).reason, "d1_unavailable");
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM oauth_tokens").get() as { c: number }).c, 0, "no orphan token row");
+  assert.equal((db.prepare("SELECT used FROM oauth_auth_codes").get() as { used: number }).used, 0, "auth code remains unconsumed");
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM audit_events").get() as { c: number }).c, 0, "no audit row");
+
+  // 2. Immediate retry succeeds atomically with 1 token + 1 audit row.
+  const okCodeRes = await handleToken(codeRequest(), store, { issuer });
+  assert.equal(okCodeRes.status, 200);
+  const firstTok = (await okCodeRes.json()) as { access_token: string; refresh_token: string };
+  assert.ok(firstTok.access_token && firstTok.refresh_token);
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM oauth_tokens").get() as { c: number }).c, 1);
+  assert.equal((db.prepare("SELECT used FROM oauth_auth_codes").get() as { used: number }).used, 1);
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM audit_events WHERE kind = 'oauth.token_issued'").get() as { c: number }).c, 1);
+
+  const refreshRequest = () =>
+    new Request(`${issuer}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: "client_ownmesh_cli",
+        refresh_token: firstTok.refresh_token,
+        resource,
+      }),
+    });
+
+  // 3. Inject transient D1 failure on audit_events INSERT during refresh_token rotation.
+  failNextAuditInsert = true;
+  const failedRefreshRes = await handleToken(refreshRequest(), store, { issuer });
+  assert.equal(failedRefreshRes.status, 503);
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM oauth_tokens").get() as { c: number }).c, 1, "no orphan successor token");
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM used_refresh_tokens").get() as { c: number }).c, 0, "refresh token not marked used");
+  assert.equal((db.prepare("SELECT refresh_used, revoked FROM oauth_tokens").get() as { refresh_used: number; revoked: number }).refresh_used, 0);
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM audit_events").get() as { c: number }).c, 1);
+
+  // 4. Immediate retry succeeds cleanly without false reuse detection.
+  const okRefreshRes = await handleToken(refreshRequest(), store, { issuer });
+  assert.equal(okRefreshRes.status, 200);
+  const rotatedTok = (await okRefreshRes.json()) as { access_token: string; refresh_token: string };
+  assert.ok(rotatedTok.access_token && rotatedTok.refresh_token);
+  assert.notEqual(rotatedTok.refresh_token, firstTok.refresh_token);
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM used_refresh_tokens").get() as { c: number }).c, 1);
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM audit_events WHERE kind = 'oauth.refresh_rotated'").get() as { c: number }).c, 1);
 });

@@ -26,7 +26,7 @@ import {
   type ResolvedOperationStores,
 } from "./operation-store.ts";
 import type { BudgetState } from "./quota-guard.ts";
-import { retryAfterSecondsForReset, utcResetIso } from "./quota-guard.ts";
+import { resetIsoForCategory, retryAfterSecondsForReset } from "./quota-guard.ts";
 import { classifyD1Error, isRetryableStorageError, storageUnavailableReason, type D1ErrorCategory } from "./d1-errors.ts";
 import {
   approvalInboxPage,
@@ -4072,6 +4072,11 @@ export type McpHandleOptions = {
     operationStores?: ResolvedOperationStores;
     /** #338: the Worker's already-resolved bearer lookup, reused for that exact token. */
     presolvedAccess?: { token: string; record: TokenRecord | null };
+    /** MCP v2 post-validation / pre-claim security gate (F-05/F-06). */
+    beforeDeviceExecution?: (ctx: {
+      id: string | number | null | undefined;
+      alreadyDispatchedReplay: boolean;
+    }) => Promise<Response | null>;
   };
 
 /** D1-backed OperationStore adapter, memoized per base store. */
@@ -5605,9 +5610,8 @@ function mcpStorageUnavailable(
 ): Response {
   const category = classifyD1Error(error);
   const reason = storageUnavailableReason(category, "mcp");
-  // SHOULD-3: no budget here, so the reset is the next UTC midnight with
-  // Retry-After as its diff (same instant `checkBudget` would report).
-  const resetAt = utcResetIso();
+  // Daily quota exhaustion waits until UTC midnight; transient outages use a short window.
+  const resetAt = resetIsoForCategory(category);
   const retryAfter = retryAfterSecondsForReset(resetAt);
   return mcpHttpError(
     id,
@@ -7473,6 +7477,18 @@ async function handleMcpCore(
           hint: "split file writes into smaller content chunks or reduce argv/env payload",
         });
       }
+    }
+    if (opts.beforeDeviceExecution) {
+      let alreadyDispatchedReplay = false;
+      if (deviceOp.idempotency_key) {
+        const prior = await ops.getByIdempotency({ principalId: rec.principal, tenantId: rec.tenant_id, deviceId, idempotencyKey: deviceOp.idempotency_key });
+        if (prior && prior.tool === name && readDispatchOutbox(prior.data)?.state !== "pending") {
+          const priorHash = prior.action ? await hashSemanticIdempotencyAction(prior.action) : prior.payload_hash || "";
+          alreadyDispatchedReplay = Boolean(priorHash) && priorHash === actionHash;
+        }
+      }
+      const gated = await opts.beforeDeviceExecution({ id, alreadyDispatchedReplay });
+      if (gated) return gated;
     }
     const trackBase: TrackedOperation = {
       ...makeEnvelope({

@@ -554,6 +554,7 @@ async function handleFetch(
           durable_objects: Boolean(env.DEVICE_ROOM),
           auth_write_ready: authWriteReady,
           budget_mode: budget.mode,
+          budget_source: budget.source,
           budget_reset_at: budget.resetAt,
           budget_probe_category: budget.probeCategory ?? null,
         }, { status: ready ? 200 : 503, noStore: true });
