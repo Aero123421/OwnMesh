@@ -114,3 +114,131 @@ fn decided_approvals_with_large_results_stay_within_the_load_budget() {
     );
     assert!(!approvals.contains_key("apr_0000"), "oldest go first");
 }
+
+fn owner_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+#[tokio::test]
+async fn f01_oversized_pending_write_is_rejected_before_persist_and_daemon_reopens() {
+    let dir = owner_tempdir();
+    let paths = ownmesh_config::OwnMeshPaths::for_base(dir.path());
+    let mut rt = crate::runtime::DaemonRuntime::open(&paths).unwrap();
+    let client = ownmesh_ipc::ClientIdentity::new("remote-client", env!("CARGO_PKG_VERSION"));
+    let target = paths.state_dir.join("workspace").join("big.txt");
+
+    // 80 KiB payload triggers Ask under Recommended policy; must be rejected
+    // BEFORE persisting to approvals.json so the daemon never bricks restart.
+    let err = rt
+        .dispatch(
+            ownmesh_ipc::methods::OPS_FS_WRITE,
+            Some(json!({
+                "workspace_id": "ws_default",
+                "path": "big.txt",
+                "content": "A".repeat(81_920),
+            })),
+            &client,
+        )
+        .await
+        .expect_err("80 KiB pending approval must exceed 64 KiB entry budget");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("storage budget") || msg.contains("byte budget"),
+        "unexpected error: {msg}"
+    );
+    assert!(!target.exists(), "oversized write must not execute");
+
+    // A write whose JSON-escaped form exceeds 64 KiB (even though raw UTF-8
+    // bytes are under 64 KiB) is also caught by the serialized budget check.
+    let err_escaped = rt
+        .dispatch(
+            ownmesh_ipc::methods::OPS_FS_WRITE,
+            Some(json!({
+                "workspace_id": "ws_default",
+                "path": "big.txt",
+                "content": "\"".repeat(40_000),
+            })),
+            &client,
+        )
+        .await
+        .expect_err("JSON-escaped 40k quotes (~80 KiB) must be rejected");
+    assert!(err_escaped.to_string().contains("byte budget"));
+
+    // A small pending write persists cleanly and survives daemon reopen.
+    let ok = rt
+        .dispatch(
+            ownmesh_ipc::methods::OPS_FS_WRITE,
+            Some(json!({
+                "workspace_id": "ws_default",
+                "path": "big.txt",
+                "content": "small-ok",
+            })),
+            &client,
+        )
+        .await
+        .expect("small pending write must enqueue cleanly");
+    assert_eq!(ok["approval_required"], json!(true));
+    let approval_id = ok["approval_id"].as_str().unwrap().to_owned();
+    drop(rt);
+
+    let reopened = crate::runtime::DaemonRuntime::open(&paths)
+        .expect("daemon must reopen cleanly after rejected oversized + accepted small approval");
+    assert!(reopened.approval_exists_for_test(&approval_id));
+}
+
+#[test]
+fn f01_decided_approval_large_result_is_compacted_within_budget() {
+    let (id, mut record) = approval("apr_big_res", "approved", Some(NOW));
+    record.result = Some(json!({ "stdout": "Z".repeat(96 * 1024) }));
+    assert!(validate_approval_entry_budget(&id, &record).is_err());
+
+    compact_decided_approval_result(&id, &mut record);
+    assert!(validate_approval_entry_budget(&id, &record).is_ok());
+    let compacted = record.result.as_ref().unwrap();
+    assert_eq!(compacted["truncated_for_approval_store"], json!(true));
+    assert_eq!(compacted["operation_id"], json!(record.operation_id));
+}
+
+#[test]
+fn f01_startup_quarantines_legacy_oversized_entry_without_bricking_daemon() {
+    let dir = owner_tempdir();
+    let paths = ownmesh_config::OwnMeshPaths::for_base(dir.path());
+    paths.ensure_layout().unwrap();
+
+    let (good_id, good_rec) = approval("apr_good", "pending", None);
+    let (bad_id, mut bad_rec) = approval("apr_legacy_big", "pending", None);
+    bad_rec.request = PendingRequest::FsWrite(
+        serde_json::from_value(json!({
+            "path": "/tmp/legacy.txt",
+            "content": "X".repeat(81_920),
+        }))
+        .unwrap(),
+    );
+    let mut map = HashMap::new();
+    map.insert(good_id.clone(), good_rec);
+    map.insert(bad_id.clone(), bad_rec);
+    let approvals_path = paths
+        .state_dir
+        .join(super::super::state_inventory::APPROVALS_FILE);
+    std::fs::write(&approvals_path, serde_json::to_vec_pretty(&map).unwrap()).unwrap();
+
+    let reopened = crate::runtime::DaemonRuntime::open(&paths)
+        .expect("legacy oversized approval entry must be quarantined instead of bricking startup");
+    assert!(reopened.approval_exists_for_test(&good_id));
+    assert!(
+        !reopened.approval_exists_for_test(&bad_id),
+        "oversized entry must not remain active/pending"
+    );
+    let quarantined_path = paths
+        .state_dir
+        .join(super::super::state_inventory::APPROVALS_QUARANTINED_FILE);
+    assert!(quarantined_path.is_file(), "quarantine record written");
+    let qtext = std::fs::read_to_string(&quarantined_path).unwrap();
+    assert!(qtext.contains(&bad_id), "{qtext}");
+}

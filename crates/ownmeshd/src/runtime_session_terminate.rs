@@ -305,4 +305,17 @@ impl DaemonRuntime {
             })?;
         Ok(false)
     }
+
+    /// Best-effort teardown of all live local and sidecar-supervised sessions
+    /// before remote wipe deletes `session-supervisor/` and `sessions/`.
+    pub async fn terminate_all_sessions_for_wipe(&mut self) {
+        let client = ClientIdentity::new("ownmeshd-wipe", env!("CARGO_PKG_VERSION"));
+        if let Err(error) = self
+            .handle_session_terminate(Some(json!({ "all": true })), &client)
+            .await
+        {
+            tracing::warn!(%error, "best-effort session teardown during remote wipe failed");
+        }
+        self.supervisor = None;
+    }
 }

@@ -51,6 +51,8 @@ mod runtime_session;
 mod runtime_transfer;
 #[path = "runtime_workspace.rs"]
 mod runtime_workspace;
+#[path = "runtime_state_inventory.rs"]
+pub(crate) mod state_inventory;
 #[cfg(target_os = "linux")]
 use broker_runtime::load_linux_broker_client;
 #[cfg(target_os = "macos")]
@@ -1202,7 +1204,9 @@ impl DaemonRuntime {
         paths.ensure_layout().map_err(|e| e.to_string())?;
         // Fail closed: recover any interrupted config+policy journal before policy is consumed.
         // load_policy performs mandatory recovery under the exclusive transaction lock.
-        let journal_path = paths.state_dir.join("idempotency-journal.json");
+        let journal_path = paths
+            .state_dir
+            .join(state_inventory::IDEMPOTENCY_JOURNAL_FILE);
         let exec_journal = IdempotencyJournal::open(&journal_path).map_err(|e| e.to_string())?;
         let policy_file = load_policy(paths).map_err(|e| {
             format!("policy load failed (refusing startup; config+policy journal preserved on recovery failure): {e}")
@@ -1217,24 +1221,46 @@ impl DaemonRuntime {
         let workspaces = load_or_init_workspaces(&workspaces_path, &workspace_root)?;
         let (audit, log_path) = runtime_audit::AuditLog::open(&paths.state_dir.join("logs"))?;
         let (op_journal, op_journal_degraded) =
-            match load_op_journal(&paths.state_dir.join("op-journal.json")) {
+            match load_op_journal(&paths.state_dir.join(state_inventory::OP_JOURNAL_FILE)) {
                 Ok(journal) => (journal, None),
                 Err(reason) => (HashMap::new(), Some(reason)),
             };
-        let mut grants = load_grants(&paths.state_dir.join("grants.json"))?;
+        let mut grants = load_grants(&paths.state_dir.join(state_inventory::GRANTS_FILE))?;
         runtime_retention::prune_expired_grants(&mut grants, Self::now());
-        let mut approvals = load_approvals(&paths.state_dir.join("approvals.json"))?;
+        let approvals_path = paths.state_dir.join(state_inventory::APPROVALS_FILE);
+        let (mut approvals, quarantined) =
+            runtime_retention::load_and_quarantine_approvals(&approvals_path)?;
         runtime_retention::prune_decided_approvals(&mut approvals, Self::now());
+        if !quarantined.is_empty() {
+            tracing::error!(
+                ?quarantined,
+                "quarantined oversized approval entries on startup"
+            );
+            let cleaned = runtime_retention::serialize_and_validate_approvals(&approvals)?;
+            ownmesh_config::atomic_write(&approvals_path, cleaned.as_bytes())
+                .map_err(|e| format!("failed to persist cleaned approvals: {e}"))?;
+        }
         let lockdown = runtime_lockdown::lockdown_flag_present(&paths.state_dir);
         let revoked_clients = Arc::new(RwLock::new(load_revoked(
             &paths.state_dir.join("revoked-clients.json"),
         )?));
-        let sessions_path = paths.state_dir.join("sessions").join("sessions.json");
-        let transition_journal =
-            SessionTransitionJournal::open(paths.state_dir.join("session-transitions"))?;
-        let review_manifests = ReviewManifestStore::open(paths.state_dir.join("reviews"))?;
-        let review_results =
-            ReviewResultStore::open(paths.state_dir.join("reviews").join("results"))?;
+        let sessions_path = paths
+            .state_dir
+            .join(state_inventory::SESSIONS_DIR)
+            .join("sessions.json");
+        let transition_journal = SessionTransitionJournal::open(
+            paths
+                .state_dir
+                .join(state_inventory::SESSION_TRANSITIONS_DIR),
+        )?;
+        let review_manifests =
+            ReviewManifestStore::open(paths.state_dir.join(state_inventory::REVIEWS_DIR))?;
+        let review_results = ReviewResultStore::open(
+            paths
+                .state_dir
+                .join(state_inventory::REVIEWS_DIR)
+                .join("results"),
+        )?;
         let mut sessions = SessionManager::load_from_path(&sessions_path).map_err(|e| {
             format!(
                 "failed to load sessions from {}: {e}",
@@ -1245,7 +1271,9 @@ impl DaemonRuntime {
         let _ = sessions.mark_hosts_detached_after_restart();
         let _ = reconcile_dead_persistent_sessions(
             &mut sessions,
-            &paths.state_dir.join("session-supervisor"),
+            &paths
+                .state_dir
+                .join(state_inventory::SESSION_SUPERVISOR_DIR),
         );
         if had_sessions {
             sessions.save_to_path(&sessions_path).map_err(|e| {
@@ -1255,9 +1283,11 @@ impl DaemonRuntime {
                 )
             })?;
         }
-        let transfer_store =
-            JournalStore::open(paths.state_dir.join("transfers"), JournalLimits::default())
-                .map_err(|error| format!("open transfer state: {error}"))?;
+        let transfer_store = JournalStore::open(
+            paths.state_dir.join(state_inventory::TRANSFERS_DIR),
+            JournalLimits::default(),
+        )
+        .map_err(|error| format!("open transfer state: {error}"))?;
         transfer_store
             .cleanup_expired(Self::now() as u64)
             .map_err(|error| format!("cleanup transfer state: {error}"))?;
@@ -1589,13 +1619,22 @@ retry — refusing the persist rather than claiming compaction succeeded while t
 
     fn persist_approvals(&mut self) -> IpcResult<()> {
         runtime_retention::prune_decided_approvals(&mut self.approvals, Self::now());
+        let raw = runtime_retention::serialize_and_validate_approvals(&self.approvals).map_err(
+            |msg| IpcError::Remote {
+                code: app_error::INVALID_PARAMS,
+                message: format!("approval payload exceeds storage budget: {msg}"),
+            },
+        )?;
         #[cfg(test)]
         self.maybe_inject_persist_fault(&self.approvals_persist_fault, "approvals")?;
-        write_json(
-            &self.paths.state_dir.join("approvals.json"),
-            &self.approvals,
-        )
-        .map_err(|e| IpcError::Remote {
+        let path = self.paths.state_dir.join(state_inventory::APPROVALS_FILE);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| IpcError::Remote {
+                code: app_error::INTERNAL,
+                message: format!("failed to persist approvals: {e}"),
+            })?;
+        }
+        ownmesh_config::atomic_write(&path, raw.as_bytes()).map_err(|e| IpcError::Remote {
             code: app_error::INTERNAL,
             message: format!("failed to persist approvals: {e}"),
         })?;
@@ -2846,6 +2885,7 @@ outcome is uncertain and must not be retried"
             record.state = "approved".into();
             record.result = Some(body.clone());
             record.decided_by_principal = Some(completion.approver);
+            runtime_retention::compact_decided_approval_result(&completion.approval_id, record);
         }
         if let Err(error) = self.persist_approvals() {
             self.restore_approval_record(&completion.approval_id, pre_terminal_approval.as_ref());
@@ -6299,7 +6339,10 @@ path or install the tool so detection and execution agree",
 
     async fn ensure_remote_supervisor(&mut self) -> IpcResult<&SupervisorClient> {
         if self.supervisor.is_none() {
-            let state_dir = self.paths.state_dir.join("session-supervisor");
+            let state_dir = self
+                .paths
+                .state_dir
+                .join(state_inventory::SESSION_SUPERVISOR_DIR);
             let endpoint =
                 Endpoint::default_for(&self.paths.runtime_dir, IpcBus::SessionSupervisor);
             // The sibling binary is pinned and revalidated; never resolve it
@@ -11354,38 +11397,6 @@ fn load_grants(path: &Path) -> Result<Vec<StoredGrant>, String> {
         ));
     }
     Ok(grants)
-}
-
-fn load_approvals(path: &Path) -> Result<HashMap<String, ApprovalRecord>, String> {
-    let raw = read_bounded_state_file(path, MAX_APPROVALS_FILE_BYTES, "approval state")?;
-    if raw.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let parsed: HashMap<String, ApprovalRecord> = serde_json::from_slice(&raw)
-        .map_err(|e| format!("corrupt approval state {}: {e}", path.display()))?;
-    if parsed.len() > MAX_APPROVALS_ENTRIES {
-        return Err(format!(
-            "approval state {} exceeds {MAX_APPROVALS_ENTRIES} entry budget ({})",
-            path.display(),
-            parsed.len()
-        ));
-    }
-    for (key, value) in &parsed {
-        let bytes = serde_json::to_vec(value).map_err(|e| {
-            format!(
-                "approval state {} entry {key} re-serialize failed: {e}",
-                path.display()
-            )
-        })?;
-        if bytes.len() > MAX_APPROVAL_VALUE_BYTES {
-            return Err(format!(
-                "approval state {} entry {key} exceeds {MAX_APPROVAL_VALUE_BYTES} byte budget ({})",
-                path.display(),
-                bytes.len()
-            ));
-        }
-    }
-    Ok(parsed)
 }
 
 fn load_revoked(path: &Path) -> Result<HashSet<String>, String> {

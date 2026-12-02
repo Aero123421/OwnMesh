@@ -317,3 +317,99 @@ fn persisted_wipe_completes_even_when_config_is_missing_or_corrupt() {
     assert!(!paths.state_dir.join("agent-transport-state.json").exists());
     assert!(containment::wiped_flag(&paths.state_dir).is_some());
 }
+
+#[test]
+fn f02_wipe_erases_real_session_supervisor_spool_credentials_and_runtime_artefacts() {
+    use crate::runtime::state_inventory::{
+        APPROVALS_FILE, GRANTS_FILE, IDEMPOTENCY_JOURNAL_FILE, REVIEWS_DIR, SESSION_SUPERVISOR_DIR,
+        SESSION_TRANSITIONS_DIR,
+    };
+    use ownmesh_session_host::{HostIoMode, HostManifest, OwnerSpool, SupervisorIpcServer};
+
+    let dir = tempdir().unwrap();
+    let paths = ownmesh_config::OwnMeshPaths::for_base(dir.path());
+    paths.ensure_layout().unwrap();
+
+    // Construct real session-supervisor state (management credential + owner-output.spool)
+    // using the exact constructors production uses.
+    let supervisor_dir = paths.state_dir.join(SESSION_SUPERVISOR_DIR);
+    let (_server, _bootstrap) =
+        SupervisorIpcServer::new(&supervisor_dir, &paths.runtime_dir).unwrap();
+    let spool = OwnerSpool::create(
+        &supervisor_dir,
+        HostManifest {
+            session_id: "ses_f02_wipe".into(),
+            device_id: "dev_f02".into(),
+            workspace_id: "ws_default".into(),
+            owner_principal: "owner:alice".into(),
+            io_mode: HostIoMode::Pty,
+            controller_attached: true,
+            host_nonce: "nonce_f02_secret_value".into(),
+            controller_epoch: 1,
+            binding_expires_unix: 1_900_000_600,
+            host_expires_unix: 1_900_003_600,
+            last_transition: None,
+        },
+    )
+    .unwrap();
+    spool
+        .append(b"SYNTHETIC_SECRET_SESSION_OUTPUT_F02")
+        .unwrap();
+
+    // Also seed approvals, grants, backup journal, transitions, reviews, and preserved audit log.
+    for (rel, content) in [
+        (
+            APPROVALS_FILE,
+            b"{\"apr_1\":{\"secret\":\"write-body\"}}".as_slice(),
+        ),
+        ("approvals.json.bak", b"{}"),
+        (GRANTS_FILE, b"[]"),
+        ("op-journal.json.bak", b"{\"old\":\"stdout\"}"),
+        (IDEMPOTENCY_JOURNAL_FILE, b"{}"),
+        ("session-transitions/tx1.json", b"{}"),
+        ("reviews/manifest.json", b"{}"),
+        ("logs/audit.jsonl", b"{\"event\":\"preserved\"}\n"),
+    ] {
+        let p = paths.state_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    assert!(supervisor_dir
+        .join("session-supervisor-credentials")
+        .exists());
+    assert!(supervisor_dir
+        .join("ses_f02_wipe")
+        .join("owner-output.spool")
+        .is_file());
+
+    let store = MemorySecretStore::default();
+    let report = wipe_local_state(&paths.state_dir, &store);
+    assert!(
+        report.failed.is_empty(),
+        "wipe failures: {:?}",
+        report.failed
+    );
+    assert!(
+        !supervisor_dir.exists(),
+        "session-supervisor spool and credentials must be erased"
+    );
+    assert!(!paths.state_dir.join(APPROVALS_FILE).exists());
+    assert!(!paths.state_dir.join("approvals.json.bak").exists());
+    assert!(!paths.state_dir.join(GRANTS_FILE).exists());
+    assert!(!paths.state_dir.join("op-journal.json.bak").exists());
+    assert!(!paths.state_dir.join(IDEMPOTENCY_JOURNAL_FILE).exists());
+    assert!(!paths.state_dir.join(SESSION_TRANSITIONS_DIR).exists());
+    assert!(!paths.state_dir.join(REVIEWS_DIR).exists());
+
+    // Preserved audit evidence and wiped.flag remain intact.
+    assert!(paths.state_dir.join("logs/audit.jsonl").is_file());
+    assert!(paths.state_dir.join("wiped.flag").is_file());
+
+    // Idempotent second pass.
+    let second = wipe_local_state(&paths.state_dir, &store);
+    assert!(
+        second.erased.is_empty() && second.failed.is_empty(),
+        "{second:?}"
+    );
+}

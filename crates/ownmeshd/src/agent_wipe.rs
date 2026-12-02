@@ -39,17 +39,9 @@ const SECRET_PURPOSES: [SecretPurpose; 6] = [
     SecretPurpose::HumanRefreshToken,
     SecretPurpose::NotifyWebhookTargets,
 ];
-/// State files holding credentials, tokens, or operation results.
-const STATE_FILES: [&str; 5] = [
-    "auth_session.json",
-    "op-journal.json",
-    "client-credentials.json",
-    "management-client.credential",
-    "agent-transport-state.json",
-];
-/// State directories: the encrypted keystore fallback (`.oms`, `.unlock`),
-/// the session spool, and transfer journals with their `.part` plaintext.
-const STATE_DIRS: [&str; 3] = ["keystore", "sessions", "transfers"];
+use crate::runtime::state_inventory::{
+    WIPE_STATE_DIRS as STATE_DIRS, WIPE_STATE_FILES as STATE_FILES,
+};
 
 /// Server-signed containment tombstone (`packages/control-plane/src/tombstone.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
