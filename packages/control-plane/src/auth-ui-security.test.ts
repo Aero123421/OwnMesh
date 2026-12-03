@@ -186,7 +186,7 @@ test("/approve separates verified facts from AI text and never pre-selects opera
     assert.match(inbox, /<fieldset class="ops"><legend>Operations waiting for approval<\/legend>/);
     assert.match(inbox, /href="\/approve\?operation_id=op_ui_alpha"/);
     assert.match(inbox, /<details><summary>Deny all pending<\/summary>/);
-    assert.match(inbox, /Deny every pending operation\?/);
+    assert.match(inbox, /Deny the 2 pending operations listed above\?/);
     assert.match(inbox, /<main id="main" tabindex="-1">/);
     assert.match(inbox, /"approvalApp":true/);
     const icon = /rel="apple-touch-icon"[^>]+href="([^"]+)"/.exec(inbox)?.[1];
