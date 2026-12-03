@@ -15,7 +15,7 @@ import type { ControlPlaneStore } from "./store.ts";
 import { classifyD1Error, isRetryableStorageError, storageUnavailableReason } from "./d1-errors.ts";
 import { resetIsoForCategory, retryAfterSecondsForReset, type BudgetState } from "./quota-guard.ts";
 import { authLocale, authMessages, type AuthLocale } from "./auth-i18n.ts";
-import { consentFormOrigins, htmlPage } from "./auth-ui.ts";
+import { consentFormOrigins, htmlPage, wantsBrowserHtml } from "./auth-ui.ts";
 import { html } from "./html-safe.ts";
 import { chatGptOAuthClientId, chatGptOAuthPair } from "./owner-auth.ts";
 import {
@@ -1366,6 +1366,53 @@ function deviceCodeEntryPage(locale: AuthLocale, invalid: boolean): Response {
   );
 }
 
+/** Confirmation form lifetime; never longer than the device code itself. */
+const DEVICE_CONFIRM_TTL_MS = 5 * 60 * 1000;
+
+type DeviceDecisionFailure = "form_expired" | "code_expired" | "decided" | "unusable";
+
+/**
+ * Why a decision POST could not be consumed, for the browser that holds the
+ * form. The lookup needs the same CSRF proof and principal as the decision, so
+ * nobody else learns anything; the decision itself stays rejected.
+ */
+async function deviceDecisionFailure(
+  store: ControlPlaneStore,
+  transactionId: string,
+  csrfHash: string,
+  principalId: string,
+  nowMs = Date.now(),
+): Promise<DeviceDecisionFailure> {
+  const tx = await store.getDeviceVerificationTransaction(transactionId, csrfHash, principalId);
+  if (!tx) return "unusable";
+  const dc = await store.getDeviceCodeByUserCode(tx.user_code);
+  if (tx.consumed || (dc && (dc.status === "approved" || dc.status === "denied" || dc.status === "consumed"))) {
+    return "decided";
+  }
+  // Stores report a lapsed pending code as "expired" on read.
+  if (!dc || dc.status === "expired" || nowMs > dc.expires_at) return "code_expired";
+  if (nowMs > tx.expires_at) return "form_expired";
+  return "unusable";
+}
+
+/** Localized dead-end replacement: same 400 status, a way back to code entry, no code embedded. */
+function deviceDecisionFailurePage(locale: AuthLocale, failure: DeviceDecisionFailure): Response {
+  const t = authMessages(locale).device;
+  const copy = {
+    form_expired: { heading: t.formExpiredHeading, intro: t.formExpiredIntro },
+    code_expired: { heading: t.codeExpiredHeading, intro: t.codeExpiredIntro },
+    decided: { heading: t.decidedHeading, intro: t.decidedIntro },
+    unusable: { heading: t.unusableHeading, intro: t.unusableIntro },
+  }[failure];
+  return htmlPage(
+    {
+      locale, title: t.unusableTitle, eyebrow: t.eyebrow, heading: copy.heading, intro: copy.intro,
+      body: html`<p><a href="/oauth/device">${t.enterCodeLink}</a></p>`, footer: t.entryFooter,
+    },
+    { status: 400 },
+  );
+}
+
 async function handleDeviceVerificationWithStore(
   req: Request,
   store: ControlPlaneStore,
@@ -1403,14 +1450,15 @@ async function handleDeviceVerificationWithStore(
     // exchange. Omitting resource here is currently not exploitable (an attacker
     // cannot swap audience without the bound code values); persisting resource
     // in the Tx would need a schema migration, so it stays a future hardening.
+    const formExpiresAt = Math.min(dc.expires_at, Date.now() + DEVICE_CONFIRM_TTL_MS);
     await store.putDeviceVerificationTransaction({
       id: transactionId, csrf_hash: await sha256Hex(csrf), user_code: userCode,
       principal_id: principal.id, client_id: dc.client_id, scope: dc.scope,
-      expires_at: Math.min(dc.expires_at, Date.now() + 5 * 60 * 1000), consumed: false,
+      expires_at: formExpiresAt, consumed: false,
     });
     const t = authMessages(locale).device;
     const clientName = client.client_name || dc.client_id;
-    const body = html`<dl class="meta"><dt>${t.client}</dt><dd>${clientName}</dd><dt>${t.userCode}</dt><dd><code>${userCode}</code></dd><dt>${t.expires}</dt><dd>${new Date(dc.expires_at).toISOString()}</dd></dl>
+    const body = html`<dl class="meta"><dt>${t.client}</dt><dd>${clientName}</dd><dt>${t.userCode}</dt><dd><code>${userCode}</code></dd><dt>${t.formExpires}</dt><dd>${new Date(formExpiresAt).toISOString()}</dd><dt>${t.expires}</dt><dd>${new Date(dc.expires_at).toISOString()}</dd></dl>
 ${scopeList(locale, dc.scope)}
 <form method="post" action="/oauth/device"><input type="hidden" name="transaction_id" value="${transactionId}"><input type="hidden" name="csrf_token" value="${csrf}"><div class="actions"><button class="primary" name="decision" value="approve" type="submit">${t.authorize}</button><button class="danger" name="decision" value="deny" type="submit">${t.deny}</button></div></form>`;
     return htmlPage({ locale, title: t.reviewTitle, eyebrow: t.eyebrow, heading: t.reviewHeading, intro: t.reviewIntro, body, footer: t.reviewFooter });
@@ -1425,10 +1473,16 @@ ${scopeList(locale, dc.scope)}
     if ((body.decision !== "approve" && body.decision !== "deny") || !body.transaction_id || !body.csrf_token) {
       return json({ error: "invalid_request" }, { status: 400 });
     }
+    const csrfHash = await sha256Hex(body.csrf_token);
     const tx = await store.consumeDeviceVerificationTransaction(
-      body.transaction_id, await sha256Hex(body.csrf_token), principal.id, body.decision,
+      body.transaction_id, csrfHash, principal.id, body.decision,
     );
-    if (!tx) return json({ error: "invalid_request", error_description: "invalid, expired, or used transaction" }, { status: 400 });
+    if (!tx) {
+      if (wantsBrowserHtml(req)) {
+        return deviceDecisionFailurePage(locale, await deviceDecisionFailure(store, body.transaction_id, csrfHash, principal.id));
+      }
+      return json({ error: "invalid_request", error_description: "invalid, expired, or used transaction" }, { status: 400 });
+    }
     const approved = body.decision === "approve";
     const t = authMessages(locale);
     return htmlPage({
