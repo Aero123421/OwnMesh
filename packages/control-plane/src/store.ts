@@ -868,6 +868,16 @@ export interface ControlPlaneStore {
     principalId: string,
     decision?: "approve" | "deny",
   ): Promise<DeviceVerificationTransaction | null>;
+  /**
+   * Read-only lookup that explains a failed decision to the browser that holds
+   * the form. Requires the same CSRF proof and principal as the decision, so it
+   * reveals nothing to anyone else; it never consumes or decides.
+   */
+  getDeviceVerificationTransaction(
+    id: string,
+    csrfHash: string,
+    principalId: string,
+  ): Promise<DeviceVerificationTransaction | null>;
 
   putAuthorizeTransaction(tx: AuthorizeTransaction): Promise<void>;
   consumeAuthorizeTransaction(
@@ -1762,6 +1772,15 @@ export class MemoryStore implements ControlPlaneStore {
     dc.status = decision === "approve" ? "approved" : "denied";
     dc.principal_id = decision === "approve" ? principalId : undefined;
     this.deviceCodes.set(dc.device_code, dc);
+    return { ...tx };
+  }
+  async getDeviceVerificationTransaction(
+    id: string,
+    csrfHash: string,
+    principalId: string,
+  ): Promise<DeviceVerificationTransaction | null> {
+    const tx = this.verificationTransactions.get(id);
+    if (!tx || tx.csrf_hash !== csrfHash || tx.principal_id !== principalId) return null;
     return { ...tx };
   }
 
@@ -4020,6 +4039,31 @@ export class SqlStore implements ControlPlaneStore {
       scope: row.scope,
       expires_at: Date.parse(row.expires_at),
       consumed: true,
+    };
+  }
+
+  async getDeviceVerificationTransaction(
+    id: string,
+    csrfHash: string,
+    principalId: string,
+  ): Promise<DeviceVerificationTransaction | null> {
+    const row = await this.db.prepare(
+      `SELECT user_code, client_id, scope, expires_at, consumed
+       FROM device_verification_transactions
+       WHERE id = ? AND csrf_hash = ? AND principal_id = ?`,
+    ).bind(id, csrfHash, principalId).first<{
+      user_code: string; client_id: string; scope: string; expires_at: string; consumed: number;
+    }>();
+    if (!row) return null;
+    return {
+      id,
+      csrf_hash: csrfHash,
+      user_code: row.user_code,
+      principal_id: principalId,
+      client_id: row.client_id,
+      scope: row.scope,
+      expires_at: Date.parse(row.expires_at),
+      consumed: Number(row.consumed) === 1,
     };
   }
 
