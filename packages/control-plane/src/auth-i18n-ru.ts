@@ -130,7 +130,7 @@ export const ru: AuthMessages = {
   },
   approve: {
     detailsLink: "Отклонить все ожидающие операции?",
-    confirmDenyAll: "Подтвердить отклонение",
+    confirmDenyAll: (count: number) => `Отклонить ожидающие операции из списка выше (${count})?`,
     confirmDenial: "Подтвердить отклонение",
     eyebrow: "Эскалация локальной политики",
     listTitle: "Ожидающие подтверждения — OwnMesh",
@@ -143,6 +143,8 @@ export const ru: AuthMessages = {
     denyAll: "Отклонить все ожидающие",
     listNote:
       "Для подтверждения по-прежнему нужна новая проверка ключом доступа, привязанная к точному выбранному набору. Каналы уведомлений никогда не дают права подтверждения.",
+    listLimited: (limit: number) =>
+      `Показаны только ${limit} самых новых операций без решения. Более старые остаются в ожидании и появятся здесь после обработки этих.`,
     missingHash: "Нет хеша полезной нагрузки. Эту операцию нельзя подтвердить здесь.",
     batchTitle: "Подтверждение выбранных операций — OwnMesh",
     batchHeading: "Проверьте точный выбранный набор",
@@ -189,6 +191,14 @@ export const ru: AuthMessages = {
     denyAllHeading: "Отказ записан",
     denyAllIntro: "Массовый отказ не выполняет действий на устройствах. Каждая операция в списке отклонена отдельно.",
     denyAllNone: "Нет ожидающих операций.",
+    denyAllPartialTitle: "Массовый отказ не завершён — OwnMesh",
+    denyAllPartialHeading: "Часть отказов не записана",
+    denyAllPartialIntro: "Массовый отказ не выполняет действий на устройствах. Результат показан для каждой строки; операция с ошибкой может оставаться в ожидании.",
+    denyAllCount: (denied: number, total: number) => `В этом запросе отклонено: ${denied} из ${total}.`,
+    denyAllRemaining: (count: number) => `Операций без решения в ожидании: ${count}.`,
+    denyAllRemainingMany: (limit: number) => `Операций без решения в ожидании: ${limit} или больше.`,
+    denyAllNoneRemaining: "Операций без решения не осталось.",
+    backToInbox: "Вернуться к ожидающим подтверждениям",
     batchOkTitle: "Решения доставлены — OwnMesh",
     batchPartialTitle: "Доставка решений не завершена — OwnMesh",
     batchApprovedHeading: "Подтверждения отправлены на устройства",

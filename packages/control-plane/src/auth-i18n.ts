@@ -141,7 +141,8 @@ export const en = {
   },
   approve: {
     detailsLink: "View details",
-    confirmDenyAll: "Deny every pending operation?",
+    confirmDenyAll: (count: number) =>
+      count === 1 ? "Deny the 1 pending operation listed above?" : `Deny the ${count} pending operations listed above?`,
     confirmDenial: "Confirm denial",
     eyebrow: "Local policy escalation",
     listTitle: "Pending approvals — OwnMesh",
@@ -154,6 +155,8 @@ export const en = {
     denyAll: "Deny all pending",
     listNote:
       "Approve still requires a fresh passkey bound to the exact selected set. Notification channels never carry approval authority.",
+    listLimited: (limit: number) =>
+      `Only the newest ${limit} undecided operations are shown. Older ones stay pending and appear here once these are handled.`,
     missingHash: "Missing payload hash. This operation cannot be approved here.",
     batchTitle: "Approve selected operations — OwnMesh",
     batchHeading: "Review the exact selected set",
@@ -200,6 +203,15 @@ export const en = {
     denyAllHeading: "Denial recorded",
     denyAllIntro: "Deny-all does not execute device actions. Each listed operation was denied independently.",
     denyAllNone: "No pending operations.",
+    denyAllPartialTitle: "Deny-all incomplete — OwnMesh",
+    denyAllPartialHeading: "Some denials were not recorded",
+    denyAllPartialIntro: "Deny-all does not execute device actions. Each row shows its own result; an operation on a failed row may still be pending.",
+    denyAllCount: (denied: number, total: number) => `Denied ${denied} of ${total} operations in this request.`,
+    denyAllRemaining: (count: number) =>
+      count === 1 ? "1 undecided operation is still pending." : `${count} undecided operations are still pending.`,
+    denyAllRemainingMany: (limit: number) => `${limit} or more undecided operations are still pending.`,
+    denyAllNoneRemaining: "No undecided operations remain.",
+    backToInbox: "Back to pending approvals",
     batchOkTitle: "Decisions delivered — OwnMesh",
     batchPartialTitle: "Approval delivery incomplete — OwnMesh",
     batchApprovedHeading: "Approvals sent to devices",

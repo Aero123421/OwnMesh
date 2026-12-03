@@ -64,6 +64,7 @@ import { SERVICE_NAME, SERVICE_VERSION } from "./util.ts";
 import {
   MCP_OPS_MAX_DISPATCH_OUTBOX_BYTES,
   MCP_OPS_QUOTA_PRESSURE_WARNING,
+  PENDING_APPROVAL_LIST_LIMIT,
   randomId,
   nowIso,
 } from "./store.ts";
@@ -8954,7 +8955,7 @@ async function approve(
       risk: approvalRisk(op.tool),
       selectable: Boolean(payloadHashForCommitment(op.payload_hash)),
     }));
-    return approvalInboxPage(locale, issuer, rows, issueApproveListCsrf());
+    return approvalInboxPage(locale, issuer, rows, issueApproveListCsrf(), PENDING_APPROVAL_LIST_LIMIT);
   }
 
   if (req.method === "GET" && selection.kind === "batch") {
@@ -9053,8 +9054,23 @@ async function approve(
           error: payload?.error,
         });
       }
-      if (wantsJson) return json({ ok: results.every((row) => row.ok), decision: "deny_all", results });
-      return approvalResultPage(locale, { kind: "deny_all", rows: results });
+      // One request handles at most one inbox page; report what is still
+      // undecided (capped at the same bound) so nobody mistakes it for "all".
+      const remaining = (await store.listPendingMcpApprovals({
+        tenantId: principal.tenant_id,
+        principalId: principal.id,
+      })).filter((op) => !approvalDecisionAlreadyBound(op)).length;
+      const remainingTruncated = remaining >= PENDING_APPROVAL_LIST_LIMIT;
+      if (wantsJson) {
+        return json({
+          ok: results.every((row) => row.ok),
+          decision: "deny_all",
+          results,
+          remaining_pending: remaining,
+          remaining_pending_truncated: remainingTruncated,
+        });
+      }
+      return approvalResultPage(locale, { kind: "deny_all", rows: results, remaining, limit: PENDING_APPROVAL_LIST_LIMIT });
     }
     if (selection.kind === "batch") {
       if (decision !== "approve" && decision !== "deny") {

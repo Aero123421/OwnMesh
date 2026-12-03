@@ -130,7 +130,7 @@ export const ja: AuthMessages = {
   },
   approve: {
     detailsLink: "保留中の操作をすべて拒否しますか？",
-    confirmDenyAll: "すべて拒否する",
+    confirmDenyAll: (count: number) => `上に表示された保留中の操作 ${count} 件を拒否しますか？`,
     confirmDenial: "すべて拒否する",
     eyebrow: "ローカルポリシーのエスカレーション",
     listTitle: "保留中の承認 — OwnMesh",
@@ -143,6 +143,8 @@ export const ja: AuthMessages = {
     denyAll: "保留中をすべて拒否",
     listNote:
       "承認には、選択した操作の組に紐づく新しいパスキー確認が必要です。通知チャネルが承認権限を持つことはありません。",
+    listLimited: (limit: number) =>
+      `表示しているのは未判断の操作のうち新しい ${limit} 件だけです。それより古い操作は保留のまま残り、これらを処理すると表示されます。`,
     missingHash: "ペイロードハッシュがないため、ここでは承認できません。",
     batchTitle: "選択した操作を承認 — OwnMesh",
     batchHeading: "選択した操作の組を正確に確認",
@@ -188,6 +190,14 @@ export const ja: AuthMessages = {
     denyAllHeading: "拒否を記録しました",
     denyAllIntro: "一括拒否ではデバイス上の操作は実行されません。表示された各操作は個別に拒否されました。",
     denyAllNone: "保留中の操作はありません。",
+    denyAllPartialTitle: "一括拒否が完了していません — OwnMesh",
+    denyAllPartialHeading: "一部の拒否を記録できませんでした",
+    denyAllPartialIntro: "一括拒否ではデバイス上の操作は実行されません。結果は行ごとに表示しています。失敗した行の操作は保留のまま残っている場合があります。",
+    denyAllCount: (denied: number, total: number) => `今回の要求で ${total} 件中 ${denied} 件を拒否しました。`,
+    denyAllRemaining: (count: number) => `未判断の保留がまだ ${count} 件あります。`,
+    denyAllRemainingMany: (limit: number) => `未判断の保留がまだ ${limit} 件以上あります。`,
+    denyAllNoneRemaining: "未判断の保留は残っていません。",
+    backToInbox: "保留中の承認一覧に戻る",
     batchOkTitle: "判断を送信しました — OwnMesh",
     batchPartialTitle: "一部の送信が未完了です — OwnMesh",
     batchApprovedHeading: "承認を各デバイスへ送信しました",

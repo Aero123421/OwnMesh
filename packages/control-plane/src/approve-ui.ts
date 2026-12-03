@@ -101,11 +101,16 @@ ${form.fresh ? "" : html`<p class="note">${t.previewNote}</p>`}
 
 export type InboxRow = { op: McpOperationRecord; risk: ApprovalRisk; selectable: boolean };
 
+/**
+ * `limit` is the store's inbox bound: a full page means older undecided
+ * operations may exist, and deny-all covers only what the server lists.
+ */
 export function approvalInboxPage(
   locale: AuthLocale,
   issuer: string,
   rows: InboxRow[],
   csrf: { token: string; header: string },
+  limit: number,
 ): Response {
   const t = authMessages(locale).approve;
   const items = rows.map((row, index) => html`<div class="op-row">
@@ -117,12 +122,13 @@ ${row.selectable ? "" : html`<span class="hint">${t.missingHash}</span>`}
 <a href="/approve?operation_id=${encodeURIComponent(row.op.operation_id)}"
  aria-label="${t.detailsLink} ${row.op.operation_id}">${t.detailsLink}</a></div></div>`);
   const disabled = rows.length ? "" : " disabled";
+  const limited = rows.length >= limit ? html`<p class="note">${t.listLimited(limit)}</p>` : "";
   const body = html`<form method="get" action="/approve"><fieldset class="ops"><legend>${t.listLegend}</legend>
 ${rows.length ? items : html`<p class="note">${t.listEmpty}</p>`}
-</fieldset><div class="actions"><button class="primary" type="submit"${disabled}>${t.reviewSelected}</button></div></form>
+</fieldset>${limited}<div class="actions"><button class="primary" type="submit"${disabled}>${t.reviewSelected}</button></div></form>
 ${rows.length ? html`<details><summary>${t.denyAll}</summary>
 <form method="post" action="/approve"><input type="hidden" name="csrf_token" value="${csrf.token}"><input type="hidden" name="decision" value="deny_all">
-<p>${t.confirmDenyAll}</p><div class="actions"><button class="danger" type="submit">${t.confirmDenial}</button></div></form></details>` : ""}
+<p>${t.confirmDenyAll(rows.length)}</p>${limited}<div class="actions"><button class="danger" type="submit">${t.confirmDenial}</button></div></form></details>` : ""}
 <p class="note">${t.listNote}</p>`;
   return htmlPage(
     {
@@ -157,7 +163,7 @@ export function approvalResultPage(
   result:
     | { kind: "single"; decision: "approve" | "deny"; operationId: string; status: string }
     | { kind: "batch"; decision: "approve" | "deny"; rows: DecisionRow[] }
-    | { kind: "deny_all"; rows: DecisionRow[] },
+    | { kind: "deny_all"; rows: DecisionRow[]; remaining: number; limit: number },
 ): Response {
   const all = authMessages(locale);
   const t = all.approve;
@@ -170,8 +176,26 @@ export function approvalResultPage(
   const success = result.kind === "deny_all" ? t.rowDenied : t.rowDelivered;
   const list = html`<ul class="results">${result.rows.map((row) => html`<li><code>${row.operation_id}</code> — ${row.ok ? success : row.error || t.rowFailed}</li>`)}</ul>`;
   if (result.kind === "deny_all") {
-    const body = result.rows.length ? list : html`<p class="note">${t.denyAllNone}</p>`;
-    return htmlPage({ locale, title: t.denyAllTitle, eyebrow: t.eyebrow, heading: t.denyAllHeading, intro: t.denyAllIntro, body, footer });
+    // Scope and leftovers are stated explicitly: deny-all handles at most one
+    // inbox page per request, and a failed row is never reported as denied.
+    const denied = result.rows.filter((row) => row.ok).length;
+    const partial = denied < result.rows.length;
+    const remaining = result.remaining >= result.limit
+      ? t.denyAllRemainingMany(result.limit)
+      : result.remaining > 0 ? t.denyAllRemaining(result.remaining) : t.denyAllNoneRemaining;
+    const back = result.remaining > 0 || partial ? html`<p><a href="/approve">${t.backToInbox}</a></p>` : "";
+    const body = result.rows.length
+      ? html`<p>${t.denyAllCount(denied, result.rows.length)}</p>${list}<p class="note">${remaining}</p>${back}`
+      : html`<p class="note">${t.denyAllNone}</p>${result.remaining > 0 ? html`<p class="note">${remaining}</p>${back}` : ""}`;
+    return htmlPage({
+      locale,
+      title: partial ? t.denyAllPartialTitle : t.denyAllTitle,
+      eyebrow: t.eyebrow,
+      heading: partial ? t.denyAllPartialHeading : t.denyAllHeading,
+      intro: partial ? t.denyAllPartialIntro : t.denyAllIntro,
+      body,
+      footer,
+    });
   }
   const allOk = result.rows.every((row) => row.ok);
   const heading = !allOk ? t.batchPartialHeading : result.decision === "approve" ? t.batchApprovedHeading : t.batchDeniedHeading;
