@@ -119,7 +119,13 @@ test("recover: retrying after a 503 reaches the passkey step with the same input
 
 test("recover: a 503 without a usable Retry-After falls back to the generic wait", async () => {
   const en = authMessages("en-US").js;
-  for (const headers of [{}, { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" }, { "retry-after": "0" }, { "retry-after": "-5" }]) {
+  const unusable: Array<Record<string, string>> = [
+    {},
+    { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" },
+    { "retry-after": "0" },
+    { "retry-after": "-5" },
+  ];
+  for (const headers of unusable) {
     const ui = await recoverHarness("en-US", [unavailable(headers)]);
     await ui.submit();
     assert.equal(ui.status.textContent, en.unavailable, JSON.stringify(headers));
