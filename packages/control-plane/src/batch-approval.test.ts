@@ -3,8 +3,11 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { sqliteStore } from "./__tests__/owner-harness.ts";
+import { approvalResultPage } from "./approve-ui.ts";
+import { authMessages } from "./auth-i18n.ts";
 import { handleApprove } from "./mcp.ts";
-import { MemoryStore, type McpOperationRecord } from "./store.ts";
+import { MemoryStore, PENDING_APPROVAL_LIST_LIMIT, type ControlPlaneStore, type McpOperationRecord } from "./store.ts";
 import { randomId } from "./util.ts";
 import worker, { __setTestStore } from "./index.ts";
 import { approvalSetCommitment } from "./owner-auth.ts";
@@ -27,7 +30,7 @@ function authProvider(fresh = true): Fetcher {
   } as unknown as Fetcher;
 }
 
-async function seed(store: MemoryStore) {
+async function seed(store: ControlPlaneStore) {
   await store.ensureBootstrap();
   await store.putDevice({
     id: "dev_batch_approval_01abcd",
@@ -265,4 +268,155 @@ test("worker batch approve requires AUTH_PROVIDER fresh attestation bound to the
   } finally {
     __setTestStore(null);
   }
+});
+
+// #443: deny-all states its scope, reports leftovers, and never calls a
+// partial outcome a full denial.
+
+const PRINCIPAL = { id: "prin_dev", tenant_id: "ten_default" };
+
+/** `count` undecided ops, oldest first: op_scope_000 is the oldest. */
+async function seedPending(store: ControlPlaneStore, count: number): Promise<string[]> {
+  const ids: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const id = `op_scope_${String(index).padStart(3, "0")}`;
+    const at = new Date(Date.UTC(2026, 11, 1, 0, 0, index)).toISOString();
+    await store.putMcpOperation({ ...pendingOp(id, "a".repeat(64)), created_at: at, updated_at: at });
+    ids.push(id);
+  }
+  return ids;
+}
+
+async function openInbox(store: ControlPlaneStore) {
+  const inbox = await handleApprove(new Request(`${ISSUER}/approve`), store, { issuer: ISSUER, principal: PRINCIPAL, originAllowed: true });
+  assert.equal(inbox.status, 200);
+  const html = await inbox.text();
+  return {
+    html,
+    listed: [...html.matchAll(/name="ids" value="([^"]+)"/g)].map((match) => match[1]!),
+    cookie: cookieFrom(inbox, "__Host-ownmesh_approve_list"),
+    token: html.match(/name="csrf_token" value="([^"]+)"/)?.[1] ?? "",
+  };
+}
+
+async function denyAll(
+  store: ControlPlaneStore,
+  inbox: { cookie: string; token: string },
+  opts: { json: boolean; failFor?: Set<string> },
+) {
+  const headers: Record<string, string> = { origin: ISSUER, cookie: inbox.cookie };
+  if (opts.json) {
+    headers["content-type"] = "application/json";
+    headers.accept = "application/json";
+  } else {
+    headers["content-type"] = "application/x-www-form-urlencoded";
+  }
+  return handleApprove(new Request(`${ISSUER}/approve`, {
+    method: "POST",
+    headers,
+    body: opts.json
+      ? JSON.stringify({ decision: "deny_all", csrf_token: inbox.token })
+      : new URLSearchParams({ decision: "deny_all", csrf_token: inbox.token }),
+  }), store, {
+    issuer: ISSUER,
+    principal: PRINCIPAL,
+    originAllowed: true,
+    routeToDevice: async (_deviceId, operation) => {
+      const target = String((operation.payload.arguments as { target_operation_id?: string } | undefined)?.target_operation_id);
+      return opts.failFor?.has(target) ? { status: "device_offline" } : { status: "routed_to_device" };
+    },
+  });
+}
+
+test("inbox states the deny-all scope at 0, 1, 32, and 33 undecided operations", async () => {
+  const en = authMessages("en-US").approve;
+  const limitNote = en.listLimited(PENDING_APPROVAL_LIST_LIMIT);
+  for (const count of [0, 1, 32, 33]) {
+    const store = new MemoryStore();
+    await seed(store);
+    const ids = await seedPending(store, count);
+    const inbox = await openInbox(store);
+    const shown = Math.min(count, PENDING_APPROVAL_LIST_LIMIT);
+    assert.equal(inbox.listed.length, shown, `${count} listed`);
+    assert.deepEqual(inbox.listed, ids.slice(-shown).reverse(), "newest first");
+    assert.equal(inbox.html.includes(limitNote), count >= PENDING_APPROVAL_LIST_LIMIT, `${count} limit note`);
+    assert.equal(inbox.html.includes('value="deny_all"'), count > 0);
+    if (count > 0) assert.ok(inbox.html.includes(en.confirmDenyAll(shown)), `${count} confirm text`);
+    assert.ok(!inbox.html.includes("Deny every pending operation"), "no unconditional 'every' claim");
+  }
+});
+
+test("deny-all over 33 handles one page, reports the leftover, and the inbox then shows it", async () => {
+  const store = new MemoryStore();
+  await seed(store);
+  const ids = await seedPending(store, 33);
+  const denied = await denyAll(store, await openInbox(store), { json: true });
+  assert.equal(denied.status, 200, await denied.clone().text());
+  const body = await denied.json() as {
+    ok: boolean; results: Array<{ operation_id: string; ok: boolean }>;
+    remaining_pending: number; remaining_pending_truncated: boolean;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.results.length, PENDING_APPROVAL_LIST_LIMIT);
+  assert.ok(!body.results.some((row) => row.operation_id === ids[0]), "the oldest op was outside the page");
+  assert.equal(body.remaining_pending, 1);
+  assert.equal(body.remaining_pending_truncated, false);
+
+  // Decided rows wait for their device result but no longer hide the leftover.
+  const after = await openInbox(store);
+  assert.deepEqual(after.listed, [ids[0]]);
+  assert.ok(!after.html.includes(authMessages("en-US").approve.listLimited(PENDING_APPROVAL_LIST_LIMIT)));
+});
+
+test("deny-all result pages separate full, partial, and leftover outcomes", async () => {
+  const en = authMessages("en-US").approve;
+  const full = new MemoryStore();
+  await seed(full);
+  await seedPending(full, 2);
+  const fullPage = await (await denyAll(full, await openInbox(full), { json: false })).text();
+  assert.ok(fullPage.includes(en.denyAllHeading));
+  assert.ok(fullPage.includes(en.denyAllIntro));
+  assert.ok(fullPage.includes(en.denyAllCount(2, 2)));
+  assert.ok(fullPage.includes(en.denyAllNoneRemaining));
+  assert.ok(!fullPage.includes(en.denyAllPartialHeading));
+
+  const partial = new MemoryStore();
+  await seed(partial);
+  const ids = await seedPending(partial, 33);
+  const response = await denyAll(partial, await openInbox(partial), { json: false, failFor: new Set([ids[32]!]) });
+  assert.equal(response.status, 200);
+  const page = await response.text();
+  assert.ok(page.includes(en.denyAllPartialHeading));
+  assert.ok(page.includes(en.denyAllPartialIntro));
+  assert.ok(!page.includes(en.denyAllIntro), "the all-denied wording is not used for a partial result");
+  assert.ok(page.includes(en.denyAllCount(31, 32)));
+  assert.ok(page.includes(en.denyAllRemaining(1)));
+  assert.ok(page.includes(`<a href="/approve">${en.backToInbox}</a>`));
+});
+
+test("deny-all result says when the leftover reaches the inbox bound", () => {
+  const ja = authMessages("ja-JP").approve;
+  const rows = Array.from({ length: 2 }, (_, index) => ({ operation_id: `op_r${index}`, ok: true }));
+  return approvalResultPage("ja-JP", { kind: "deny_all", rows, remaining: PENDING_APPROVAL_LIST_LIMIT, limit: PENDING_APPROVAL_LIST_LIMIT })
+    .text()
+    .then((page) => {
+      assert.ok(page.includes(ja.denyAllRemainingMany(PENDING_APPROVAL_LIST_LIMIT)));
+      assert.ok(page.includes(ja.backToInbox));
+    });
+});
+
+test("sqlite: the pending inbox skips decided rows before the limit and tolerates malformed data", async () => {
+  const { store, db } = sqliteStore();
+  await seed(store);
+  const ids = await seedPending(store, 34);
+  const bound = ids.slice(-PENDING_APPROVAL_LIST_LIMIT);
+  for (const id of bound) {
+    db.prepare("UPDATE mcp_operations SET data_json = ? WHERE operation_id = ?")
+      .run(JSON.stringify({ tool: "ownmesh_fs_write", approval_transaction_id: `apr_${id}` }), id);
+  }
+  db.prepare("UPDATE mcp_operations SET data_json = ? WHERE operation_id = ?").run("{not json", ids[1]!);
+  db.prepare("UPDATE mcp_operations SET data_json = ? WHERE operation_id = ?")
+    .run(JSON.stringify({ approval_transaction_id: "   " }), ids[0]!);
+  const listed = await store.listPendingMcpApprovals({ tenantId: PRINCIPAL.tenant_id, principalId: PRINCIPAL.id });
+  assert.deepEqual(listed.map((op) => op.operation_id), [ids[1], ids[0]]);
 });

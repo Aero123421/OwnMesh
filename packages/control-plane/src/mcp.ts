@@ -64,6 +64,7 @@ import { SERVICE_NAME, SERVICE_VERSION } from "./util.ts";
 import {
   MCP_OPS_MAX_DISPATCH_OUTBOX_BYTES,
   MCP_OPS_QUOTA_PRESSURE_WARNING,
+  PENDING_APPROVAL_LIST_LIMIT,
   randomId,
   nowIso,
 } from "./store.ts";
@@ -8937,6 +8938,9 @@ async function approve(
   const locale = authLocale(req);
   const principal = opts.principal;
   const authSource: ApproveAuthSource = opts.authSource ?? "browser";
+  // Undecided inbox page (the store already excludes decision-bound rows).
+  const pendingInbox = async () => (await store.listPendingMcpApprovals({ tenantId: principal.tenant_id, principalId: principal.id }))
+    .filter((op) => !approvalDecisionAlreadyBound(op));
   const selection = parseApprovalSelection(url);
   if (selection.kind === "invalid") {
     return json({ error: "invalid_request", error_description: selection.error }, { status: 400, noStore: true });
@@ -8945,16 +8949,12 @@ async function approve(
   if (req.method === "GET" && selection.kind === "list") {
     const sessionDenied = await authorizeApprovalSession(store, principal);
     if (sessionDenied) return sessionDenied;
-    const pending = (await store.listPendingMcpApprovals({
-      tenantId: principal.tenant_id,
-      principalId: principal.id,
-    })).filter((op) => !approvalDecisionAlreadyBound(op));
-    const rows = pending.map((op) => ({
+    const rows = (await pendingInbox()).map((op) => ({
       op,
       risk: approvalRisk(op.tool),
       selectable: Boolean(payloadHashForCommitment(op.payload_hash)),
     }));
-    return approvalInboxPage(locale, issuer, rows, issueApproveListCsrf());
+    return approvalInboxPage(locale, issuer, rows, issueApproveListCsrf(), PENDING_APPROVAL_LIST_LIMIT);
   }
 
   if (req.method === "GET" && selection.kind === "batch") {
@@ -9019,10 +9019,7 @@ async function approve(
       }
       const sessionDenied = await authorizeApprovalSession(store, principal);
       if (sessionDenied) return sessionDenied;
-      const pending = (await store.listPendingMcpApprovals({
-        tenantId: principal.tenant_id,
-        principalId: principal.id,
-      })).filter((op) => !approvalDecisionAlreadyBound(op));
+      const pending = await pendingInbox();
       const results: Array<{ operation_id: string; ok: boolean; status: number; error?: string }> = [];
       for (const op of pending) {
         const denied = await authorizeMcpApprover(store, principal, op, authSource);
@@ -9053,8 +9050,13 @@ async function approve(
           error: payload?.error,
         });
       }
-      if (wantsJson) return json({ ok: results.every((row) => row.ok), decision: "deny_all", results });
-      return approvalResultPage(locale, { kind: "deny_all", rows: results });
+      // One request handles one inbox page; report undecided leftovers (capped at the bound).
+      const remaining = (await pendingInbox()).length;
+      const truncated = remaining >= PENDING_APPROVAL_LIST_LIMIT;
+      if (wantsJson) {
+        return json({ ok: results.every((row) => row.ok), decision: "deny_all", results, remaining_pending: remaining, remaining_pending_truncated: truncated });
+      }
+      return approvalResultPage(locale, { kind: "deny_all", rows: results, remaining, limit: PENDING_APPROVAL_LIST_LIMIT });
     }
     if (selection.kind === "batch") {
       if (decision !== "approve" && decision !== "deny") {

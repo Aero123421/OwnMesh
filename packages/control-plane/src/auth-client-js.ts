@@ -59,7 +59,21 @@ export const AUTH_CLIENT_JS = String.raw`(() => {
     if (typeof code === "string" && Object.prototype.hasOwnProperty.call(known, code)) {
       return known[code];
     }
+    // A transient outage is not a failed verification: the request may not
+    // have reached the passkey step at all, and pressing the button again works.
+    if (err && err.status === 503) {
+      const wait = err.retryAfter;
+      return wait && S.unavailableRetry ? S.unavailableRetry.replace("{seconds}", String(wait)) : S.unavailable;
+    }
     return S.failed;
+  };
+  // Delta-seconds only (an HTTP-date falls back to the generic hint), bounded
+  // so a hostile or broken header cannot render an absurd wait.
+  const retryAfterSeconds = (response, payload) => {
+    const header = (response.headers.get("retry-after") || "").trim();
+    const raw = /^[0-9]{1,6}$/.test(header) ? Number(header) : payload && payload.retry_after;
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) return 0;
+    return Math.min(raw, 3600);
   };
 
   const fromBase64Url = (text) => {
@@ -127,7 +141,12 @@ export const AUTH_CLIENT_JS = String.raw`(() => {
     } catch (_notJson) {
       payload = {};
     }
-    if (!response.ok) throw new Error(payload.error || "request_failed");
+    if (!response.ok) {
+      const failure = new Error(payload.error || "request_failed");
+      failure.status = response.status;
+      failure.retryAfter = retryAfterSeconds(response, payload);
+      throw failure;
+    }
     return payload;
   };
   const fields = (form) => {

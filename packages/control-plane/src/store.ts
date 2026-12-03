@@ -484,6 +484,12 @@ export const MCP_OPS_MAX_PER_TENANT = MCP_OPS_MAX_PER_TENANT_DEFAULT;
 export const MCP_OPS_MAX_PER_TENANT_HARD_CEILING = 1_000_000;
 /** Pending-approval inbox bound (one passkey-bound set cannot exceed this). */
 export const PENDING_APPROVAL_LIST_LIMIT = 32;
+
+/** A human decision is already bound to this operation; only device delivery remains. */
+function approvalDecisionBound(data: Record<string, unknown> | undefined): boolean {
+  const id = data?.approval_transaction_id;
+  return typeof id === "string" && id.trim() !== "";
+}
 /** Warn (and surface `mcp_ops_quota_pressure`) at this fraction of the cap. */
 export const MCP_OPS_QUOTA_PRESSURE_RATIO = 0.6;
 export const MCP_OPS_QUOTA_PRESSURE_WARNING = "mcp_ops_quota_pressure";
@@ -868,6 +874,16 @@ export interface ControlPlaneStore {
     principalId: string,
     decision?: "approve" | "deny",
   ): Promise<DeviceVerificationTransaction | null>;
+  /**
+   * Read-only lookup that explains a failed decision to the browser that holds
+   * the form. Requires the same CSRF proof and principal as the decision, so it
+   * reveals nothing to anyone else; it never consumes or decides.
+   */
+  getDeviceVerificationTransaction(
+    id: string,
+    csrfHash: string,
+    principalId: string,
+  ): Promise<DeviceVerificationTransaction | null>;
 
   putAuthorizeTransaction(tx: AuthorizeTransaction): Promise<void>;
   consumeAuthorizeTransaction(
@@ -965,7 +981,9 @@ export interface ControlPlaneStore {
     limit?: number;
   }): Promise<McpOperationRecord[]>;
   /**
-   * Newest-first pending human approvals for one principal/tenant.
+   * Newest-first pending human approvals for one principal/tenant, excluding
+   * rows whose decision is already bound (they wait only for the device), so
+   * those rows never push an undecided one past the limit.
    * Caller still authorizes each row; this is not an approval decision.
    */
   listPendingMcpApprovals(opts: {
@@ -1764,6 +1782,15 @@ export class MemoryStore implements ControlPlaneStore {
     this.deviceCodes.set(dc.device_code, dc);
     return { ...tx };
   }
+  async getDeviceVerificationTransaction(
+    id: string,
+    csrfHash: string,
+    principalId: string,
+  ): Promise<DeviceVerificationTransaction | null> {
+    const tx = this.verificationTransactions.get(id);
+    if (!tx || tx.csrf_hash !== csrfHash || tx.principal_id !== principalId) return null;
+    return { ...tx };
+  }
 
   async putAuthorizeTransaction(tx: AuthorizeTransaction): Promise<void> {
     this.authorizeTransactions.set(tx.id, { ...tx });
@@ -2122,7 +2149,8 @@ export class MemoryStore implements ControlPlaneStore {
           op.tenant_id === opts.tenantId &&
           op.principal_id === opts.principalId &&
           op.status === "approval_required" &&
-          op.approval_required,
+          op.approval_required &&
+          !approvalDecisionBound(op.data),
       )
       .sort(
         (left, right) =>
@@ -4023,6 +4051,31 @@ export class SqlStore implements ControlPlaneStore {
     };
   }
 
+  async getDeviceVerificationTransaction(
+    id: string,
+    csrfHash: string,
+    principalId: string,
+  ): Promise<DeviceVerificationTransaction | null> {
+    const row = await this.db.prepare(
+      `SELECT user_code, client_id, scope, expires_at, consumed
+       FROM device_verification_transactions
+       WHERE id = ? AND csrf_hash = ? AND principal_id = ?`,
+    ).bind(id, csrfHash, principalId).first<{
+      user_code: string; client_id: string; scope: string; expires_at: string; consumed: number;
+    }>();
+    if (!row) return null;
+    return {
+      id,
+      csrf_hash: csrfHash,
+      user_code: row.user_code,
+      principal_id: principalId,
+      client_id: row.client_id,
+      scope: row.scope,
+      expires_at: Date.parse(row.expires_at),
+      consumed: Number(row.consumed) === 1,
+    };
+  }
+
   async putAuthorizeTransaction(tx: AuthorizeTransaction): Promise<void> {
     await this.prepare("oauth.authorize_tx.insert",
       `INSERT INTO authorize_transactions
@@ -4788,8 +4841,14 @@ export class SqlStore implements ControlPlaneStore {
     const limit = Math.max(1, Math.min(PENDING_APPROVAL_LIST_LIMIT, Math.trunc(opts.limit ?? PENDING_APPROVAL_LIST_LIMIT)));
     const rows = await this.db
       .prepare(
+        // The bound-decision filter runs before LIMIT (CASE short-circuits, so
+        // a malformed data_json reads as unbound, matching rowToMcpOperation).
         `SELECT * FROM mcp_operations
          WHERE tenant_id = ? AND principal_id = ? AND status = 'approval_required'
+           AND CASE WHEN json_valid(data_json)
+                 THEN COALESCE(trim(CASE WHEN json_type(data_json, '$.approval_transaction_id') = 'text'
+                                    THEN json_extract(data_json, '$.approval_transaction_id') END), '')
+                 ELSE '' END = ''
          ORDER BY created_at DESC, operation_id DESC LIMIT ?`,
       )
       .bind(opts.tenantId, opts.principalId, limit)
