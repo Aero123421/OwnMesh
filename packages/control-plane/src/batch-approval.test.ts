@@ -3,8 +3,9 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { sqliteStore } from "./__tests__/owner-harness.ts";
 import { handleApprove } from "./mcp.ts";
-import { MemoryStore, type McpOperationRecord } from "./store.ts";
+import { MemoryStore, PENDING_APPROVAL_LIST_LIMIT, type ControlPlaneStore, type McpOperationRecord } from "./store.ts";
 import { randomId } from "./util.ts";
 import worker, { __setTestStore } from "./index.ts";
 import { approvalSetCommitment } from "./owner-auth.ts";
@@ -27,7 +28,7 @@ function authProvider(fresh = true): Fetcher {
   } as unknown as Fetcher;
 }
 
-async function seed(store: MemoryStore) {
+async function seed(store: ControlPlaneStore) {
   await store.ensureBootstrap();
   await store.putDevice({
     id: "dev_batch_approval_01abcd",
@@ -265,4 +266,36 @@ test("worker batch approve requires AUTH_PROVIDER fresh attestation bound to the
   } finally {
     __setTestStore(null);
   }
+});
+
+// #443: decided rows must not hide undecided ones behind the inbox bound.
+
+const PRINCIPAL = { id: "prin_dev", tenant_id: "ten_default" };
+
+/** `count` undecided ops, oldest first: op_scope_000 is the oldest. */
+async function seedPending(store: ControlPlaneStore, count: number): Promise<string[]> {
+  const ids: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const id = `op_scope_${String(index).padStart(3, "0")}`;
+    const at = new Date(Date.UTC(2026, 11, 1, 0, 0, index)).toISOString();
+    await store.putMcpOperation({ ...pendingOp(id, "a".repeat(64)), created_at: at, updated_at: at });
+    ids.push(id);
+  }
+  return ids;
+}
+
+test("sqlite: the pending inbox skips decided rows before the limit and tolerates malformed data", async () => {
+  const { store, db } = sqliteStore();
+  await seed(store);
+  const ids = await seedPending(store, 34);
+  const bound = ids.slice(-PENDING_APPROVAL_LIST_LIMIT);
+  for (const id of bound) {
+    db.prepare("UPDATE mcp_operations SET data_json = ? WHERE operation_id = ?")
+      .run(JSON.stringify({ tool: "ownmesh_fs_write", approval_transaction_id: `apr_${id}` }), id);
+  }
+  db.prepare("UPDATE mcp_operations SET data_json = ? WHERE operation_id = ?").run("{not json", ids[1]!);
+  db.prepare("UPDATE mcp_operations SET data_json = ? WHERE operation_id = ?")
+    .run(JSON.stringify({ approval_transaction_id: "   " }), ids[0]!);
+  const listed = await store.listPendingMcpApprovals({ tenantId: PRINCIPAL.tenant_id, principalId: PRINCIPAL.id });
+  assert.deepEqual(listed.map((op) => op.operation_id), [ids[1], ids[0]]);
 });
