@@ -271,6 +271,8 @@ export const en = {
     alreadyRegistered: "This device already has a passkey registered for OwnMesh. Sign in with it instead.",
     blocked: "The browser blocked this passkey request. Make sure you opened the sign-in URL over HTTPS.",
     failed: "Passkey verification failed. Retry from this page.",
+    unavailable: "OwnMesh is temporarily unavailable. Wait a moment, then press the button again.",
+    unavailableRetry: "OwnMesh is temporarily unavailable. Wait about {seconds} seconds, then press the button again.",
     copied: "Copied",
     copyFailed: "Copy failed. Select the text and copy it manually.",
     saved: "Saved.",

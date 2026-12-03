@@ -259,6 +259,8 @@ export const ja: AuthMessages = {
     alreadyRegistered: "このデバイスには OwnMesh 用のパスキーがすでに登録されています。それでサインインしてください。",
     blocked: "ブラウザがこのパスキー要求をブロックしました。サインインURLを HTTPS で開いているか確認してください。",
     failed: "パスキーの検証に失敗しました。このページからやり直してください。",
+    unavailable: "OwnMesh は一時的に利用できません。しばらく待ってから、もう一度ボタンを押してください。",
+    unavailableRetry: "OwnMesh は一時的に利用できません。約 {seconds} 秒待ってから、もう一度ボタンを押してください。",
     copied: "コピーしました",
     copyFailed: "コピーできませんでした。テキストを選択して手動でコピーしてください。",
     saved: "保存しました。",

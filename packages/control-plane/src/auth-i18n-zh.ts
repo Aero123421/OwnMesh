@@ -253,6 +253,8 @@ export const zh: AuthMessages = {
     alreadyRegistered: "此设备已为 OwnMesh 注册了通行密钥。请改用它登录。",
     blocked: "浏览器阻止了此通行密钥请求。请确认您是通过 HTTPS 打开的登录网址。",
     failed: "通行密钥验证失败。请从此页面重试。",
+    unavailable: "OwnMesh 暂时不可用。请稍候，然后再次按下按钮。",
+    unavailableRetry: "OwnMesh 暂时不可用。请等待约 {seconds} 秒，然后再次按下按钮。",
     copied: "已复制",
     copyFailed: "复制失败。请选中文本后手动复制。",
     saved: "已保存。",
